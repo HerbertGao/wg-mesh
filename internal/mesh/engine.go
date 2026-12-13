@@ -248,12 +248,15 @@ type peerState struct {
 	relayCandidates map[crypto.Key]relayCandidate
 
 	// Active WireGuard link state
-	linkMode        string     // "direct", "direct-nat", or "relay"
-	activeRelay     crypto.Key // non-zero when linkMode == "relay"
-	activeEndpoint  string     // actual WireGuard endpoint currently programmed
-	lastLinkSwitch  time.Time
-	linkSwitchCount int
-	registeredAcked bool
+	linkMode         string     // "direct", "direct-nat", or "relay"
+	activeRelay      crypto.Key // non-zero when linkMode == "relay"
+	lastBoundRelay   crypto.Key // relay that most recently sent encrypted MsgRelayCircuitBind for this peer
+	lastBoundRelayAt time.Time
+	lastLinkHintSent time.Time
+	activeEndpoint   string // actual WireGuard endpoint currently programmed
+	lastLinkSwitch   time.Time
+	linkSwitchCount  int
+	registeredAcked  bool
 }
 
 type relayCandidate struct {
@@ -1879,6 +1882,7 @@ func (e *Engine) installSession(sess *crypto.TransportSession, src *net.UDPAddr,
 
 	upgradedToLAN := false
 	pskChanged := false
+	rehintDirectNAT := false
 	var lanDirectWGEP string
 	var peerIP string
 
@@ -1953,6 +1957,9 @@ func (e *Engine) installSession(sess *crypto.TransportSession, src *net.UDPAddr,
 					upgradedToLAN = true
 				}
 			}
+		} else if ps.linkMode == "direct-nat" && !newIsLAN {
+			// Peer reconnected (e.g. after restart) while we are already in direct-nat -> re-hint over encrypted ctrl!
+			rehintDirectNAT = true
 		}
 	} else {
 		if sess.IsPQFull {
@@ -1994,6 +2001,9 @@ func (e *Engine) installSession(sess *crypto.TransportSession, src *net.UDPAddr,
 		e.triggerWGSync()
 	} else if pskChanged {
 		e.triggerWGSync()
+	}
+	if rehintDirectNAT {
+		e.sendDirectControlToPeer(sess.RemotePub, &ControlMsg{Type: MsgLinkHint, LinkMode: "direct-nat"})
 	}
 	return as
 }
@@ -2731,6 +2741,13 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *
 			origSrcPub: origSrcPub,
 			expiresAt:  now.Add(relayCircuitTTL + relayCircuitGraceTTL),
 		}
+		if ps, ok := e.peers[origSrcPub]; ok {
+			ps.lastBoundRelay = fromPub
+			ps.lastBoundRelayAt = now
+			if _, exists := ps.relayCandidates[fromPub]; !exists {
+				ps.relayCandidates[fromPub] = relayCandidate{rttMs: 25, lastSeen: now}
+			}
+		}
 		e.mu.Unlock()
 
 	case MsgPing:
@@ -3031,26 +3048,54 @@ func (e *Engine) sendRawFrameToPeer(peerPub crypto.Key, frame []byte, directOnly
 // raw WireGuard packets over :51821 ("direct-nat": 0x0A +1B) or via the selected relay ("relay":
 // 0x0B +5B with secret rotating 32-bit CircuitID negotiated over the encrypted PQ control channel).
 func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
+	now := time.Now()
 	e.mu.Lock()
 	ps, ok := e.peers[destPub]
 	var mode string
 	var relayPub crypto.Key
+	var lastBoundRelay crypto.Key
 	var destRawCap bool
 	var destDirectAddr *net.UDPAddr
+	var directCtrlHealthy bool
+	var curHealthyLAN bool
+	var activeEP string
+	var directEnteredAt time.Time
 	if ok {
 		mode = ps.linkMode
 		relayPub = ps.activeRelay
+		if !ps.lastBoundRelay.IsZero() && now.Sub(ps.lastBoundRelayAt) < relayCircuitTTL {
+			lastBoundRelay = ps.lastBoundRelay
+		}
 		destRawCap = ps.rawWGCap
-		if ps.directSession != nil {
+		activeEP = ps.activeEndpoint
+		directEnteredAt = ps.directEnteredAt
+		if ps.directSession != nil && ps.directSession.sess != nil && !ps.directSession.sess.IsExpired() {
 			destDirectAddr = ps.directSession.remoteAddr
+			directCtrlHealthy = now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4
+			curHealthyLAN = e.isPrivateLANAddr(ps.directSession.remoteAddr) && now.Sub(ps.lastDirectPong) < 18*time.Second && ps.directFailStreak == 0
 		}
 	}
 	udpConn := e.udpConn
 	e.mu.Unlock()
 
-	// When already in native 1-layer kernel "direct" mode, drop any stale packet hitting an old loopback proxy.
+	// Only drop stale loopback packets right after upgrading to a real non-loopback direct endpoint (or healthy LAN).
+	// If kernel WG itself roamed a peer onto 127.0.0.1:<proxyPort> (after verifying full WG AEAD on an incoming
+	// 0x0A/0x0C packet!), we MUST forward the reply instead of blackholing asymmetric direct<->direct-nat/relay peers!
 	if mode == "direct" {
-		return
+		if curHealthyLAN {
+			return
+		}
+		if activeEP != "" && !strings.HasPrefix(activeEP, "127.0.0.1:") && now.Sub(directEnteredAt) < 5*time.Second {
+			return
+		}
+		if !lastBoundRelay.IsZero() {
+			relayPub = lastBoundRelay
+			mode = "relay"
+		} else if directCtrlHealthy && destDirectAddr != nil {
+			mode = "direct-nat"
+		} else {
+			mode = "relay"
+		}
 	}
 
 	if mode == "direct-nat" {
@@ -3071,6 +3116,9 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 		}
 	}
 
+	if relayPub.IsZero() && !lastBoundRelay.IsZero() {
+		relayPub = lastBoundRelay
+	}
 	if relayPub.IsZero() {
 		relayPub, _ = e.selectBestRelay(destPub)
 	}
@@ -3413,7 +3461,9 @@ func (e *Engine) probeAndEvaluateLinks() {
 					ps.directInitHS = ws.LatestHandshake
 				}
 			} else if now.Sub(ps.directEnteredAt) >= 60*time.Second {
-				wgAlive := hasWGStats && (ws.RxBytes > ps.directInitRx || (!ws.LatestHandshake.IsZero() && ws.LatestHandshake.After(ps.directInitHS)))
+				// Native direct WG only counts as alive if kernel WG's actual endpoint is NOT our local loopback proxy!
+				nativeEP := hasWGStats && ws.Endpoint != "" && !strings.HasPrefix(ws.Endpoint, "127.0.0.1:")
+				wgAlive := nativeEP && (ws.RxBytes > ps.directInitRx || (!ws.LatestHandshake.IsZero() && ws.LatestHandshake.After(ps.directInitHS)))
 				if !wgAlive && (directCtrlHealthy || !bestRelay.IsZero()) {
 					backoff := 15 * time.Minute
 					if directIsLAN {
@@ -3421,7 +3471,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 					}
 					ps.directWGFailedUntil = now.Add(backoff)
 					directWGBlocked = true
-					log.Printf("[link] peer=%s (%s) native direct WG UDP failed handshake/rx after 60s; backing off native WG for %v", pk.Short(), ps.ip, backoff)
+					log.Printf("[link] peer=%s (%s) native direct WG UDP failed handshake/rx after 60s (wg_ep=%s); backing off native WG for %v", pk.Short(), ps.ip, ws.Endpoint, backoff)
 				}
 			}
 		}
@@ -3521,7 +3571,15 @@ func (e *Engine) probeAndEvaluateLinks() {
 					continue
 				}
 			}
-			// 2. Fail over to relay if direct control drops or relay is dramatically faster.
+			// 2. If in direct-nat but WG handshake is stale (e.g. peer restarted in direct mode), re-send encrypted MsgLinkHint.
+			if directCtrlHealthy && !e.cfg.DryRunWG && hasWGStats &&
+				(ws.LatestHandshake.IsZero() || now.Sub(ws.LatestHandshake) > 2*time.Minute+15*time.Second) &&
+				now.Sub(ps.lastLinkHintSent) >= 15*time.Second {
+				ps.lastLinkHintSent = now
+				targetPK := pk
+				go e.sendDirectControlToPeer(targetPK, &ControlMsg{Type: MsgLinkHint, LinkMode: "direct-nat"})
+			}
+			// 3. Fail over to relay if direct control drops or relay is dramatically faster.
 			if (!directCtrlHealthy || (ps.relayBetterStreak >= 5 && relaySwitchCooldown)) && relayAvailable {
 				ps.linkMode = "relay"
 				ps.activeRelay = bestRelay
