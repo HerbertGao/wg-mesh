@@ -1,6 +1,7 @@
 package crypto
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha512"
@@ -57,14 +58,16 @@ const (
 	pqFullProtocolName      = "PQWG_IKpsk2_sntrup761_mceliece348864f_25519_ChaChaPoly_SHA512_v2"
 	pqPrologue              = "wg-mesh-pq-v2"
 
-	pqIdentityFileMagic = "WGPQID01"
-	pqPubCacheFileMagic = "WGPQPK01"
+	pqIdentityFileMagic     = "WGPQID01"
+	pqPubCacheFileMagic     = "WGPQPK01"
+	DefaultMaxCachedPQPeers = 512
 )
 
 var (
 	ErrUnknownRemotePQKey = errors.New("remote classic mceliece public key not in local cache")
 	ErrPQKeyDigestInvalid = errors.New("remote classic mceliece public key does not match 32-byte key id")
 	ErrPQKeyPinMismatch   = errors.New("remote peer pq key id does not match pinned 32-byte identity")
+	ErrPQKeyStoreFull     = errors.New("pq public key cache full of pinned entries")
 )
 
 // --- SHA-512 Hash / HMAC / HKDF / MAC1 primitives ---
@@ -434,6 +437,7 @@ type CachedPQPeer struct {
 type PQKeyStore struct {
 	mu            sync.RWMutex
 	dir           string
+	maxEntries    int
 	byPQID        map[Key]*CachedPQPeer
 	byWGPub       map[Key]*CachedPQPeer
 	pinnedByWGPub map[Key]Key    // wgPub -> pinned 32B PQKeyID
@@ -444,6 +448,7 @@ type PQKeyStore struct {
 func NewPQKeyStore(dir string) (*PQKeyStore, error) {
 	st := &PQKeyStore{
 		dir:           dir,
+		maxEntries:    DefaultMaxCachedPQPeers,
 		byPQID:        make(map[Key]*CachedPQPeer),
 		byWGPub:       make(map[Key]*CachedPQPeer),
 		pinnedByWGPub: make(map[Key]Key),
@@ -498,8 +503,66 @@ func NewPQKeyStore(dir string) (*PQKeyStore, error) {
 			st.byPQID[expectedID] = rec
 			st.byWGPub[wgPub] = rec
 		}
+		// Enforce capacity cap on initial disk load by evicting oldest entries beyond maxEntries.
+		for st.maxEntries > 0 && len(st.byPQID) > st.maxEntries {
+			victim := st.findEvictableVictimLocked()
+			if victim == nil {
+				break
+			}
+			st.removePeerLocked(victim)
+			_ = os.Remove(filepath.Join(st.dir, victim.PQKeyID.Hex()+".pk"))
+		}
 	}
 	return st, nil
+}
+
+// SetMaxEntries overrides the maximum number of cached Classic McEliece public keys (for testing/tuning).
+func (s *PQKeyStore) SetMaxEntries(max int) {
+	if max <= 0 {
+		return
+	}
+	s.mu.Lock()
+	s.maxEntries = max
+	s.mu.Unlock()
+}
+
+func (s *PQKeyStore) isPinnedLocked(rec *CachedPQPeer) bool {
+	if rec == nil {
+		return false
+	}
+	if pinned, ok := s.pinnedByWGPub[rec.WGPub]; ok && subtle.ConstantTimeCompare(pinned[:], rec.PQKeyID[:]) == 1 {
+		return true
+	}
+	for _, pinned := range s.pinnedByIP {
+		if subtle.ConstantTimeCompare(pinned[:], rec.PQKeyID[:]) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *PQKeyStore) findEvictableVictimLocked() *CachedPQPeer {
+	var victim *CachedPQPeer
+	for _, rec := range s.byPQID {
+		if s.isPinnedLocked(rec) {
+			continue
+		}
+		if victim == nil || rec.SavedAt.Before(victim.SavedAt) ||
+			(rec.SavedAt.Equal(victim.SavedAt) && bytes.Compare(rec.PQKeyID[:], victim.PQKeyID[:]) < 0) {
+			victim = rec
+		}
+	}
+	return victim
+}
+
+func (s *PQKeyStore) removePeerLocked(rec *CachedPQPeer) {
+	if rec == nil {
+		return
+	}
+	delete(s.byPQID, rec.PQKeyID)
+	if cur, ok := s.byWGPub[rec.WGPub]; ok && cur == rec {
+		delete(s.byWGPub, rec.WGPub)
+	}
 }
 
 // PinWGPub pins a 32-byte PQKeyID for a WireGuard static public key (e.g. from immutable registry).
@@ -538,7 +601,7 @@ func (s *PQKeyStore) CheckIPPin(ip string, pqKeyID Key) error {
 }
 
 // Put verifies a received Classic McEliece public key against its committed 32-byte PQKeyID (and any pin),
-// unpacks it, caches it in memory, and atomically writes it to disk.
+// unpacks it, caches it in memory (enforcing maxEntries by evicting the oldest unpinned peer), and atomically writes it to disk.
 func (s *PQKeyStore) Put(expectedPQID Key, wgPub Key, mcPKBytes []byte) (*CachedPQPeer, error) {
 	if len(mcPKBytes) != PQMcEliecePKSize {
 		return nil, fmt.Errorf("%w: invalid mceliece pk size %d", ErrPQKeyDigestInvalid, len(mcPKBytes))
@@ -550,9 +613,21 @@ func (s *PQKeyStore) Put(expectedPQID Key, wgPub Key, mcPKBytes []byte) (*Cached
 
 	s.mu.RLock()
 	pinned, hasPin := s.pinnedByWGPub[wgPub]
+	_, existsAlready := s.byPQID[expectedPQID]
+	fullAndAllPinned := false
+	if !existsAlready && s.maxEntries > 0 && len(s.byPQID) >= s.maxEntries {
+		if oldWG, hasOldWG := s.byWGPub[wgPub]; !hasOldWG || oldWG.PQKeyID == expectedPQID {
+			if s.findEvictableVictimLocked() == nil {
+				fullAndAllPinned = true
+			}
+		}
+	}
 	s.mu.RUnlock()
 	if hasPin && subtle.ConstantTimeCompare(pinned[:], expectedPQID[:]) != 1 {
 		return nil, fmt.Errorf("%w: wgpub=%s got=%s want=%s", ErrPQKeyPinMismatch, wgPub.Short(), expectedPQID.Short(), pinned.Short())
+	}
+	if fullAndAllPinned {
+		return nil, ErrPQKeyStoreFull
 	}
 
 	sch := mceliece348864f.Scheme()
@@ -570,21 +645,58 @@ func (s *PQKeyStore) Put(expectedPQID Key, wgPub Key, mcPKBytes []byte) (*Cached
 		SavedAt: time.Now(),
 	}
 
+	var dest string
 	if s.dir != "" {
 		buf := make([]byte, 0, 8+KeySize+PQMcEliecePKSize)
 		buf = append(buf, pqPubCacheFileMagic...)
 		buf = append(buf, wgPub[:]...)
 		buf = append(buf, pkCopy...)
-		dest := filepath.Join(s.dir, expectedPQID.Hex()+".pk")
+		dest = filepath.Join(s.dir, expectedPQID.Hex()+".pk")
 		if err := writeFileAtomic0600(dest, buf); err != nil {
 			return nil, fmt.Errorf("write pq pk cache: %w", err)
 		}
 	}
 
+	var toRemoveFiles []string
 	s.mu.Lock()
+	// Re-check pin under write lock in case PinWGPub raced with Put.
+	if pinned2, hasPin2 := s.pinnedByWGPub[wgPub]; hasPin2 && subtle.ConstantTimeCompare(pinned2[:], expectedPQID[:]) != 1 {
+		s.mu.Unlock()
+		if dest != "" {
+			_ = os.Remove(dest)
+		}
+		return nil, fmt.Errorf("%w: wgpub=%s got=%s want=%s", ErrPQKeyPinMismatch, wgPub.Short(), expectedPQID.Short(), pinned2.Short())
+	}
+	// If wgPub previously held a different (unpinned) PQKeyID, clean up its superseded entry and disk file.
+	if oldWG, hasOldWG := s.byWGPub[wgPub]; hasOldWG && oldWG.PQKeyID != expectedPQID {
+		s.removePeerLocked(oldWG)
+		if s.dir != "" {
+			toRemoveFiles = append(toRemoveFiles, filepath.Join(s.dir, oldWG.PQKeyID.Hex()+".pk"))
+		}
+	}
+	if _, exists := s.byPQID[expectedPQID]; !exists && s.maxEntries > 0 {
+		for len(s.byPQID) >= s.maxEntries {
+			victim := s.findEvictableVictimLocked()
+			if victim == nil {
+				s.mu.Unlock()
+				if dest != "" {
+					_ = os.Remove(dest)
+				}
+				return nil, ErrPQKeyStoreFull
+			}
+			s.removePeerLocked(victim)
+			if s.dir != "" {
+				toRemoveFiles = append(toRemoveFiles, filepath.Join(s.dir, victim.PQKeyID.Hex()+".pk"))
+			}
+		}
+	}
 	s.byPQID[expectedPQID] = rec
 	s.byWGPub[wgPub] = rec
 	s.mu.Unlock()
+
+	for _, f := range toRemoveFiles {
+		_ = os.Remove(f)
+	}
 	return rec, nil
 }
 
@@ -629,6 +741,7 @@ func pkClone(b []byte) []byte {
 // ============================================================================================
 
 type PQBootstrapState struct {
+	mu          sync.Mutex
 	ss          *pqSymmetricState
 	localID     *PQIdentity
 	netKeys     DerivedNetworkKeys
@@ -639,7 +752,18 @@ type PQBootstrapState struct {
 	createdAt   time.Time
 }
 
-func (bs *PQBootstrapState) zero() {
+// Zero marks the bootstrap handshake state finished and wipes ephemeral private keys and symmetric chaining state.
+func (bs *PQBootstrapState) Zero() {
+	if bs == nil {
+		return
+	}
+	bs.mu.Lock()
+	bs.completed = true
+	bs.zeroLocked()
+	bs.mu.Unlock()
+}
+
+func (bs *PQBootstrapState) zeroLocked() {
 	if bs == nil {
 		return
 	}
@@ -838,11 +962,9 @@ func ConsumePQBootstrapInit(localID *PQIdentity, netKeys DerivedNetworkKeys, loc
 
 // ConsumePQBootstrapResp completes Initiator side of Phase 0 in 1 RTT, returning a BootstrapOnly
 // TransportSession and the verified responder TAI64N timestamp.
+// All decryption and validation runs on a stack copy of ss so a forged/invalid response never corrupts pending state.
 func (bs *PQBootstrapState) ConsumePQBootstrapResp(msg2 []byte) (*TransportSession, [TAI64NSize]byte, error) {
 	var respTS [TAI64NSize]byte
-	if bs.completed {
-		return nil, respTS, ErrHandshakeComplete
-	}
 	if len(msg2) != PQBootstrapRespSize || msg2[0] != PacketPQBootstrapResp {
 		return nil, respTS, ErrInvalidPacket
 	}
@@ -854,6 +976,12 @@ func (bs *PQBootstrapState) ConsumePQBootstrapResp(msg2 []byte) (*TransportSessi
 	recvIndex := binary.LittleEndian.Uint32(msg2[5:9])
 	if recvIndex != bs.localIndex {
 		return nil, respTS, ErrInvalidPacket
+	}
+
+	bs.mu.Lock()
+	defer bs.mu.Unlock()
+	if bs.completed {
+		return nil, respTS, ErrHandshakeComplete
 	}
 
 	off := 9
@@ -880,15 +1008,18 @@ func (bs *PQBootstrapState) ConsumePQBootstrapResp(msg2 []byte) (*TransportSessi
 	}
 	defer esX.Zero()
 
-	bs.ss.mixHashUint32(remoteIndex)
-	bs.ss.mixHashUint32(bs.localIndex)
-	bs.ss.mixHash(ectPQ[:])
-	bs.ss.mixKey(ssPQ[:])
-	bs.ss.mixHash(remoteEPKX[:])
-	bs.ss.mixKey(eeX[:])
-	bs.ss.mixKey(esX[:])
+	ssCopy := *bs.ss
+	defer ssCopy.zero()
 
-	plain, err := bs.ss.decryptAndHash(encResp)
+	ssCopy.mixHashUint32(remoteIndex)
+	ssCopy.mixHashUint32(bs.localIndex)
+	ssCopy.mixHash(ectPQ[:])
+	ssCopy.mixKey(ssPQ[:])
+	ssCopy.mixHash(remoteEPKX[:])
+	ssCopy.mixKey(eeX[:])
+	ssCopy.mixKey(esX[:])
+
+	plain, err := ssCopy.decryptAndHash(encResp)
 	if err != nil {
 		return nil, respTS, err
 	}
@@ -915,14 +1046,12 @@ func (bs *PQBootstrapState) ConsumePQBootstrapResp(msg2 []byte) (*TransportSessi
 	}
 	defer ssX.Zero()
 
-	bs.ss.mixKey(seX[:])
-	bs.ss.mixKey(ssX[:])
+	ssCopy.mixKey(seX[:])
+	ssCopy.mixKey(ssX[:])
 
-	kSend, kRecv := bs.ss.split2()
+	kSend, kRecv := ssCopy.split2()
 	defer kSend.Zero()
 	defer kRecv.Zero()
-	bs.completed = true
-	bs.zero()
 
 	sess, err := newTransportSession(bs.localIndex, remoteIndex, remoteWGPub, kSend, kRecv)
 	if err != nil {
@@ -930,6 +1059,9 @@ func (bs *PQBootstrapState) ConsumePQBootstrapResp(msg2 []byte) (*TransportSessi
 	}
 	sess.RemotePQKeyID = remotePQID
 	sess.IsBootstrap = true
+
+	bs.completed = true
+	bs.zeroLocked()
 	return sess, respTS, nil
 }
 
@@ -941,6 +1073,7 @@ func (bs *PQBootstrapState) ConsumePQBootstrapResp(msg2 []byte) (*TransportSessi
 // ============================================================================================
 
 type PQHandshakeState struct {
+	mu          sync.Mutex
 	ss          *pqSymmetricState
 	localID     *PQIdentity
 	remotePeer  *CachedPQPeer
@@ -952,7 +1085,18 @@ type PQHandshakeState struct {
 	createdAt   time.Time
 }
 
-func (hs *PQHandshakeState) zero() {
+// Zero marks the Phase 1 handshake state finished and wipes ephemeral private keys and symmetric chaining state.
+func (hs *PQHandshakeState) Zero() {
+	if hs == nil {
+		return
+	}
+	hs.mu.Lock()
+	hs.completed = true
+	hs.zeroLocked()
+	hs.mu.Unlock()
+}
+
+func (hs *PQHandshakeState) zeroLocked() {
 	if hs == nil {
 		return
 	}
@@ -976,6 +1120,11 @@ func (hs *PQHandshakeState) RemotePQKeyID() Key {
 // NewPQInitiatorHandshake builds the 1-RTT single-MTU PacketPQInit (0x07, 1367 bytes)
 // using the responder's locally cached Classic McEliece public key and X25519 static WGPub.
 func NewPQInitiatorHandshake(localID *PQIdentity, remote *CachedPQPeer, netKeys DerivedNetworkKeys, localIndex uint32) (*PQHandshakeState, []byte, error) {
+	return NewPQInitiatorHandshakeAt(localID, remote, netKeys, localIndex, NextTAI64N())
+}
+
+// NewPQInitiatorHandshakeAt builds PacketPQInit (0x07) with an explicit TAI64N timestamp.
+func NewPQInitiatorHandshakeAt(localID *PQIdentity, remote *CachedPQPeer, netKeys DerivedNetworkKeys, localIndex uint32, ts [TAI64NSize]byte) (*PQHandshakeState, []byte, error) {
 	if localID == nil || localID.WGPriv.IsZero() || remote == nil || remote.PK == nil || remote.WGPub.IsZero() {
 		return nil, nil, ErrUnknownRemotePQKey
 	}
@@ -1016,7 +1165,6 @@ func NewPQInitiatorHandshake(localID *PQIdentity, remote *CachedPQPeer, netKeys 
 	ss.mixKey(ssMCR)
 	ss.mixKey(esX[:])
 
-	ts := NextTAI64N()
 	plain := make([]byte, 0, KeySize+TAI64NSize)
 	plain = append(plain, localID.PQKeyID[:]...)
 	plain = append(plain, ts[:]...)
@@ -1204,11 +1352,9 @@ func ConsumePQInitAndCreateResp(localID *PQIdentity, store *PQKeyStore, netKeys 
 }
 
 // ConsumePQResp finishes Initiator side of the 1-RTT single-MTU handshake upon receiving PacketPQResp (0x08).
+// All decryption and validation runs on a stack copy of ss so a forged/invalid response never corrupts pending state.
 func (hs *PQHandshakeState) ConsumePQResp(msg2 []byte) (*TransportSession, [TAI64NSize]byte, error) {
 	var respTS [TAI64NSize]byte
-	if hs.completed {
-		return nil, respTS, ErrHandshakeComplete
-	}
 	if len(msg2) != PQRespSize || msg2[0] != PacketPQResp {
 		return nil, respTS, ErrInvalidPacket
 	}
@@ -1220,6 +1366,12 @@ func (hs *PQHandshakeState) ConsumePQResp(msg2 []byte) (*TransportSession, [TAI6
 	recvIndex := binary.LittleEndian.Uint32(msg2[5:9])
 	if recvIndex != hs.localIndex {
 		return nil, respTS, ErrInvalidPacket
+	}
+
+	hs.mu.Lock()
+	defer hs.mu.Unlock()
+	if hs.completed {
+		return nil, respTS, ErrHandshakeComplete
 	}
 
 	off := 9
@@ -1252,15 +1404,18 @@ func (hs *PQHandshakeState) ConsumePQResp(msg2 []byte) (*TransportSession, [TAI6
 	}
 	defer seX.Zero()
 
-	hs.ss.mixHashUint32(remoteIndex)
-	hs.ss.mixHashUint32(hs.localIndex)
-	hs.ss.mixHash(ectPQ[:])
-	hs.ss.mixKey(ssPQ[:])
-	hs.ss.mixHash(remoteEPKX[:])
-	hs.ss.mixKey(eeX[:])
-	hs.ss.mixKey(ssX[:])
+	ssCopy := *hs.ss
+	defer ssCopy.zero()
 
-	plain, err := hs.ss.decryptAndHash(encResp)
+	ssCopy.mixHashUint32(remoteIndex)
+	ssCopy.mixHashUint32(hs.localIndex)
+	ssCopy.mixHash(ectPQ[:])
+	ssCopy.mixKey(ssPQ[:])
+	ssCopy.mixHash(remoteEPKX[:])
+	ssCopy.mixKey(eeX[:])
+	ssCopy.mixKey(ssX[:])
+
+	plain, err := ssCopy.decryptAndHash(encResp)
 	if err != nil {
 		return nil, respTS, err
 	}
@@ -1279,14 +1434,12 @@ func (hs *PQHandshakeState) ConsumePQResp(msg2 []byte) (*TransportSession, [TAI6
 	}
 	defer ZeroBytes(ssMCI)
 
-	hs.ss.mixKeyAndHash(ssMCI)
-	hs.ss.mixKey(seX[:])
+	ssCopy.mixKeyAndHash(ssMCI)
+	ssCopy.mixKey(seX[:])
 
-	kSend, kRecv, wgPairPSK := hs.ss.split3()
+	kSend, kRecv, wgPairPSK := ssCopy.split3()
 	defer kSend.Zero()
 	defer kRecv.Zero()
-	hs.completed = true
-	hs.zero()
 
 	sess, err := newTransportSession(hs.localIndex, remoteIndex, hs.remotePeer.WGPub, kSend, kRecv)
 	if err != nil {
@@ -1296,6 +1449,9 @@ func (hs *PQHandshakeState) ConsumePQResp(msg2 []byte) (*TransportSession, [TAI6
 	sess.RemotePQKeyID = hs.remotePeer.PQKeyID
 	sess.WGPairPSK = wgPairPSK
 	sess.IsPQFull = true
+
+	hs.completed = true
+	hs.zeroLocked()
 	return sess, respTS, nil
 }
 

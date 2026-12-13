@@ -69,6 +69,7 @@ const (
 	observedWGEPTTL         = 5 * time.Minute
 	remoteOccupiedTTL       = 10 * time.Minute
 	seenEphRetention        = 5 * time.Minute // strictly > 2 * MaxHandshakeSkew (4m)
+	unregisteredPeerTTL     = 5 * time.Minute // expire idle unregistered gossip peers
 )
 
 func (c *Config) applyDefaults() {
@@ -141,12 +142,14 @@ type observedWGEPEntry struct {
 }
 
 type activeSession struct {
-	sess           *crypto.TransportSession
-	remoteAddr     *net.UDPAddr
-	viaRelay       crypto.Key // zero if direct UDP
-	isDirect       bool
-	pendingConfirm bool // WireGuard §6.1: responder stages session until first authenticated transport frame arrives
-	lastUsed       time.Time
+	sess            *crypto.TransportSession
+	remoteAddr      *net.UDPAddr
+	viaRelay        crypto.Key // zero if direct UDP
+	isDirect        bool
+	pendingConfirm  bool // WireGuard §6.1: responder stages session until first authenticated transport frame arrives
+	stagedInitTS    [crypto.TAI64NSize]byte
+	hasStagedInitTS bool
+	lastUsed        time.Time
 }
 
 type peerState struct {
@@ -172,6 +175,7 @@ type peerState struct {
 	lastLANProbe       time.Time
 	directSession      *activeSession
 	relayedSession     *activeSession
+	createdAt          time.Time
 	lastSeen           time.Time
 
 	// Direct health & RTT tracking
@@ -1307,23 +1311,34 @@ func (e *Engine) checkAndRecordSeenEphLocked(eph crypto.Key) bool {
 	return true
 }
 
-func (e *Engine) checkAndRecordHandshakeTSLocked(peerKey crypto.Key, ts [crypto.TAI64NSize]byte) bool {
+// isHandshakeTSValidLocked performs a read-only check against the last confirmed TAI64N timestamp
+// for peerKey. It MUST NOT mutate lastHandshakeTS before the initiator proves static key ownership!
+func (e *Engine) isHandshakeTSValidLocked(peerKey crypto.Key, ts [crypto.TAI64NSize]byte) bool {
 	if prev, ok := e.lastHandshakeTS[peerKey]; ok {
 		if bytes.Compare(ts[:], prev[:]) <= 0 {
 			return false
 		}
+	}
+	return true
+}
+
+// commitHandshakeTSLocked advances the monotonic per-peer TAI64N watermark ONLY after the initiator
+// has cryptographically proven ownership of its static McEliece SK + X25519 WGPriv via first AEAD transport frame.
+func (e *Engine) commitHandshakeTSLocked(peerKey crypto.Key, ts [crypto.TAI64NSize]byte) {
+	if prev, ok := e.lastHandshakeTS[peerKey]; ok {
+		if bytes.Compare(ts[:], prev[:]) <= 0 {
+			return
+		}
 		e.lastHandshakeTS[peerKey] = ts
-		return true
+		return
 	}
 	if len(e.lastHandshakeTS) >= maxPeers*2 {
-		// Evict an arbitrary stale entry if bounded cap reached
 		for k := range e.lastHandshakeTS {
 			delete(e.lastHandshakeTS, k)
 			break
 		}
 	}
 	e.lastHandshakeTS[peerKey] = ts
-	return true
 }
 
 // handleNoisePacket processes an incoming PQ handshake or Transport packet,
@@ -1395,18 +1410,22 @@ func (e *Engine) handleNoisePacket(src *net.UDPAddr, viaRelay crypto.Key, relaye
 		recvIdx := binary.LittleEndian.Uint32(pkt[5:9])
 		e.mu.Lock()
 		pb, ok := e.pendingPQBoot[recvIdx]
-		if ok {
-			delete(e.pendingPQBoot, recvIdx)
-		}
 		e.mu.Unlock()
 		if !ok {
 			return
 		}
+		// Keep pendingPQBoot[recvIdx] intact until ConsumePQBootstrapResp verifies AEAD + timestamp,
+		// so a forged MAC1-valid response cannot destroy an in-flight bootstrap handshake.
 		bootSess, _, err := pb.bs.ConsumePQBootstrapResp(pkt)
 		if err != nil {
 			e.droppedInvalidMAC.Add(1)
 			return
 		}
+		e.mu.Lock()
+		if e.pendingPQBoot[recvIdx] == pb {
+			delete(e.pendingPQBoot, recvIdx)
+		}
+		e.mu.Unlock()
 		if !pb.targetPub.IsZero() && bootSess.RemotePub != pb.targetPub {
 			e.droppedInvalidMAC.Add(1)
 			return
@@ -1465,9 +1484,11 @@ func (e *Engine) handleNoisePacket(src *net.UDPAddr, viaRelay crypto.Key, relaye
 			}
 			return
 		}
-		// Enforce per-peer strictly monotonic TAI64N timestamp against handshake replay across seenEph windows.
+		// Read-only monotonic TAI64N check against previously CONFIRMED handshakes for initPQID.
+		// Do NOT commit initTS until the initiator proves McEliece SK + X25519 WGPriv ownership
+		// via its first authenticated PacketTransportData frame (prevents unauthenticated +119s TS DoS).
 		e.mu.Lock()
-		tsOK := e.checkAndRecordHandshakeTSLocked(initPQID, initTS)
+		tsOK := e.isHandshakeTSValidLocked(initPQID, initTS)
 		e.mu.Unlock()
 		if !tsOK {
 			e.droppedReplay.Add(1)
@@ -1476,7 +1497,7 @@ func (e *Engine) handleNoisePacket(src *net.UDPAddr, viaRelay crypto.Key, relaye
 		// WireGuard §6.1 two-stage activation: stage responder session for RX without overwriting
 		// active TX session or kernel WGPairPSK until the Initiator proves receipt of PacketPQResp
 		// by sending its first authenticated PacketTransportData frame!
-		e.stageResponderSession(sess, src, viaRelay)
+		e.stageResponderSession(sess, src, viaRelay, initTS)
 		replyFn(msg2)
 
 	case crypto.PacketPQResp:
@@ -1490,18 +1511,22 @@ func (e *Engine) handleNoisePacket(src *net.UDPAddr, viaRelay crypto.Key, relaye
 		recvIdx := binary.LittleEndian.Uint32(pkt[5:9])
 		e.mu.Lock()
 		pf, ok := e.pendingPQFull[recvIdx]
-		if ok {
-			delete(e.pendingPQFull, recvIdx)
-		}
 		e.mu.Unlock()
 		if !ok {
 			return
 		}
+		// Keep pendingPQFull[recvIdx] intact until ConsumePQResp verifies AEAD + timestamp,
+		// so a forged MAC1-valid response cannot destroy an in-flight handshake.
 		sess, _, err := pf.hs.ConsumePQResp(pkt)
 		if err != nil {
 			e.droppedInvalidMAC.Add(1)
 			return
 		}
+		e.mu.Lock()
+		if e.pendingPQFull[recvIdx] == pf {
+			delete(e.pendingPQFull, recvIdx)
+		}
+		e.mu.Unlock()
 		if sess.RemotePub == e.wgMgr.PublicKey() {
 			if src != nil {
 				e.mu.Lock()
@@ -1575,6 +1600,10 @@ func (e *Engine) handleNoisePacket(src *net.UDPAddr, viaRelay crypto.Key, relaye
 		if as.pendingConfirm {
 			as.pendingConfirm = false
 			promoted = true
+			if !as.sess.IsBootstrap && as.hasStagedInitTS {
+				e.commitHandshakeTSLocked(as.sess.RemotePQKeyID, as.stagedInitTS)
+				as.hasStagedInitTS = false
+			}
 		}
 		if as.isDirect && src != nil {
 			as.remoteAddr = src
@@ -1637,16 +1666,18 @@ func (e *Engine) handleNoisePacket(src *net.UDPAddr, viaRelay crypto.Key, relaye
 }
 
 // stageResponderSession registers a responder's new PQ TransportSession for RX decryption only,
-// leaving any existing active TX session and kernel WGPairPSK untouched until the initiator sends
-// its first authenticated PacketTransportData frame (preventing split-brain PSK/blackholes on lost PacketPQResp).
-func (e *Engine) stageResponderSession(sess *crypto.TransportSession, src *net.UDPAddr, viaRelay crypto.Key) {
+// leaving any existing active TX session, kernel WGPairPSK, and lastHandshakeTS watermark untouched
+// until the initiator proves ownership by sending its first authenticated PacketTransportData frame.
+func (e *Engine) stageResponderSession(sess *crypto.TransportSession, src *net.UDPAddr, viaRelay crypto.Key, initTS [crypto.TAI64NSize]byte) {
 	as := &activeSession{
-		sess:           sess,
-		remoteAddr:     src,
-		viaRelay:       viaRelay,
-		isDirect:       viaRelay.IsZero(),
-		pendingConfirm: true,
-		lastUsed:       time.Now(),
+		sess:            sess,
+		remoteAddr:      src,
+		viaRelay:        viaRelay,
+		isDirect:        viaRelay.IsZero(),
+		pendingConfirm:  true,
+		stagedInitTS:    initTS,
+		hasStagedInitTS: true,
+		lastUsed:        time.Now(),
 	}
 	e.mu.Lock()
 	e.sessionsByIdx[sess.LocalIndex] = as
@@ -1799,16 +1830,69 @@ func (e *Engine) registerPeerShortIDLocked(ps *peerState) {
 	}
 }
 
+func peerActivityTimeLocked(ps *peerState) time.Time {
+	if !ps.lastSeen.IsZero() {
+		return ps.lastSeen
+	}
+	return ps.createdAt
+}
+
+func (e *Engine) isEvictableUnregisteredPeerLocked(ps *peerState) bool {
+	if ps == nil || ps.ip != "" {
+		return false
+	}
+	if _, regOK := e.reg.GetByPubKey(ps.pubKey.Base64()); regOK {
+		return false
+	}
+	if ps.directSession != nil && ps.directSession.sess != nil && !ps.directSession.sess.IsExpired() {
+		return false
+	}
+	if ps.relayedSession != nil && ps.relayedSession.sess != nil && !ps.relayedSession.sess.IsExpired() {
+		return false
+	}
+	return true
+}
+
+func (e *Engine) evictOldestUnregisteredPeerLocked() bool {
+	var victimKey crypto.Key
+	var victimTime time.Time
+	found := false
+	for pk, ps := range e.peers {
+		if !e.isEvictableUnregisteredPeerLocked(ps) {
+			continue
+		}
+		act := peerActivityTimeLocked(ps)
+		if !found || act.Before(victimTime) || (act.Equal(victimTime) && bytes.Compare(pk[:], victimKey[:]) < 0) {
+			victimKey = pk
+			victimTime = act
+			found = true
+		}
+	}
+	if !found {
+		return false
+	}
+	if ps := e.peers[victimKey]; ps != nil && ps.shortID != 0 {
+		if mapped, ok := e.shortIDToPub[ps.shortID]; ok && mapped == victimKey {
+			delete(e.shortIDToPub, ps.shortID)
+		}
+	}
+	delete(e.peers, victimKey)
+	return true
+}
+
 func (e *Engine) getOrCreatePeerLocked(pub crypto.Key) *peerState {
 	ps, ok := e.peers[pub]
 	if !ok {
 		if len(e.peers) >= maxPeers {
-			return nil
+			if !e.evictOldestUnregisteredPeerLocked() {
+				return nil
+			}
 		}
 		sid := crypto.ComputeShortID(pub)
 		ps = &peerState{
 			pubKey:          pub,
 			shortID:         sid,
+			createdAt:       time.Now(),
 			pendingPings:    make(map[uint64]time.Time),
 			relayCandidates: make(map[crypto.Key]relayCandidate),
 			observedWGEPBy:  make(map[crypto.Key]observedWGEPEntry),
@@ -1857,6 +1941,10 @@ func (e *Engine) handleTransportFrame(fromPub crypto.Key, fromPQID crypto.Key, s
 		// Track that `fromPub` successfully delivered relayed WG from `origSrcPub`
 		e.mu.Lock()
 		ps := e.getOrCreatePeerLocked(origSrcPub)
+		if ps == nil {
+			e.mu.Unlock()
+			return
+		}
 		if existing, ok := ps.relayCandidates[fromPub]; ok && existing.rttMs > 0 {
 			existing.lastSeen = time.Now()
 			ps.relayCandidates[fromPub] = existing
@@ -1901,7 +1989,7 @@ func (e *Engine) handleTransportFrame(fromPub crypto.Key, fromPQID crypto.Key, s
 		}
 
 	case FrameDirectWG:
-		if len(frame) <= 1 {
+		if len(frame) <= 1 || !viaRelay.IsZero() {
 			return
 		}
 		if _, ok := e.reg.GetByPubKey(fromPub.Base64()); !ok {
@@ -1912,6 +2000,10 @@ func (e *Engine) handleTransportFrame(fromPub crypto.Key, fromPQID crypto.Key, s
 		switchedToDirectNAT := false
 		e.mu.Lock()
 		ps := e.getOrCreatePeerLocked(fromPub)
+		if ps == nil {
+			e.mu.Unlock()
+			return
+		}
 		// Never downgrade an active healthy LAN direct link back to userspace direct-nat.
 		curHealthyLAN := ps.directSession != nil && e.isPrivateLANAddr(ps.directSession.remoteAddr) &&
 			time.Since(ps.lastDirectPong) < 18*time.Second && ps.directFailStreak == 0
@@ -3245,16 +3337,24 @@ func (e *Engine) gossipAndReconnect() {
 
 func (e *Engine) cleanupExpired() {
 	now := time.Now()
+	var expiredBoot []*crypto.PQBootstrapState
+	var expiredFull []*crypto.PQHandshakeState
+
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	for idx, pb := range e.pendingPQBoot {
 		if now.Sub(pb.createdAt) > 30*time.Second {
 			delete(e.pendingPQBoot, idx)
+			if pb.bs != nil {
+				expiredBoot = append(expiredBoot, pb.bs)
+			}
 		}
 	}
 	for idx, pf := range e.pendingPQFull {
 		if now.Sub(pf.createdAt) > 30*time.Second {
 			delete(e.pendingPQFull, idx)
+			if pf.hs != nil {
+				expiredFull = append(expiredFull, pf.hs)
+			}
 		}
 	}
 	for idx, bs := range e.bootSessions {
@@ -3278,6 +3378,17 @@ func (e *Engine) cleanupExpired() {
 			if as.sess != nil && as.sess.IsBootstrap {
 				e.deleteBootSessionLocked(idx)
 			}
+		}
+	}
+	// Evict stale unregistered session-less gossip peers so malicious Gossip cannot permanently fill e.peers.
+	for pk, ps := range e.peers {
+		if e.isEvictableUnregisteredPeerLocked(ps) && now.Sub(peerActivityTimeLocked(ps)) > unregisteredPeerTTL {
+			if ps.shortID != 0 {
+				if mapped, ok := e.shortIDToPub[ps.shortID]; ok && mapped == pk {
+					delete(e.shortIDToPub, ps.shortID)
+				}
+			}
+			delete(e.peers, pk)
 		}
 	}
 	// Prune stale addrToPub entries that no longer match any active peer's current directSession address.
@@ -3323,6 +3434,14 @@ func (e *Engine) cleanupExpired() {
 		}
 	}
 	_ = e.collectOccupiedIPsLocked(1)
+	e.mu.Unlock()
+
+	for _, bs := range expiredBoot {
+		bs.Zero()
+	}
+	for _, hs := range expiredFull {
+		hs.Zero()
+	}
 }
 
 func (e *Engine) computeDirectWGEndpointLocked(ps *peerState) string {

@@ -1137,14 +1137,14 @@ func TestStressHardening_HolePunchLoopProof_And_LostPQRespNoSplitBrain(t *testin
 		if err != nil {
 			return 0, nil, err
 		}
-		resp2, respSess, _, _, err := crypto.ConsumePQInitAndCreateResp(nodeB.pqID, nodeB.pqStore, nodeB.netKeys, 888888, init2)
+		resp2, respSess, _, initTS2, err := crypto.ConsumePQInitAndCreateResp(nodeB.pqID, nodeB.pqStore, nodeB.netKeys, 888888, init2)
 		if err != nil {
 			return 0, nil, err
 		}
 		nodeB.mu.Lock()
 		srcA := nodeB.peers[nodeA.PublicKey()].directSession.remoteAddr
 		nodeB.mu.Unlock()
-		nodeB.stageResponderSession(respSess, srcA, crypto.Key{})
+		nodeB.stageResponderSession(respSess, srcA, crypto.Key{}, initTS2)
 		initSess, _, err := hs2.ConsumePQResp(resp2)
 		if err != nil {
 			return 0, nil, err
@@ -1686,5 +1686,345 @@ func TestSecurityHardening_AllAuditFixes(t *testing.T) {
 	floodNode.mu.Unlock()
 	if err := floodNode.assignSmallestFreeLocalIP(); err != nil {
 		t.Fatalf("P2 #8 regression: single malicious peer OccupiedIPs flood starved IP assignment: %v", err)
+	}
+}
+
+func TestSecurityHardening_ReauditRound1Fixes(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	psk, _ := crypto.GeneratePSK()
+	nodeA := startNode(t, ctx, Config{
+		PSK:           psk,
+		Hostname:      "ra-a",
+		StateDir:      t.TempDir(),
+		ControlPort:   0,
+		WGPort:        59911,
+		PinnedIP:      "192.168.38.1",
+		EnableDHT:     false,
+		EnableTracker: false,
+		DryRunWG:      true,
+		AllowRelay:    true,
+		LinkProbeIntv: 500 * time.Millisecond,
+	})
+	addrA := fmt.Sprintf("127.0.0.1:%d", nodeA.ActualControlPort())
+
+	nodeB := startNode(t, ctx, Config{
+		PSK:            psk,
+		Hostname:       "ra-b",
+		StateDir:       t.TempDir(),
+		ControlPort:    0,
+		WGPort:         59912,
+		PinnedIP:       "192.168.38.2",
+		EnableDHT:      false,
+		EnableTracker:  false,
+		BootstrapPeers: []string{addrA},
+		DryRunWG:       true,
+		AllowRelay:     true,
+		LinkProbeIntv:  500 * time.Millisecond,
+	})
+	waitUntil(t, 12*time.Second, "ra-a and ra-b complete PQ-1RTT handshake", func() bool {
+		aOK, bOK := false, false
+		for _, p := range nodeA.Status().Peers {
+			if p.PublicKey == nodeB.PublicKey().Base64() && p.PQState == "pq-1rtt" && p.DirectReachable {
+				aOK = true
+			}
+		}
+		for _, p := range nodeB.Status().Peers {
+			if p.PublicKey == nodeA.PublicKey().Base64() && p.PQState == "pq-1rtt" && p.DirectReachable {
+				bOK = true
+			}
+		}
+		return aOK && bOK
+	})
+
+	// =========================================================================
+	// 1. [P1 #1] Gossip flood of 512 random pubkeys must NOT starve new peers,
+	//    stale unregistered gossip peers must expire in cleanupExpired(),
+	//    and FrameRelayWGDeliver / FrameDirectWG must NEVER nil-panic even when
+	//    e.peers is completely full of non-evictable peers!
+	// =========================================================================
+	srcA := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(nodeA.ActualControlPort())}
+	for batch := 0; batch < 18; batch++ {
+		gpList := make([]GossipPeer, 0, 32)
+		for i := 0; i < 32; i++ {
+			_, randPub, _ := crypto.GenerateKeyPair()
+			gpList = append(gpList, GossipPeer{
+				PublicKey: randPub.Base64(),
+				Hostname:  fmt.Sprintf("gossip-%d-%d", batch, i),
+			})
+		}
+		nodeB.handleControlMsg(nodeA.PublicKey(), nodeA.pqID.PQKeyID, srcA, crypto.Key{}, &ControlMsg{
+			Type:  MsgPeerExchange,
+			Peers: gpList,
+		})
+	}
+	nodeB.mu.Lock()
+	peersAfterFlood := len(nodeB.peers)
+	nodeB.mu.Unlock()
+	if peersAfterFlood > maxPeers {
+		t.Fatalf("e.peers exceeded maxPeers (%d > %d)", peersAfterFlood, maxPeers)
+	}
+
+	// Even with e.peers full at 512, a brand-new legitimate peer MUST still get a slot by evicting
+	// an unregistered session-less gossip peer!
+	_, legitNewPub, _ := crypto.GenerateKeyPair()
+	nodeB.mu.Lock()
+	psLegit := nodeB.getOrCreatePeerLocked(legitNewPub)
+	nodeB.mu.Unlock()
+	if psLegit == nil {
+		t.Fatalf("P1 #1 regression: malicious Gossip permanently blocked new legitimate peer from e.peers")
+	}
+
+	// Age all unregistered gossip peers past unregisteredPeerTTL and verify cleanupExpired() removes them.
+	nodeB.mu.Lock()
+	for pk, ps := range nodeB.peers {
+		if pk != nodeA.PublicKey() {
+			ps.createdAt = time.Now().Add(-10 * time.Minute)
+			ps.lastSeen = time.Time{}
+		}
+	}
+	nodeB.mu.Unlock()
+	nodeB.cleanupExpired()
+	nodeB.mu.Lock()
+	remainingAfterCleanup := len(nodeB.peers)
+	nodeB.mu.Unlock()
+	if remainingAfterCleanup != 1 {
+		t.Fatalf("expected cleanupExpired to purge all stale unregistered gossip peers, remaining=%d", remainingAfterCleanup)
+	}
+
+	// Test nil-safety of FrameRelayWGDeliver and FrameDirectWG when e.peers is FULL of non-evictable peers!
+	fullNode, err := NewEngine(Config{
+		PSK:         psk,
+		Hostname:    "full-node",
+		StateDir:    t.TempDir(),
+		ControlPort: 0,
+		WGPort:      59915,
+		DryRunWG:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pre-register a legitimate peer in reg (NOT yet in fullNode.peers)
+	_, targetPub, _ := crypto.GenerateKeyPair()
+	_, _, _ = fullNode.reg.Register("192.168.38.99", targetPub, "target-peer", 51820, "", "", false)
+	// Fill fullNode.peers with maxPeers non-evictable (ip != "") entries so getOrCreatePeerLocked(targetPub) returns nil!
+	fullNode.mu.Lock()
+	for i := 0; i < maxPeers; i++ {
+		_, rp, _ := crypto.GenerateKeyPair()
+		fullNode.peers[rp] = &peerState{
+			pubKey:          rp,
+			ip:              fmt.Sprintf("10.0.%d.%d", i/250, (i%250)+1),
+			createdAt:       time.Now(),
+			pendingPings:    make(map[uint64]time.Time),
+			relayCandidates: make(map[crypto.Key]relayCandidate),
+			observedWGEPBy:  make(map[crypto.Key]observedWGEPEntry),
+		}
+	}
+	fullNode.mu.Unlock()
+
+	wgPayload := make([]byte, 32)
+	wgPayload[0] = 0x04
+	// Must NOT panic on FrameRelayWGDeliver when getOrCreatePeerLocked returns nil!
+	relayDeliverFrame := encodeRelayFrame(FrameRelayWGDeliver, targetPub, wgPayload)
+	fullNode.handleTransportFrame(nodeA.PublicKey(), nodeA.pqID.PQKeyID, srcA, crypto.Key{}, relayDeliverFrame)
+	// Must NOT panic on FrameDirectWG when getOrCreatePeerLocked returns nil!
+	directWGFrame := append([]byte{FrameDirectWG}, wgPayload...)
+	fullNode.handleTransportFrame(targetPub, crypto.Key{}, srcA, crypto.Key{}, directWGFrame)
+
+	// Verify FrameDirectWG arriving via relay (non-zero viaRelay) is strictly ignored and does NOT mutate linkMode!
+	nodeB.mu.Lock()
+	nodeB.peers[nodeA.PublicKey()].linkMode = "direct"
+	nodeB.mu.Unlock()
+	_, dummyRelayPub, _ := crypto.GenerateKeyPair()
+	nodeB.handleTransportFrame(nodeA.PublicKey(), nodeA.pqID.PQKeyID, nil, dummyRelayPub, directWGFrame)
+	nodeB.mu.Lock()
+	modeAfterRelayedDirectWG := nodeB.peers[nodeA.PublicKey()].linkMode
+	nodeB.mu.Unlock()
+	if modeAfterRelayedDirectWG != "direct" {
+		t.Fatalf("P1 #1 regression: FrameDirectWG with non-zero viaRelay mutated linkMode to %q", modeAfterRelayedDirectWG)
+	}
+
+	// =========================================================================
+	// 2. [P1 #2] Forged PacketPQInit with now+115s claiming nodeA's PQKeyID
+	//    MUST NOT advance lastHandshakeTS[nodeA] or block nodeA's real handshake;
+	//    once nodeA confirms a real handshake, <= committedTS replay IS rejected!
+	// =========================================================================
+	cachedBOnA, ok := nodeA.pqStore.GetByWGPub(nodeB.PublicKey())
+	if !ok {
+		t.Fatalf("nodeA missing cached PQ PK for nodeB")
+	}
+	// Attacker knows mesh PSK and nodeA's public 32B PQKeyID, but NOT nodeA's McEliece SK or X25519 WGPriv!
+	atkPriv, atkPub, _ := crypto.GenerateKeyPair()
+	spoofedIdentity := &crypto.PQIdentity{
+		WGPriv:  atkPriv,
+		WGPub:   atkPub,
+		PQKeyID: nodeA.pqID.PQKeyID, // impersonating victim nodeA!
+	}
+	futureTS := crypto.TAI64N(time.Now().Add(115 * time.Second))
+	_, forgedInit, err := crypto.NewPQInitiatorHandshakeAt(spoofedIdentity, cachedBOnA, nodeB.netKeys, 991001, futureTS)
+	if err != nil {
+		t.Fatalf("build forged future PacketPQInit: %v", err)
+	}
+	nodeB.mu.Lock()
+	beforeTS := nodeB.lastHandshakeTS[nodeA.pqID.PQKeyID]
+	nodeB.mu.Unlock()
+
+	nodeB.handleNoisePacket(srcA, crypto.Key{}, crypto.Key{}, forgedInit)
+
+	nodeB.mu.Lock()
+	afterForgedTS := nodeB.lastHandshakeTS[nodeA.pqID.PQKeyID]
+	nodeB.mu.Unlock()
+	if afterForgedTS == futureTS || afterForgedTS != beforeTS {
+		t.Fatalf("P1 #2 regression: unconfirmed forged PacketPQInit(+115s) poisoned lastHandshakeTS!")
+	}
+
+	// Now real nodeA performs a legitimate Phase 1 handshake at current time (strictly < futureTS) and confirms it!
+	legitTS := crypto.NextTAI64N()
+	hsLegit, legitInit, err := crypto.NewPQInitiatorHandshakeAt(nodeA.pqID, cachedBOnA, nodeA.netKeys, 991002, legitTS)
+	if err != nil {
+		t.Fatalf("build legit PacketPQInit: %v", err)
+	}
+	respLegit, respSessLegit, _, gotLegitTS, err := crypto.ConsumePQInitAndCreateResp(nodeB.pqID, nodeB.pqStore, nodeB.netKeys, 991003, legitInit)
+	if err != nil {
+		t.Fatalf("ConsumePQInitAndCreateResp: %v", err)
+	}
+	nodeB.mu.Lock()
+	validBeforeCommit := nodeB.isHandshakeTSValidLocked(nodeA.pqID.PQKeyID, gotLegitTS)
+	nodeB.mu.Unlock()
+	if !validBeforeCommit {
+		t.Fatalf("P1 #2 regression: forged +115s PacketPQInit blocked victim's legitimate Phase 1 handshake!")
+	}
+	nodeB.stageResponderSession(respSessLegit, srcA, crypto.Key{}, gotLegitTS)
+	initSessLegit, _, err := hsLegit.ConsumePQResp(respLegit)
+	if err != nil {
+		t.Fatalf("ConsumePQResp: %v", err)
+	}
+	confirmFrame, _ := encodeControlFrame(&ControlMsg{Type: MsgPing, PingID: 77777})
+	nodeB.handleNoisePacket(srcA, crypto.Key{}, crypto.Key{}, initSessLegit.Encrypt(confirmFrame))
+
+	nodeB.mu.Lock()
+	committedTS := nodeB.lastHandshakeTS[nodeA.pqID.PQKeyID]
+	nodeB.mu.Unlock()
+	if committedTS != gotLegitTS {
+		t.Fatalf("expected confirmed handshake to commit lastHandshakeTS")
+	}
+
+	// Now a subsequent PacketPQInit with timestamp <= committedTS (and fresh ephemeral key!) MUST be rejected!
+	_, staleTSInit, err := crypto.NewPQInitiatorHandshakeAt(nodeA.pqID, cachedBOnA, nodeA.netKeys, 991004, gotLegitTS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeReplayDrop := nodeB.droppedReplay.Load()
+	nodeB.handleNoisePacket(srcA, crypto.Key{}, crypto.Key{}, staleTSInit)
+	if nodeB.droppedReplay.Load() <= beforeReplayDrop {
+		t.Fatalf("expected confirmed monotonic lastHandshakeTS to reject <= timestamp PacketPQInit")
+	}
+
+	// =========================================================================
+	// 3. [P2 #3] Forged MAC1-valid PacketPQResp & PacketPQBootstrapResp arriving
+	//    first MUST NOT delete pendingPQFull/pendingPQBoot or break the real response,
+	//    and cleanupExpired() MUST Zero() timed-out pending handshakes!
+	// =========================================================================
+	realSrcB := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(nodeB.ActualControlPort())}
+
+	// 3a. Phase 0 (pendingPQBoot)
+	bsA, bootInit, err := crypto.NewPQBootstrapInitiator(nodeA.pqID, nodeA.netKeys, 992001)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realBootResp, _, _, err := crypto.ConsumePQBootstrapInit(nodeB.pqID, nodeB.netKeys, 992002, bootInit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgedBootResp := append([]byte(nil), realBootResp...)
+	forgedBootResp[len(forgedBootResp)-crypto.MAC1Size-1] ^= 0xAA
+	macBoot := crypto.ComputePQMAC1(nodeA.netKeys.MAC1Key, forgedBootResp[:len(forgedBootResp)-crypto.MAC1Size])
+	copy(forgedBootResp[len(forgedBootResp)-crypto.MAC1Size:], macBoot[:])
+
+	nodeA.mu.Lock()
+	nodeA.pendingPQBoot[992001] = &pendingPQBootstrap{
+		bs:         bsA,
+		remoteAddr: realSrcB,
+		targetPub:  nodeB.PublicKey(),
+		createdAt:  time.Now(),
+	}
+	nodeA.mu.Unlock()
+	// Forged response arrives first -> must be dropped WITHOUT removing pendingPQBoot[992001]
+	nodeA.handleNoisePacket(realSrcB, crypto.Key{}, crypto.Key{}, forgedBootResp)
+	nodeA.mu.Lock()
+	_, bootStillPending := nodeA.pendingPQBoot[992001]
+	nodeA.mu.Unlock()
+	if !bootStillPending {
+		t.Fatalf("P2 #3 regression: forged MAC1-valid PacketPQBootstrapResp deleted pendingPQBoot entry!")
+	}
+	// Real response arrives next -> must succeed and remove pendingPQBoot[992001]
+	nodeA.handleNoisePacket(realSrcB, crypto.Key{}, crypto.Key{}, realBootResp)
+	nodeA.mu.Lock()
+	_, bootAfterReal := nodeA.pendingPQBoot[992001]
+	nodeA.mu.Unlock()
+	if bootAfterReal {
+		t.Fatalf("expected real PacketPQBootstrapResp to succeed and clean up pendingPQBoot[992001]")
+	}
+
+	// 3b. Phase 1 (pendingPQFull)
+	hsA, pqInit2, err := crypto.NewPQInitiatorHandshake(nodeA.pqID, cachedBOnA, nodeA.netKeys, 993001)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realPQResp2, _, _, _, err := crypto.ConsumePQInitAndCreateResp(nodeB.pqID, nodeB.pqStore, nodeB.netKeys, 993002, pqInit2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgedPQResp2 := append([]byte(nil), realPQResp2...)
+	forgedPQResp2[len(forgedPQResp2)-crypto.MAC1Size-1] ^= 0x55
+	macFull := crypto.ComputePQMAC1(nodeA.netKeys.MAC1Key, forgedPQResp2[:len(forgedPQResp2)-crypto.MAC1Size])
+	copy(forgedPQResp2[len(forgedPQResp2)-crypto.MAC1Size:], macFull[:])
+
+	nodeA.mu.Lock()
+	nodeA.pendingPQFull[993001] = &pendingPQHandshake{
+		hs:         hsA,
+		remoteAddr: realSrcB,
+		targetPub:  nodeB.PublicKey(),
+		createdAt:  time.Now(),
+	}
+	nodeA.mu.Unlock()
+	// Forged response arrives first -> must NOT delete or corrupt pendingPQFull[993001]
+	nodeA.handleNoisePacket(realSrcB, crypto.Key{}, crypto.Key{}, forgedPQResp2)
+	nodeA.mu.Lock()
+	_, fullStillPending := nodeA.pendingPQFull[993001]
+	nodeA.mu.Unlock()
+	if !fullStillPending {
+		t.Fatalf("P2 #3 regression: forged MAC1-valid PacketPQResp deleted pendingPQFull entry!")
+	}
+	// Real response arrives next -> must succeed and install session!
+	nodeA.handleNoisePacket(realSrcB, crypto.Key{}, crypto.Key{}, realPQResp2)
+	nodeA.mu.Lock()
+	_, fullAfterReal := nodeA.pendingPQFull[993001]
+	_, hasSession := nodeA.sessionsByIdx[993001]
+	nodeA.mu.Unlock()
+	if fullAfterReal || !hasSession {
+		t.Fatalf("expected real PacketPQResp to succeed after forged response (stillPending=%v hasSession=%v)", fullAfterReal, hasSession)
+	}
+
+	// 3c. Expired pendingPQBoot / pendingPQFull are Zero()'d by cleanupExpired()
+	bsExp, _, err := crypto.NewPQBootstrapInitiator(nodeA.pqID, nodeA.netKeys, 994001)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hsExp, _, err := crypto.NewPQInitiatorHandshake(nodeA.pqID, cachedBOnA, nodeA.netKeys, 994002)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeA.mu.Lock()
+	nodeA.pendingPQBoot[994001] = &pendingPQBootstrap{bs: bsExp, createdAt: time.Now().Add(-1 * time.Minute)}
+	nodeA.pendingPQFull[994002] = &pendingPQHandshake{hs: hsExp, createdAt: time.Now().Add(-1 * time.Minute)}
+	nodeA.mu.Unlock()
+	nodeA.cleanupExpired()
+	if _, _, err := bsExp.ConsumePQBootstrapResp(realBootResp); err == nil {
+		t.Fatalf("expected timed-out pendingPQBoot to be zeroed by cleanupExpired()")
+	}
+	if _, _, err := hsExp.ConsumePQResp(realPQResp2); err == nil {
+		t.Fatalf("expected timed-out pendingPQFull to be zeroed by cleanupExpired()")
 	}
 }

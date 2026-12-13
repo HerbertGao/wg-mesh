@@ -22,7 +22,7 @@ The master PSK is a 256-bit `crypto/rand` secret. Using keyed `BLAKE2s-256(key=P
 
 | Derived Material | Domain Tag | Size | Purpose |
 |---|---|---|---|
-| `InfoHashKey` / `RotatingInfoHash` | `wg-mesh-v1:bt-infohash-key:<subnet>` + UTC day epoch (`24h`) | 20 B | Daily rotating 160-bit hash announced/queried on DHT & Trackers with previous-epoch boundary overlap (opt-out via `--static-infohash`) |
+| `InfoHashKey` / `RotatingInfoHash` | `wg-mesh-v2:bt-infohash-rot:<subnet>` + UTC day epoch (`24h`) | 20 B | Daily rotating 160-bit hash announced/queried on DHT & Trackers with previous-epoch boundary overlap (opt-out via `--static-infohash`) |
 | `MAC1Key` | `wg-mesh-v1:mac1-key:<subnet>` | 32 B | Constant-time 16-byte `MAC1` packet authentication before expensive KEM/DH work |
 | `NoisePSK` | `wg-mesh-v1:noise-psk:<subnet>` | 32 B | Mixed into control-plane handshake chaining key and transcript hash |
 | `WGPresharedKey` | `wg-mesh-v1:wg-data-psk:<subnet>` | 32 B | Baseline fallback WireGuard PSK before per-pair PQ PSK is rotated in |

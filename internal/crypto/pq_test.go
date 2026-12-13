@@ -2,8 +2,10 @@ package crypto
 
 import (
 	"bytes"
+	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestPQSingleMTUSizesAndFull1RTTHandshake(t *testing.T) {
@@ -273,5 +275,181 @@ func TestPQSingleMTUSizesAndFull1RTTHandshake(t *testing.T) {
 	}
 	if _, _, err := hsImpX.ConsumePQResp(impRespX); err == nil {
 		t.Fatalf("imposter without X25519 WGPriv must fail Phase 1 Msg2 decryption (ssX mismatch)!")
+	}
+}
+
+func TestPQSecurity_ForgedRespPreservesPendingStateAndZero(t *testing.T) {
+	psk, _ := GeneratePSK()
+	netKeys := DeriveNetworkKeys(psk, "192.168.38.0/24")
+
+	wgPrivA, wgPubA, _ := GenerateKeyPair()
+	wgPrivB, wgPubB, _ := GenerateKeyPair()
+	idA, err := GeneratePQIdentity(wgPrivA, wgPubA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idB, err := GeneratePQIdentity(wgPrivB, wgPubB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storeA, _ := NewPQKeyStore("")
+	storeB, _ := NewPQKeyStore("")
+	cachedB, err := storeA.Put(idB.PQKeyID, wgPubB, idB.PKBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeB.Put(idA.PQKeyID, wgPubA, idA.PKBytes); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Phase 0: forged MAC1-valid PacketPQBootstrapResp must NOT corrupt pending PQBootstrapState!
+	bsA, bootInit, err := NewPQBootstrapInitiator(idA, netKeys, 1111)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realBootResp, bootSessB, _, err := ConsumePQBootstrapInit(idB, netKeys, 2222, bootInit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgedBootResp := append([]byte(nil), realBootResp...)
+	forgedBootResp[len(forgedBootResp)-MAC1Size-1] ^= 0xFF // corrupt AEAD ciphertext/tag
+	forgedBootResp = appendPQMAC1(netKeys.MAC1Key, forgedBootResp[:len(forgedBootResp)-MAC1Size])
+
+	if _, _, err := bsA.ConsumePQBootstrapResp(forgedBootResp); err == nil {
+		t.Fatalf("expected forged Phase 0 response to fail AEAD verification")
+	}
+	// Real response arriving afterwards MUST still succeed!
+	bootSessA, _, err := bsA.ConsumePQBootstrapResp(realBootResp)
+	if err != nil {
+		t.Fatalf("forged Phase 0 response corrupted pending PQBootstrapState; real response failed: %v", err)
+	}
+	if pt, err := bootSessB.Decrypt(bootSessA.Encrypt([]byte("boot-ok"))); err != nil || string(pt) != "boot-ok" {
+		t.Fatalf("Phase 0 transport failed after forged response recovery: %v %q", err, pt)
+	}
+
+	// 2. Phase 1: forged MAC1-valid PacketPQResp must NOT corrupt pending PQHandshakeState!
+	hsA, pqInit, err := NewPQInitiatorHandshake(idA, cachedB, netKeys, 3333)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realPQResp, sessB, _, _, err := ConsumePQInitAndCreateResp(idB, storeB, netKeys, 4444, pqInit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgedPQResp := append([]byte(nil), realPQResp...)
+	forgedPQResp[len(forgedPQResp)-MAC1Size-1] ^= 0xFF // corrupt AEAD ciphertext/tag
+	forgedPQResp = appendPQMAC1(netKeys.MAC1Key, forgedPQResp[:len(forgedPQResp)-MAC1Size])
+
+	if _, _, err := hsA.ConsumePQResp(forgedPQResp); err == nil {
+		t.Fatalf("expected forged Phase 1 response to fail AEAD verification")
+	}
+	// Real response arriving afterwards MUST still succeed!
+	sessA, _, err := hsA.ConsumePQResp(realPQResp)
+	if err != nil {
+		t.Fatalf("forged Phase 1 response corrupted pending PQHandshakeState; real response failed: %v", err)
+	}
+	if sessA.WGPairPSK != sessB.WGPairPSK {
+		t.Fatalf("WGPairPSK mismatch after forged response recovery")
+	}
+
+	// 3. Exported Zero() wipes ephemeral keys and marks state completed
+	bsExpire, _, err := NewPQBootstrapInitiator(idA, netKeys, 5555)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bsExpire.Zero()
+	if !bsExpire.ephX25519SK.IsZero() {
+		t.Fatalf("expected PQBootstrapState.Zero() to wipe ephX25519SK")
+	}
+	if _, _, err := bsExpire.ConsumePQBootstrapResp(realBootResp); err == nil {
+		t.Fatalf("expected zeroed PQBootstrapState to reject responses")
+	}
+
+	hsExpire, _, err := NewPQInitiatorHandshake(idA, cachedB, netKeys, 6666)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hsExpire.Zero()
+	if !hsExpire.ephX25519SK.IsZero() {
+		t.Fatalf("expected PQHandshakeState.Zero() to wipe ephX25519SK")
+	}
+	if _, _, err := hsExpire.ConsumePQResp(realPQResp); err == nil {
+		t.Fatalf("expected zeroed PQHandshakeState to reject responses")
+	}
+}
+
+func TestPQKeyStore_BoundedEvictionProtectsPinned(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewPQKeyStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.SetMaxEntries(3)
+
+	// Reuse one valid McEliece PK with distinct WGPubs -> unique valid PQKeyIDs without 5x keygen overhead.
+	privBase, pubBase, _ := GenerateKeyPair()
+	baseID, err := GeneratePQIdentity(privBase, pubBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	makePeer := func() (Key, Key) {
+		_, pub, _ := GenerateKeyPair()
+		return pub, ComputePQKeyID(pub, baseID.PKBytes)
+	}
+
+	pubPinned, idPinned := makePeer()
+	pubOld, idOld := makePeer()
+	pubMid, idMid := makePeer()
+	pubNew, idNew := makePeer()
+	pubOverflow, idOverflow := makePeer()
+
+	// Pin pubPinned BEFORE inserting so it is protected from eviction.
+	store.PinWGPub(pubPinned, idPinned)
+	if _, err := store.Put(idPinned, pubPinned, baseID.PKBytes); err != nil {
+		t.Fatalf("Put pinned: %v", err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	if _, err := store.Put(idOld, pubOld, baseID.PKBytes); err != nil {
+		t.Fatalf("Put old: %v", err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	if _, err := store.Put(idMid, pubMid, baseID.PKBytes); err != nil {
+		t.Fatalf("Put mid: %v", err)
+	}
+	time.Sleep(5 * time.Millisecond)
+
+	// Store is now at maxEntries=3 (pinned, old, mid). Inserting pubNew MUST evict pubOld (oldest unpinned)
+	// from BOTH memory and disk, while preserving pubPinned and pubMid!
+	if _, err := store.Put(idNew, pubNew, baseID.PKBytes); err != nil {
+		t.Fatalf("Put new (should evict oldest unpinned): %v", err)
+	}
+	if store.Count() != 3 {
+		t.Fatalf("expected store count=3 after eviction, got %d", store.Count())
+	}
+	if !store.HasPQID(idPinned) {
+		t.Fatalf("pinned peer was evicted!")
+	}
+	if store.HasPQID(idOld) {
+		t.Fatalf("oldest unpinned peer should have been evicted from memory")
+	}
+	if !store.HasPQID(idMid) || !store.HasPQID(idNew) {
+		t.Fatalf("newer peers should remain cached")
+	}
+	if _, err := os.Stat(filepath.Join(dir, idOld.Hex()+".pk")); !os.IsNotExist(err) {
+		t.Fatalf("evicted peer's .pk file was not removed from disk: %v", err)
+	}
+
+	// Now pin all 3 remaining entries (by WGPub and IP) and verify a 4th Put is rejected with ErrPQKeyStoreFull
+	// without leaving an orphan .pk file on disk!
+	store.PinWGPub(pubMid, idMid)
+	store.PinIP("192.168.38.99", idNew)
+	if _, err := store.Put(idOverflow, pubOverflow, baseID.PKBytes); err != ErrPQKeyStoreFull {
+		t.Fatalf("expected ErrPQKeyStoreFull when all cached entries are pinned, got %v", err)
+	}
+	if store.HasPQID(idOverflow) {
+		t.Fatalf("overflow peer must not be inserted into full pinned store")
+	}
+	if _, err := os.Stat(filepath.Join(dir, idOverflow.Hex()+".pk")); !os.IsNotExist(err) {
+		t.Fatalf("rejected overflow peer must not leave orphan .pk file on disk")
 	}
 }
