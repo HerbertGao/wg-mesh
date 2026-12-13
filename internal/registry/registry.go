@@ -19,10 +19,92 @@ import (
 
 var (
 	ErrInvalidIP          = errors.New("ip address not usable in subnet")
+	ErrInvalidHostname    = errors.New("invalid hostname")
+	ErrInvalidEndpoint    = errors.New("invalid endpoint")
 	ErrIPConflict         = errors.New("ip address already permanently registered to a different public key")
 	ErrPubKeyAlreadyBound = errors.New("public key already permanently bound to another ip address")
 	ErrNoFreeIP           = errors.New("no free ip addresses left in subnet")
 )
+
+// ValidateHostname checks that s is a safe hostname matching ^[a-zA-Z0-9._-]{1,63}$ (no CR/LF or INI metacharacters).
+func ValidateHostname(s string) bool {
+	if len(s) == 0 || len(s) > 63 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// SanitizeHostname strips invalid characters and truncates to 63 characters.
+func SanitizeHostname(s string) string {
+	var sb strings.Builder
+	for i := 0; i < len(s) && sb.Len() < 63; i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
+			sb.WriteByte(c)
+		}
+	}
+	return sb.String()
+}
+
+// ValidateEndpoint strictly parses an IPv4 ip:port endpoint using netip.ParseAddrPort (rejects domains, CR/LF, port 0).
+func ValidateEndpoint(s string) (string, bool) {
+	if s == "" {
+		return "", false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] <= 0x20 || s[i] >= 0x7f {
+			return "", false
+		}
+	}
+	ap, err := netip.ParseAddrPort(s)
+	if err != nil || !ap.IsValid() || !ap.Addr().Is4() || ap.Port() == 0 {
+		return "", false
+	}
+	return ap.String(), true
+}
+
+func writeFileAtomic0600(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".ip-registry-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := f.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = f.Close()
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	ok = true
+	return nil
+}
 
 // Binding represents a permanently locked (first-come, first-served) IP -> PublicKey (+ 32B PQKeyID) registration.
 type Binding struct {
@@ -111,6 +193,10 @@ func (r *Registry) loadJSON(path string) error {
 		if b == nil || b.PublicKey == "" {
 			continue
 		}
+		pk, err := crypto.ParseKey(b.PublicKey)
+		if err != nil || pk.IsZero() {
+			continue
+		}
 		if b.IP == "" {
 			b.IP = ip
 		}
@@ -118,6 +204,24 @@ func (r *Registry) loadJSON(path string) error {
 			continue
 		}
 		cp := *b
+		cp.PublicKey = pk.Base64()
+		if cp.Hostname != "" && !ValidateHostname(cp.Hostname) {
+			cp.Hostname = SanitizeHostname(cp.Hostname)
+		}
+		if cp.Endpoint != "" {
+			if clean, ok := ValidateEndpoint(cp.Endpoint); ok {
+				cp.Endpoint = clean
+			} else {
+				cp.Endpoint = ""
+			}
+		}
+		if cp.ControlEndpoint != "" {
+			if clean, ok := ValidateEndpoint(cp.ControlEndpoint); ok {
+				cp.ControlEndpoint = clean
+			} else {
+				cp.ControlEndpoint = ""
+			}
+		}
 		r.byIP[cp.IP] = &cp
 		r.byPubKey[cp.PublicKey] = &cp
 	}
@@ -139,23 +243,32 @@ func (r *Registry) importFromWireGuardConf(path string) error {
 		if section != "peer" || curPub == "" || curAllowed == "" {
 			return
 		}
+		pk, err := crypto.ParseKey(curPub)
+		if err != nil || pk.IsZero() {
+			return
+		}
+		cleanPub := pk.Base64()
+		cleanEP := ""
+		if ep, ok := ValidateEndpoint(curEndpoint); ok {
+			cleanEP = ep
+		}
 		for _, part := range strings.Split(curAllowed, ",") {
 			part = strings.TrimSpace(part)
 			if pfx, err := netip.ParsePrefix(part); err == nil && pfx.Bits() == 32 {
 				ipStr := pfx.Addr().String()
 				if r.isUsableHostIPString(ipStr) {
 					if _, exists := r.byIP[ipStr]; !exists {
-						if _, pkExists := r.byPubKey[curPub]; !pkExists {
+						if _, pkExists := r.byPubKey[cleanPub]; !pkExists {
 							now := time.Now().UTC()
 							b := &Binding{
 								IP:           ipStr,
-								PublicKey:    curPub,
-								Endpoint:     curEndpoint,
+								PublicKey:    cleanPub,
+								Endpoint:     cleanEP,
 								RegisteredAt: now,
 								LastSeen:     now,
 							}
 							r.byIP[ipStr] = b
-							r.byPubKey[curPub] = b
+							r.byPubKey[cleanPub] = b
 						}
 					}
 				}
@@ -196,9 +309,6 @@ func (r *Registry) saveLocked() error {
 	if r.filePath == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(r.filePath), 0o700); err != nil {
-		return err
-	}
 	p := persistedRegistry{
 		Subnet:   r.prefix.String(),
 		Bindings: r.byIP,
@@ -208,11 +318,7 @@ func (r *Registry) saveLocked() error {
 		return err
 	}
 	data = append(data, '\n')
-	tmp := r.filePath + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, r.filePath)
+	return writeFileAtomic0600(r.filePath, data)
 }
 
 func (r *Registry) isUsableHostIP(ip netip.Addr) bool {
@@ -240,12 +346,34 @@ func (r *Registry) isUsableHostIPString(s string) bool {
 	return r.isUsableHostIP(ip.Unmap())
 }
 
-// Register enforces First-Come, First-Served, register-once IP ownership.
+// IsUsableHostIPString reports whether s is a valid usable host IPv4 address within the mesh subnet.
+func (r *Registry) IsUsableHostIPString(s string) bool {
+	return r.isUsableHostIPString(strings.TrimSpace(s))
+}
+
+// Register enforces First-Come, First-Served, register-once IP ownership and validates metadata fields.
 // Returns (changed bool, existingOwnerPub string, err error).
 func (r *Registry) Register(ipStr string, pubKey crypto.Key, hostname string, wgPort uint16, endpoint string, controlEndpoint string, isLocal bool) (bool, string, error) {
 	ip, err := netip.ParseAddr(strings.TrimSpace(ipStr))
 	if err != nil || !r.isUsableHostIP(ip.Unmap()) {
 		return false, "", fmt.Errorf("%w: %q not in usable range of %s", ErrInvalidIP, ipStr, r.prefix)
+	}
+	if hostname != "" && !ValidateHostname(hostname) {
+		return false, "", fmt.Errorf("%w: %q", ErrInvalidHostname, hostname)
+	}
+	if endpoint != "" {
+		clean, ok := ValidateEndpoint(endpoint)
+		if !ok {
+			return false, "", fmt.Errorf("%w: %q", ErrInvalidEndpoint, endpoint)
+		}
+		endpoint = clean
+	}
+	if controlEndpoint != "" {
+		clean, ok := ValidateEndpoint(controlEndpoint)
+		if !ok {
+			return false, "", fmt.Errorf("%w: %q", ErrInvalidEndpoint, controlEndpoint)
+		}
+		controlEndpoint = clean
 	}
 	ipStr = ip.Unmap().String()
 	pubB64 := pubKey.Base64()
@@ -357,6 +485,9 @@ func (r *Registry) ReassignLocalIP(oldIP string, newIP string, localPub crypto.K
 	ip, err := netip.ParseAddr(strings.TrimSpace(newIP))
 	if err != nil || !r.isUsableHostIP(ip.Unmap()) {
 		return fmt.Errorf("%w: %s", ErrInvalidIP, newIP)
+	}
+	if hostname != "" && !ValidateHostname(hostname) {
+		hostname = SanitizeHostname(hostname)
 	}
 	newIPStr := ip.Unmap().String()
 	pubB64 := localPub.Base64()

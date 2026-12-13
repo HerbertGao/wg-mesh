@@ -3,9 +3,14 @@ package discovery
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -32,6 +37,45 @@ func TestBencodeRoundTrip(t *testing.T) {
 	dict := dec.(map[string]any)
 	if string(dict["q"].([]byte)) != "get_peers" {
 		t.Fatalf("unexpected decoded q: %v", dict["q"])
+	}
+}
+
+func TestBencodeSecurity_IntOverflowDepthAndElementLimits(t *testing.T) {
+	// 1. P0 #1: 64-bit signed int overflow string length (previously caused wraparound + make([]byte, MaxInt64) panic!)
+	overflowPayloads := [][]byte{
+		[]byte("9223372036854775807:a"),
+		[]byte("9223372036854775800:abcdef"),
+		[]byte("d1:a9223372036854775807:xe"),
+		[]byte("999999999999999999999999:a"),
+		[]byte("1000000:a"),
+	}
+	for _, p := range overflowPayloads {
+		if _, err := BencodeDecode(p); err == nil {
+			t.Fatalf("expected overflow/oversized bencode %q to return error", string(p))
+		}
+	}
+
+	// 2. Deep nesting must fail with ErrBencodeTooDeep (no stack overflow)
+	deep := make([]byte, 0, 200)
+	for i := 0; i < 64; i++ {
+		deep = append(deep, 'l')
+	}
+	for i := 0; i < 64; i++ {
+		deep = append(deep, 'e')
+	}
+	if _, err := BencodeDecode(deep); !errors.Is(err, ErrBencodeTooDeep) {
+		t.Fatalf("expected ErrBencodeTooDeep on 64-deep list, got %v", err)
+	}
+
+	// 3. Excessive element count must fail with ErrBencodeTooComplex
+	many := make([]byte, 0, 10000)
+	many = append(many, 'l')
+	for i := 0; i < maxBencodeElements+50; i++ {
+		many = append(many, 'i', '1', 'e')
+	}
+	many = append(many, 'e')
+	if _, err := BencodeDecode(many); !errors.Is(err, ErrBencodeTooComplex) {
+		t.Fatalf("expected ErrBencodeTooComplex on >%d elements, got %v", maxBencodeElements, err)
 	}
 }
 
@@ -124,6 +168,131 @@ func TestBEP5DHTAnnounceAndDiscover(t *testing.T) {
 	mu.Unlock()
 	if !ok {
 		t.Fatalf("DHT node B did not discover node A (%v); found=%v", wantA, found)
+	}
+}
+
+func TestDHTSecurity_UnsolicitedResponseAndTokenVerification(t *testing.T) {
+	var ih [20]byte
+	copy(ih[:], "wg-mesh-sec-infohash")
+
+	var peerHits atomic.Int32
+	var sentResponses [][]byte
+	var sentMu sync.Mutex
+
+	dht := NewDHTClient(ih, 51821, false, nil, func(addr *net.UDPAddr, data []byte) error {
+		sentMu.Lock()
+		sentResponses = append(sentResponses, append([]byte(nil), data...))
+		sentMu.Unlock()
+		return nil
+	}, func(ap netip.AddrPort, source string) {
+		peerHits.Add(1)
+	})
+
+	// 1. Unsolicited BEP 5 response carrying fake peer values MUST be dropped completely (prevents ~200x amplification!)
+	fakeVictim := []byte{198, 51, 100, 99, 0xCA, 0x6D} // 198.51.100.99:51821
+	unsolicitedResp, _ := BencodeEncode(map[string]any{
+		"t": []byte("abcd"),
+		"y": "r",
+		"r": map[string]any{
+			"id":     []byte("12345678901234567890"),
+			"token":  []byte("spoofed-tok"),
+			"values": []any{fakeVictim, fakeVictim, fakeVictim},
+		},
+	})
+	attackerSrc := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 50), Port: 6881}
+	dht.HandlePacket(attackerSrc, unsolicitedResp)
+	if peerHits.Load() != 0 {
+		t.Fatalf("unsolicited DHT response must NOT invoke onPeer; got %d hits", peerHits.Load())
+	}
+	known, _, _, _ := dht.Stats()
+	if known != 0 || len(dht.tokens) != 0 {
+		t.Fatalf("unsolicited DHT response must NOT pollute knownNodes(%d) or tokens(%d)", known, len(dht.tokens))
+	}
+
+	// 2. Response with matching tx ID but WRONG source IP/port MUST also be dropped!
+	ch := make(chan map[string]any, 1)
+	dht.mu.Lock()
+	dht.pending["tx99"] = pendingDHTQuery{
+		ch:     ch,
+		target: netip.MustParseAddrPort("198.51.100.10:6881"),
+		query:  "get_peers",
+	}
+	dht.mu.Unlock()
+	wrongSrcResp, _ := BencodeEncode(map[string]any{
+		"t": []byte("tx99"),
+		"y": "r",
+		"r": map[string]any{
+			"id":     []byte("12345678901234567890"),
+			"values": []any{fakeVictim},
+		},
+	})
+	dht.HandlePacket(attackerSrc, wrongSrcResp)
+	if peerHits.Load() != 0 {
+		t.Fatalf("DHT response from wrong source IP must NOT be accepted")
+	}
+
+	// 3. announce_peer with forged/missing token MUST be rejected (no localPeers entry, no onPeer callback!)
+	forgedAnnounce, _ := BencodeEncode(map[string]any{
+		"t": []byte("aa"),
+		"y": "q",
+		"q": "announce_peer",
+		"a": map[string]any{
+			"id":        []byte("12345678901234567890"),
+			"info_hash": ih[:],
+			"port":      51821,
+			"token":     []byte("badtoken"),
+		},
+	})
+	dht.HandlePacket(attackerSrc, forgedAnnounce)
+	if peerHits.Load() != 0 || len(dht.localPeers) != 0 {
+		t.Fatalf("forged announce_peer token must be rejected: hits=%d localPeers=%d", peerHits.Load(), len(dht.localPeers))
+	}
+
+	// 4. announce_peer with valid HMAC token obtained from makeToken(src) MUST succeed!
+	validTok := dht.makeToken(attackerSrc)
+	validAnnounce, _ := BencodeEncode(map[string]any{
+		"t": []byte("bb"),
+		"y": "q",
+		"q": "announce_peer",
+		"a": map[string]any{
+			"id":        []byte("12345678901234567890"),
+			"info_hash": ih[:],
+			"port":      51821,
+			"token":     validTok,
+		},
+	})
+	dht.HandlePacket(attackerSrc, validAnnounce)
+	if peerHits.Load() != 1 || len(dht.localPeers) != 1 {
+		t.Fatalf("valid announce_peer token should succeed: hits=%d localPeers=%d", peerHits.Load(), len(dht.localPeers))
+	}
+}
+
+func TestTrackerSecurity_NoDefaultPlaintextHTTPAndGenericHeaders(t *testing.T) {
+	for _, tr := range DefaultTrackers {
+		if strings.HasPrefix(strings.ToLower(tr), "http://") {
+			t.Fatalf("DefaultTrackers must not contain plaintext http:// tracker: %s", tr)
+		}
+	}
+
+	var gotUA, gotPeerID string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		gotPeerID = r.URL.Query().Get("peer_id")
+		resp, _ := BencodeEncode(map[string]any{"interval": 60, "peers": []byte{}})
+		_, _ = w.Write(resp)
+	}))
+	defer srv.Close()
+
+	var ih [20]byte
+	copy(ih[:], "wg-mesh-hdr-test1234")
+	tc := NewTrackerClient(ih, 51821, []string{srv.URL + "/announce"}, nil)
+	tc.AnnounceAll(context.Background())
+
+	if strings.Contains(strings.ToLower(gotUA), "wg-mesh") {
+		t.Fatalf("tracker User-Agent must not leak wg-mesh fingerprint: %q", gotUA)
+	}
+	if strings.HasPrefix(gotPeerID, "-WM0100-") {
+		t.Fatalf("tracker peer_id must not use conspicuous -WM0100- prefix: %q", gotPeerID)
 	}
 }
 

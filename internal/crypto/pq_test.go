@@ -27,23 +27,23 @@ func TestPQSingleMTUSizesAndFull1RTTHandshake(t *testing.T) {
 	}
 	netKeys := DeriveNetworkKeys(psk, "192.168.38.0/24")
 
-	_, wgPubA, err := GenerateKeyPair()
+	wgPrivA, wgPubA, err := GenerateKeyPair()
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, wgPubB, err := GenerateKeyPair()
+	wgPrivB, wgPubB, err := GenerateKeyPair()
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	dir := t.TempDir()
 	idPathA := filepath.Join(dir, "a-pq-static.key")
-	idA, err := LoadOrGeneratePQIdentity(idPathA, wgPubA)
+	idA, err := LoadOrGeneratePQIdentity(idPathA, wgPrivA, wgPubA)
 	if err != nil {
 		t.Fatalf("gen idA: %v", err)
 	}
 	// Reloading from disk must preserve exact 32-byte PQKeyID and keys
-	idAReload, err := LoadOrGeneratePQIdentity(idPathA, wgPubA)
+	idAReload, err := LoadOrGeneratePQIdentity(idPathA, wgPrivA, wgPubA)
 	if err != nil {
 		t.Fatalf("reload idA: %v", err)
 	}
@@ -51,7 +51,7 @@ func TestPQSingleMTUSizesAndFull1RTTHandshake(t *testing.T) {
 		t.Fatalf("reloaded PQIdentity mismatch")
 	}
 
-	idB, err := LoadOrGeneratePQIdentity(filepath.Join(dir, "b-pq-static.key"), wgPubB)
+	idB, err := LoadOrGeneratePQIdentity(filepath.Join(dir, "b-pq-static.key"), wgPrivB, wgPubB)
 	if err != nil {
 		t.Fatalf("gen idB: %v", err)
 	}
@@ -65,7 +65,7 @@ func TestPQSingleMTUSizesAndFull1RTTHandshake(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Phase 0 Bootstrap 1-RTT handshake (PSK + ephemeral sntrup761 + X25519 + SHA-512)
+	// 1. Phase 0 Bootstrap 1-RTT handshake (PSK + ephemeral sntrup761 + hybrid static X25519 + SHA-512)
 	bsA, bootInit, err := NewPQBootstrapInitiator(idA, netKeys, 101)
 	if err != nil {
 		t.Fatalf("NewPQBootstrapInitiator: %v", err)
@@ -77,18 +77,26 @@ func TestPQSingleMTUSizesAndFull1RTTHandshake(t *testing.T) {
 	// Wrong PSK must fail MAC1 immediately
 	wrongPSK, _ := GeneratePSK()
 	wrongKeys := DeriveNetworkKeys(wrongPSK, "192.168.38.0/24")
-	if _, _, err := ConsumePQBootstrapInit(idB, wrongKeys, 201, bootInit); err != ErrMAC1Failed {
+	if _, _, _, err := ConsumePQBootstrapInit(idB, wrongKeys, 201, bootInit); err != ErrMAC1Failed {
 		t.Fatalf("expected ErrMAC1Failed on wrong PSK bootstrap, got %v", err)
 	}
 
-	bootResp, bootSessB, err := ConsumePQBootstrapInit(idB, netKeys, 201, bootInit)
+	// Tampering senderIndex in Msg1 (and recomputing MAC1 with known PSK) must break AEAD due to transcript binding!
+	tamperedBootInit := append([]byte(nil), bootInit...)
+	tamperedBootInit[1] ^= 0x01
+	tamperedBootInit = appendPQMAC1(netKeys.MAC1Key, tamperedBootInit[:len(tamperedBootInit)-MAC1Size])
+	if _, _, _, err := ConsumePQBootstrapInit(idB, netKeys, 201, tamperedBootInit); err != ErrDecryptFailed {
+		t.Fatalf("expected ErrDecryptFailed on tampered localIndex in Phase 0 Msg1, got %v", err)
+	}
+
+	bootResp, bootSessB, _, err := ConsumePQBootstrapInit(idB, netKeys, 201, bootInit)
 	if err != nil {
 		t.Fatalf("ConsumePQBootstrapInit: %v", err)
 	}
 	if len(bootResp) != PQBootstrapRespSize {
 		t.Fatalf("bootResp len=%d want=%d", len(bootResp), PQBootstrapRespSize)
 	}
-	bootSessA, err := bsA.ConsumePQBootstrapResp(bootResp)
+	bootSessA, _, err := bsA.ConsumePQBootstrapResp(bootResp)
 	if err != nil {
 		t.Fatalf("ConsumePQBootstrapResp: %v", err)
 	}
@@ -98,21 +106,46 @@ func TestPQSingleMTUSizesAndFull1RTTHandshake(t *testing.T) {
 	if bootSessA.RemotePQKeyID != idB.PQKeyID || bootSessB.RemotePQKeyID != idA.PQKeyID {
 		t.Fatalf("bootstrap did not exchange 32-byte PQKeyIDs")
 	}
-	// Verify bootstrap channel encrypts/decrypts properly
 	ctBoot := bootSessA.Encrypt([]byte("pk-chunk-test"))
 	ptBoot, err := bootSessB.Decrypt(ctBoot)
 	if err != nil || string(ptBoot) != "pk-chunk-test" {
 		t.Fatalf("bootstrap transport failed: %v %q", err, ptBoot)
 	}
 
-	// 2. Verify 32-byte digest & pin enforcement in PQKeyStore
+	// 1b. Phase 0 X25519 Static Ownership Proof: attacker holding PSK tries to impersonate A's WGPub without wgPrivA!
+	evilPriv, _, _ := GenerateKeyPair()
+	imposterBootID := &PQIdentity{
+		WGPriv:  evilPriv,   // wrong X25519 private key!
+		WGPub:   idA.WGPub,  // claiming victim A's WGPub!
+		PQKeyID: idA.PQKeyID,
+		SK:      idA.SK,
+		PK:      idA.PK,
+		PKBytes: idA.PKBytes,
+	}
+	bsImp, impBootInit, err := NewPQBootstrapInitiator(imposterBootID, netKeys, 102)
+	if err != nil {
+		t.Fatal(err)
+	}
+	impBootResp, _, _, err := ConsumePQBootstrapInit(idB, netKeys, 202, impBootInit)
+	if err != nil {
+		t.Fatalf("responder processes init: %v", err)
+	}
+	if _, _, err := bsImp.ConsumePQBootstrapResp(impBootResp); err == nil {
+		t.Fatalf("Phase 0 imposter without victim's X25519 WGPriv MUST fail to decrypt Msg2!")
+	}
+
+	// 2. Verify 32-byte digest & pin enforcement in PQKeyStore (including zero PQKeyID rejection!)
 	badPK := pkClone(idB.PKBytes)
 	badPK[1234] ^= 0x01
 	if _, err := storeA.Put(idB.PQKeyID, wgPubB, badPK); err == nil {
 		t.Fatalf("expected tampered McEliece PK to fail 32-byte SHA-512 verification")
 	}
 	storeA.PinWGPub(wgPubB, idB.PQKeyID)
-	fakeID, _ := GeneratePQIdentity(wgPubB)
+	storeA.PinIP("192.168.38.2", idB.PQKeyID)
+	if err := storeA.CheckIPPin("192.168.38.2", Key{}); err == nil {
+		t.Fatalf("expected zero PQKeyID to be rejected when IP pin exists")
+	}
+	fakeID, _ := GeneratePQIdentity(wgPrivB, wgPubB)
 	if _, err := storeA.Put(fakeID.PQKeyID, wgPubB, fakeID.PKBytes); err == nil {
 		t.Fatalf("expected mismatched pinned 32-byte PQKeyID to be rejected")
 	}
@@ -129,7 +162,7 @@ func TestPQSingleMTUSizesAndFull1RTTHandshake(t *testing.T) {
 	if len(pqInit0) != PQInitSize {
 		t.Fatalf("pqInit0 len=%d want=%d", len(pqInit0), PQInitSize)
 	}
-	if _, _, gotID, err := ConsumePQInitAndCreateResp(idB, storeB, netKeys, 401, pqInit0); err != ErrUnknownRemotePQKey || gotID != idA.PQKeyID {
+	if _, _, gotID, _, err := ConsumePQInitAndCreateResp(idB, storeB, netKeys, 401, pqInit0); err != ErrUnknownRemotePQKey || gotID != idA.PQKeyID {
 		t.Fatalf("expected ErrUnknownRemotePQKey with initPQID=A, got err=%v id=%s", err, gotID.Short())
 	}
 	_ = hsA0
@@ -147,19 +180,27 @@ func TestPQSingleMTUSizesAndFull1RTTHandshake(t *testing.T) {
 		t.Fatalf("reloaded PQKeyStore missing cached B")
 	}
 
-	// 3. Phase 1 Full 1-RTT Single-MTU Handshake (sntrup761 + mceliece348864f + X25519 + SHA-512)
+	// 3. Phase 1 Full 1-RTT Single-MTU Handshake (sntrup761 + mceliece348864f + hybrid static X25519 + SHA-512)
 	hsA, pqInit, err := NewPQInitiatorHandshake(idA, cachedBReload, netKeys, 501)
 	if err != nil {
 		t.Fatalf("NewPQInitiatorHandshake: %v", err)
 	}
-	pqResp, sessB, gotInitID, err := ConsumePQInitAndCreateResp(idB, storeB, netKeys, 601, pqInit)
+	// Tampering senderIndex in Phase 1 Msg1 must fail AEAD due to transcript binding!
+	tamperedPQInit := append([]byte(nil), pqInit...)
+	tamperedPQInit[1] ^= 0x01
+	tamperedPQInit = appendPQMAC1(netKeys.MAC1Key, tamperedPQInit[:len(tamperedPQInit)-MAC1Size])
+	if _, _, _, _, err := ConsumePQInitAndCreateResp(idB, storeB, netKeys, 601, tamperedPQInit); err != ErrDecryptFailed {
+		t.Fatalf("expected ErrDecryptFailed on tampered localIndex in Phase 1 Msg1, got %v", err)
+	}
+
+	pqResp, sessB, gotInitID, _, err := ConsumePQInitAndCreateResp(idB, storeB, netKeys, 601, pqInit)
 	if err != nil {
 		t.Fatalf("ConsumePQInitAndCreateResp: %v", err)
 	}
 	if gotInitID != idA.PQKeyID || len(pqResp) != PQRespSize {
 		t.Fatalf("unexpected pqResp len=%d initID=%s", len(pqResp), gotInitID.Short())
 	}
-	sessA, err := hsA.ConsumePQResp(pqResp)
+	sessA, _, err := hsA.ConsumePQResp(pqResp)
 	if err != nil {
 		t.Fatalf("ConsumePQResp: %v", err)
 	}
@@ -185,31 +226,52 @@ func TestPQSingleMTUSizesAndFull1RTTHandshake(t *testing.T) {
 		t.Fatalf("PQ decrypt B->A failed: %v %q", err, pt2)
 	}
 
-	// 4. Imposter test: attacker knows mesh PSK AND claims idA.PQKeyID, but lacks idA.SK!
-	fakeA := &PQIdentity{
+	// 4a. Imposter test (lacks McEliece SK, even if it had wgPrivA):
+	fakeAMc := &PQIdentity{
+		WGPriv:  idA.WGPriv,
 		WGPub:   idA.WGPub,
-		PQKeyID: idA.PQKeyID, // impersonating A's 32B ID!
-		SK:      fakeID.SK,   // wrong McEliece SK!
+		PQKeyID: idA.PQKeyID,
+		SK:      fakeID.SK, // wrong McEliece SK!
 		PK:      idA.PK,
 		PKBytes: idA.PKBytes,
 	}
-	hsImp, impInit, err := NewPQInitiatorHandshake(fakeA, cachedBReload, netKeys, 701)
+	hsImp, impInit, err := NewPQInitiatorHandshake(fakeAMc, cachedBReload, netKeys, 701)
 	if err != nil {
 		t.Fatal(err)
 	}
-	impResp, sessBImp, _, err := ConsumePQInitAndCreateResp(idB, storeB, netKeys, 801, impInit)
+	impResp, sessBImp, _, _, err := ConsumePQInitAndCreateResp(idB, storeB, netKeys, 801, impInit)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sessImp, err := hsImp.ConsumePQResp(impResp)
+	sessImp, _, err := hsImp.ConsumePQResp(impResp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Implicit rejection in Classic McEliece means imposter derives completely different keys!
 	if sessImp.WGPairPSK == sessBImp.WGPairPSK {
 		t.Fatalf("imposter without McEliece SK must NOT derive matching WGPairPSK!")
 	}
 	if _, err := sessBImp.Decrypt(sessImp.Encrypt([]byte("spoofed"))); err == nil {
 		t.Fatalf("imposter without McEliece SK must NOT decrypt/encrypt valid transport packets!")
+	}
+
+	// 4b. Hybrid X25519 Imposter test (even if it had McEliece SK, lacks X25519 wgPrivA!):
+	fakeAX := &PQIdentity{
+		WGPriv:  evilPriv, // wrong X25519 WGPriv!
+		WGPub:   idA.WGPub,
+		PQKeyID: idA.PQKeyID,
+		SK:      idA.SK,
+		PK:      idA.PK,
+		PKBytes: idA.PKBytes,
+	}
+	hsImpX, impInitX, err := NewPQInitiatorHandshake(fakeAX, cachedBReload, netKeys, 702)
+	if err != nil {
+		t.Fatal(err)
+	}
+	impRespX, _, _, _, err := ConsumePQInitAndCreateResp(idB, storeB, netKeys, 802, impInitX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := hsImpX.ConsumePQResp(impRespX); err == nil {
+		t.Fatalf("imposter without X25519 WGPriv must fail Phase 1 Msg2 decryption (ssX mismatch)!")
 	}
 }

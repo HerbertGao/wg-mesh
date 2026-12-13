@@ -8,7 +8,17 @@ import (
 	"strconv"
 )
 
-var ErrInvalidBencode = errors.New("invalid bencode")
+const (
+	maxBencodeDepth     = 16
+	maxBencodeElements  = 2048
+	maxBencodeStringLen = 512 * 1024
+)
+
+var (
+	ErrInvalidBencode    = errors.New("invalid bencode")
+	ErrBencodeTooDeep    = errors.New("bencode nesting depth exceeded")
+	ErrBencodeTooComplex = errors.New("bencode element limit exceeded")
+)
 
 // BencodeEncode encodes Go values (string, []byte, int, int64, []any, map[string]any) to bencode.
 func BencodeEncode(v any) ([]byte, error) {
@@ -71,21 +81,28 @@ func encodeValue(buf *bytes.Buffer, v any) error {
 	return nil
 }
 
-// BencodeDecode decodes a single bencoded value (returns string/[]byte as string, int as int64,
-// list as []any, dict as map[string]any).
+// BencodeDecode decodes a single bencoded value with strict overflow, nesting depth, and element limits.
 func BencodeDecode(data []byte) (any, error) {
-	val, _, err := decodeValue(data, 0)
+	count := 0
+	val, _, err := decodeValue(data, 0, 0, &count)
 	return val, err
 }
 
-func decodeValue(data []byte, pos int) (any, int, error) {
-	if pos >= len(data) {
+func decodeValue(data []byte, pos int, depth int, count *int) (any, int, error) {
+	if depth > maxBencodeDepth {
+		return nil, pos, ErrBencodeTooDeep
+	}
+	*count++
+	if *count > maxBencodeElements {
+		return nil, pos, ErrBencodeTooComplex
+	}
+	if pos < 0 || pos >= len(data) {
 		return nil, pos, ErrInvalidBencode
 	}
 	switch data[pos] {
 	case 'i':
 		end := bytes.IndexByte(data[pos+1:], 'e')
-		if end < 0 {
+		if end <= 0 || end > 24 {
 			return nil, pos, ErrInvalidBencode
 		}
 		numBytes := data[pos+1 : pos+1+end]
@@ -98,7 +115,7 @@ func decodeValue(data []byte, pos int) (any, int, error) {
 		pos++
 		list := make([]any, 0)
 		for pos < len(data) && data[pos] != 'e' {
-			item, next, err := decodeValue(data, pos)
+			item, next, err := decodeValue(data, pos, depth+1, count)
 			if err != nil {
 				return nil, pos, err
 			}
@@ -113,7 +130,7 @@ func decodeValue(data []byte, pos int) (any, int, error) {
 		pos++
 		dict := make(map[string]any)
 		for pos < len(data) && data[pos] != 'e' {
-			keyAny, next, err := decodeValue(data, pos)
+			keyAny, next, err := decodeValue(data, pos, depth+1, count)
 			if err != nil {
 				return nil, pos, err
 			}
@@ -121,7 +138,7 @@ func decodeValue(data []byte, pos int) (any, int, error) {
 			if !ok {
 				return nil, pos, ErrInvalidBencode
 			}
-			val, next2, err := decodeValue(data, next)
+			val, next2, err := decodeValue(data, next, depth+1, count)
 			if err != nil {
 				return nil, next, err
 			}
@@ -137,17 +154,24 @@ func decodeValue(data []byte, pos int) (any, int, error) {
 			return nil, pos, ErrInvalidBencode
 		}
 		colon := bytes.IndexByte(data[pos:], ':')
-		if colon < 0 {
+		if colon <= 0 || colon > 19 {
 			return nil, pos, ErrInvalidBencode
 		}
-		n, err := strconv.Atoi(string(data[pos : pos+colon]))
-		if err != nil || n < 0 {
+		lenBytes := data[pos : pos+colon]
+		for _, ch := range lenBytes {
+			if ch < '0' || ch > '9' {
+				return nil, pos, ErrInvalidBencode
+			}
+		}
+		n64, err := strconv.ParseInt(string(lenBytes), 10, 64)
+		if err != nil || n64 < 0 || n64 > maxBencodeStringLen {
 			return nil, pos, ErrInvalidBencode
 		}
 		start := pos + colon + 1
-		if start+n > len(data) {
+		if start > len(data) || n64 > int64(len(data)-start) {
 			return nil, pos, ErrInvalidBencode
 		}
+		n := int(n64)
 		out := make([]byte, n)
 		copy(out, data[start:start+n])
 		return out, start + n, nil

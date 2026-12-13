@@ -3,16 +3,24 @@ package crypto
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"golang.org/x/crypto/blake2s"
 	"golang.org/x/crypto/curve25519"
 )
 
-const KeySize = 32
+const (
+	KeySize = 32
+
+	// DefaultInfoHashRotationWindow is the time window for rotating BitTorrent DHT/Tracker InfoHash
+	// to reduce long-term passive correlation on public discovery infrastructure.
+	DefaultInfoHashRotationWindow = 24 * time.Hour
+)
 
 // Key represents a 32-byte cryptographic key (Curve25519 private/public or symmetric PSK).
 type Key [KeySize]byte
@@ -20,6 +28,23 @@ type Key [KeySize]byte
 func (k Key) IsZero() bool {
 	var zero Key
 	return k == zero
+}
+
+// Zero overwrites key material in place.
+func (k *Key) Zero() {
+	if k == nil {
+		return
+	}
+	for i := range k {
+		k[i] = 0
+	}
+}
+
+// ZeroBytes overwrites a byte slice in place to minimize secret lifetime in memory.
+func ZeroBytes(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
 }
 
 func (k Key) Base64() string {
@@ -119,10 +144,11 @@ func DH(priv, pub Key) (Key, error) {
 // DerivedNetworkKeys holds domain-separated cryptographic keys derived from the master PSK.
 // External observers seeing InfoHash on DHT/Trackers cannot reverse the master PSK or other keys.
 type DerivedNetworkKeys struct {
-	InfoHash       [20]byte // 20-byte BitTorrent DHT & Tracker info_hash
+	InfoHash       [20]byte // Static 20-byte BitTorrent DHT & Tracker info_hash
+	InfoHashKey    Key      // 32-byte key for deriving time-window rotating discovery info_hashes
 	MAC1Key        Key      // 32-byte key for WireGuard-style stateless MAC1 packet authentication
-	NoisePSK       Key      // 32-byte PSK mixed into Noise_XXpsk0 handshake
-	WGPresharedKey Key      // 32-byte WireGuard [Peer] PresharedKey for post-quantum data-plane security
+	NoisePSK       Key      // 32-byte PSK mixed into PQ handshakes
+	WGPresharedKey Key      // 32-byte fallback WireGuard [Peer] PresharedKey
 }
 
 func deriveDomainKey(domain string, psk Key) Key {
@@ -138,10 +164,40 @@ func DeriveNetworkKeys(psk Key, subnetCIDR string) DerivedNetworkKeys {
 	var d DerivedNetworkKeys
 	ihFull := deriveDomainKey("wg-mesh-v1:bt-infohash:"+subnetCIDR, psk)
 	copy(d.InfoHash[:], ihFull[:20])
+	d.InfoHashKey = deriveDomainKey("wg-mesh-v2:bt-infohash-rot:"+subnetCIDR, psk)
 	d.MAC1Key = deriveDomainKey("wg-mesh-v1:mac1-key:"+subnetCIDR, psk)
 	d.NoisePSK = deriveDomainKey("wg-mesh-v1:noise-psk:"+subnetCIDR, psk)
 	d.WGPresharedKey = deriveDomainKey("wg-mesh-v1:wg-data-psk:"+subnetCIDR, psk)
 	return d
+}
+
+// RotatingInfoHash derives the current and previous time-windowed 20-byte discovery InfoHashes
+// from the domain-separated InfoHashKey so public DHT/Tracker traffic rotates periodically
+// while maintaining seamless overlap across window boundaries.
+func (d DerivedNetworkKeys) RotatingInfoHash(now time.Time, window time.Duration) (cur [20]byte, prev [20]byte) {
+	if window <= 0 {
+		window = DefaultInfoHashRotationWindow
+	}
+	winSec := int64(window / time.Second)
+	if winSec <= 0 {
+		winSec = 1
+	}
+	epoch := now.UTC().Unix() / winSec
+	cur = deriveEpochInfoHash(d.InfoHashKey, epoch)
+	prev = deriveEpochInfoHash(d.InfoHashKey, epoch-1)
+	return cur, prev
+}
+
+func deriveEpochInfoHash(key Key, epoch int64) [20]byte {
+	var epBuf [8]byte
+	binary.BigEndian.PutUint64(epBuf[:], uint64(epoch))
+	h, _ := blake2s.New256(key[:])
+	h.Write([]byte("wg-mesh-ih-epoch:"))
+	h.Write(epBuf[:])
+	sum := h.Sum(nil)
+	var out [20]byte
+	copy(out[:], sum[:20])
+	return out
 }
 
 // ComputeMAC1 computes a 16-byte WireGuard-style BLAKE2s-128 keyed MAC over data.
@@ -152,4 +208,16 @@ func ComputeMAC1(mac1Key Key, data []byte) [16]byte {
 	var mac [16]byte
 	copy(mac[:], sum[:16])
 	return mac
+}
+
+// ComputeRawWGMAC computes an 8-byte keyed BLAKE2s-64 MAC authenticating single-layer raw WG mux/relay
+// packets (0x0A/0x0B/0x0C) without double-encrypting the WireGuard payload.
+func ComputeRawWGMAC(key Key, header []byte, wgPayload []byte) [8]byte {
+	h, _ := blake2s.New256(key[:])
+	h.Write(header)
+	h.Write(wgPayload)
+	sum := h.Sum(nil)
+	var out [8]byte
+	copy(out[:], sum[:8])
+	return out
 }

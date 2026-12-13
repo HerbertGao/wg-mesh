@@ -19,6 +19,7 @@ import (
 	"github.com/vincent-163/wg-mesh/internal/crypto"
 	"github.com/vincent-163/wg-mesh/internal/discovery"
 	"github.com/vincent-163/wg-mesh/internal/mesh"
+	"github.com/vincent-163/wg-mesh/internal/wg"
 )
 
 func main() {
@@ -46,7 +47,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintf(os.Stderr, `wg-mesh - Zero-config automatic WireGuard mesh with BitTorrent DHT, BT Tracker, Gossip Peer Discovery, Noise_XXpsk0 Auth & Auto-Relay
+	fmt.Fprintf(os.Stderr, `wg-mesh - Zero-config automatic WireGuard mesh with BitTorrent DHT, BT Tracker, Gossip Peer Discovery, PQ-1RTT Hybrid Auth & Auto-Relay
 
 Usage:
   wg-mesh gen-psk [--out /etc/wg-mesh/psk.key]
@@ -64,7 +65,7 @@ Usage:
   wg-mesh registry [--socket /etc/wg-mesh/wg-mesh.sock]
       Show immutable FCFS IP->PublicKey registry and conflict log.
 
-  wg-mesh info-hash --psk <PSK> | --psk-file <path> [--subnet 192.168.38.0/24]
+  wg-mesh info-hash --psk <PSK> | --psk-file <path> [--subnet 192.168.38.0/24] [--static]
       Display the derived 20-byte BitTorrent info_hash (without revealing the PSK).
 `)
 }
@@ -115,6 +116,7 @@ func cmdInfoHash(args []string) {
 	pskStr := fs.String("psk", "", "Master PSK (base64 or hex)")
 	pskFile := fs.String("psk-file", "", "File containing master PSK")
 	subnet := fs.String("subnet", "192.168.38.0/24", "Mesh subnet CIDR")
+	staticIH := fs.Bool("static", false, "Print legacy static InfoHash instead of current rotating daily InfoHash")
 	_ = fs.Parse(args)
 
 	psk, err := loadPSK(*pskStr, *pskFile)
@@ -122,7 +124,12 @@ func cmdInfoHash(args []string) {
 		log.Fatal(err)
 	}
 	d := crypto.DeriveNetworkKeys(psk, *subnet)
-	fmt.Println(discovery.FormatInfoHash(d.InfoHash))
+	if *staticIH {
+		fmt.Println(discovery.FormatInfoHash(d.InfoHash))
+		return
+	}
+	cur, _ := d.RotatingInfoHash(time.Now(), crypto.DefaultInfoHashRotationWindow)
+	fmt.Println(discovery.FormatInfoHash(cur))
 }
 
 func cmdRun(args []string) {
@@ -150,7 +157,12 @@ func cmdRun(args []string) {
 	pqRekeyIntv := fs.Duration("pq-rekey-interval", 120*time.Second, "Periodic 1-RTT post-quantum rekey interval")
 	peerPQKeys := fs.String("peer-pq-key", "", "Optional comma-separated 32-byte PQKeyID pins (<ip>=<base64_or_hex>)")
 	excludeLANSubnets := fs.String("exclude-lan-subnet", "", "Optional comma-separated private CIDRs to exclude from LAN-first discovery (e.g. other overlay VPN subnets)")
+	staticInfoHash := fs.Bool("static-infohash", false, "Use legacy static InfoHash instead of daily rotating InfoHash")
 	_ = fs.Parse(args)
+
+	if err := wg.ValidateInterfaceName(*iface); err != nil {
+		log.Fatalf("invalid --iface: %v", err)
+	}
 
 	psk, err := loadPSK(*pskStr, *pskFile)
 	if err != nil {
@@ -189,6 +201,7 @@ func cmdRun(args []string) {
 		LinkProbeIntv:     *probeIntv,
 		PQRekeyIntv:       *pqRekeyIntv,
 		ExcludeLANSubnets: splitCSV(*excludeLANSubnets),
+		StaticInfoHash:    *staticInfoHash,
 	}
 
 	eng, err := mesh.NewEngine(cfg)

@@ -52,10 +52,24 @@ type Config struct {
 	DryRunWG       bool              // if true, write wireguard.conf without running ip/wg commands
 	DisableDirect  bool              // testing/NAT simulation: force relay-only mode for peers where relay exists
 	AllowRelay     bool              // default true: allow forwarding packets for other authenticated peers
-	LinkProbeIntv     time.Duration     // default 4s: control PING & link switch evaluation interval
-	PQRekeyIntv       time.Duration     // default 120s: periodic 1-RTT PQ rekey interval
-	ExcludeLANSubnets []string          // optional private CIDRs (e.g. other overlay subnets) excluded from LAN-first peering
+	LinkProbeIntv         time.Duration // default 4s: control PING & link switch evaluation interval
+	PQRekeyIntv           time.Duration // default 120s: periodic 1-RTT PQ rekey interval
+	ExcludeLANSubnets     []string      // optional private CIDRs (e.g. other overlay subnets) excluded from LAN-first peering
+	AllowPrivateDiscovery bool          // testing only: allow loopback/private endpoints from DHT/Tracker/Gossip/HolePunch
+	StaticInfoHash        bool          // if true, use legacy static InfoHash instead of daily rotating InfoHash
 }
+
+const (
+	maxPeers                = 512
+	maxSeenEph              = 8192
+	maxLANEndpointsPerPeer  = 8
+	maxRemoteOccupiedIPs    = 1024
+	maxOccupiedIPsPerMsg    = 256
+	maxObservedWGEPObserver = 32
+	observedWGEPTTL         = 5 * time.Minute
+	remoteOccupiedTTL       = 10 * time.Minute
+	seenEphRetention        = 5 * time.Minute // strictly > 2 * MaxHandshakeSkew (4m)
+)
 
 func (c *Config) applyDefaults() {
 	if c.Subnet == "" {
@@ -84,10 +98,15 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Hostname == "" {
 		h, _ := os.Hostname()
-		if h == "" {
-			h = "wg-mesh-node"
+		c.Hostname = registry.SanitizeHostname(h)
+		if c.Hostname == "" {
+			c.Hostname = "wg-mesh-node"
 		}
-		c.Hostname = h
+	} else {
+		c.Hostname = registry.SanitizeHostname(c.Hostname)
+		if c.Hostname == "" {
+			c.Hostname = "wg-mesh-node"
+		}
 	}
 	if c.DiscoveryWait <= 0 {
 		c.DiscoveryWait = 5 * time.Second
@@ -116,12 +135,9 @@ type pendingPQHandshake struct {
 	createdAt  time.Time
 }
 
-type pendingHandshake struct {
-	hs          *crypto.HandshakeState
-	remoteAddr  *net.UDPAddr
-	viaRelay    crypto.Key // zero if direct UDP
-	isInitiator bool
-	createdAt   time.Time
+type observedWGEPEntry struct {
+	ep     string
+	seenAt time.Time
 }
 
 type activeSession struct {
@@ -134,31 +150,29 @@ type activeSession struct {
 }
 
 type peerState struct {
-	pubKey           crypto.Key
-	pqKeyID          crypto.Key // 32-byte SHA-512 commitment to peer's (WGPub || ClassicMcEliecePK)
-	wgPairPSK        crypto.Key // Per-peer PQ-derived 32-byte WireGuard PresharedKey
+	pubKey             crypto.Key
+	pqKeyID            crypto.Key // 32-byte SHA-512 commitment to peer's (WGPub || ClassicMcEliecePK)
+	wgPairPSK          crypto.Key // Per-peer PQ-derived 32-byte WireGuard PresharedKey
 	pqHandshakeCount   int
 	lastPQRekey        time.Time
 	lastPQRekeyAttempt time.Time
-	bootstrapSession   *activeSession
-	pqSync           *pqSyncState
 	ip                 string
 	hostname           string
-	shortID            uint32
+	shortID            uint64
 	rawWGCap           bool
 	wgPort             uint16
 	remoteCtrlPort     uint16 // peer's self-reported local control UDP port (to detect port-translating NAT)
 	peerBehindNAT      bool
-	observedWGEP       string                // observed public ip:wg_port of this peer (from kernel `wg show` or gossip)
-	observedWGEPBy     map[crypto.Key]string // observerPub -> reported public ip:wg_port (detects Cone vs Symmetric NAT)
-	wgSymmetricNAT     bool                  // true if peer's :51820 NAT mapping changes per destination
-	controlEndpoint    string                // latest active direct ip:ctrl_port (LAN preferred when reachable)
-	wanEndpoint     string   // latest known public WAN ip:ctrl_port
-	lanEndpoints    []string // peer-advertised private LAN ip:ctrl_port endpoints
-	lastLANProbe    time.Time
-	directSession   *activeSession
-	relayedSession  *activeSession
-	lastSeen        time.Time
+	observedWGEP       string                           // observed public ip:wg_port of this peer (from kernel `wg show` or gossip)
+	observedWGEPBy     map[crypto.Key]observedWGEPEntry // observerPub -> reported public ip:wg_port with TTL
+	wgSymmetricNAT     bool                             // true if peer's :51820 NAT mapping changes per destination
+	controlEndpoint    string                           // latest active direct ip:ctrl_port (LAN preferred when reachable)
+	wanEndpoint        string                           // latest known public WAN ip:ctrl_port
+	lanEndpoints       []string                         // peer-advertised private LAN ip:ctrl_port endpoints (<=8)
+	lastLANProbe       time.Time
+	directSession      *activeSession
+	relayedSession     *activeSession
+	lastSeen           time.Time
 
 	// Direct health & RTT tracking
 	directRTTMs         int64
@@ -212,31 +226,39 @@ type Engine struct {
 	localIPLocked     bool // true once at least one peer accepted our IP or pinned/persisted
 	localPeerAckCount int
 	observedEndpoint  string
-	remoteOccupied    map[string]struct{}
+	remoteOccupied    map[string]map[crypto.Key]time.Time // subnet IP -> reporting peer pubkey -> last seen
 	discoveredCh      chan struct{}
 	discoveredOnce    bool
 
-	handshakes         map[uint32]*pendingHandshake
 	pendingPQBoot      map[uint32]*pendingPQBootstrap
 	pendingPQFull      map[uint32]*pendingPQHandshake
+	bootSessions       map[uint32]*bootstrapPeerState // strictly isolated Phase 0 state (never touches e.peers)
 	sessionsByIdx      map[uint32]*activeSession
 	peers              map[crypto.Key]*peerState
-	selfShortID        uint32
-	addrToPub          map[string]crypto.Key // authenticated direct ip:ctrl_port -> peer pubkey (O(1) raw WG auth)
-	shortIDToPub       map[uint32]crypto.Key // deterministic 32-bit ShortID -> peer pubkey (O(1) raw relay)
-	shortIDCollided    map[uint32]bool
-	selfObservedWGEPs  map[crypto.Key]string // observerPub -> our own public ip:wg_port reported by public peers
+	selfShortID        uint64
+	addrToPub          map[string]crypto.Key // active direct ip:ctrl_port -> peer pubkey (cleaned in cleanupExpired)
+	shortIDToPub       map[uint64]crypto.Key // deterministic 64-bit ShortID -> active authenticated peer pubkey
+	shortIDCollided    map[uint64]bool
+	selfObservedWGEPs  map[crypto.Key]observedWGEPEntry // observerPub -> our own public ip:wg_port with TTL
 	selfObservedWGEP   string
 	selfWGSymmetricNAT bool
 	wgStatsCache       map[string]wg.PeerRuntimeStats
 	candidates         map[string]time.Time // candidate control endpoints (ip:port) -> last dialed
 	candidateFails     map[string]int       // consecutive unanswered dial attempts for exponential backoff
 	holePunchRelayRate map[string]time.Time // rate-limit key ("fromPub->targetPub") -> last relay forward time
+	needBootstrapRate  map[crypto.Key]time.Time
 	selfEndpoints      map[string]bool
 	seenEph            map[crypto.Key]time.Time
+	lastHandshakeTS    map[crypto.Key][crypto.TAI64NSize]byte // per-peer strictly monotonic TAI64N replay defense
 	pingSeq            atomic.Uint64
 
+	// Global token bucket for external DHT/Tracker discovery dials (isolated from hsCh!)
+	discRateTokens float64
+	discRateLast   time.Time
+
 	hsCh      chan func()
+	discCh    chan func()
+	dhtCh     chan func()
 	hsRunning atomic.Bool
 	hsWg      sync.WaitGroup
 
@@ -254,9 +276,13 @@ func NewEngine(cfg Config) (*Engine, error) {
 	if cfg.PSK.IsZero() {
 		return nil, errors.New("PSK is required")
 	}
+	if err := wg.ValidateInterfaceName(cfg.Interface); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
 		return nil, fmt.Errorf("mkdir %s: %w", cfg.StateDir, err)
 	}
+	_ = os.Chmod(cfg.StateDir, 0o700)
 
 	netKeys := crypto.DeriveNetworkKeys(cfg.PSK, cfg.Subnet)
 	reg, err := registry.NewRegistry(cfg.Subnet, cfg.RegistryPath, cfg.WireGuardConf)
@@ -267,7 +293,7 @@ func NewEngine(cfg Config) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	pqID, err := crypto.LoadOrGeneratePQIdentity(cfg.PQIdentityPath, wgMgr.PublicKey())
+	pqID, err := crypto.LoadOrGeneratePQIdentity(cfg.PQIdentityPath, wgMgr.PrivateKey(), wgMgr.PublicKey())
 	if err != nil {
 		return nil, fmt.Errorf("load/generate PQ static identity: %w", err)
 	}
@@ -303,26 +329,32 @@ func NewEngine(cfg Config) (*Engine, error) {
 		wgMgr:               wgMgr,
 		reg:                 reg,
 		excludedLANPrefixes: excludedLAN,
-		startedAt:      time.Now(),
-		remoteOccupied: make(map[string]struct{}),
-		discoveredCh:   make(chan struct{}),
-		handshakes:         make(map[uint32]*pendingHandshake),
+		startedAt:          time.Now(),
+		remoteOccupied:     make(map[string]map[crypto.Key]time.Time),
+		discoveredCh:       make(chan struct{}),
 		pendingPQBoot:      make(map[uint32]*pendingPQBootstrap),
 		pendingPQFull:      make(map[uint32]*pendingPQHandshake),
+		bootSessions:       make(map[uint32]*bootstrapPeerState),
 		sessionsByIdx:      make(map[uint32]*activeSession),
 		peers:              make(map[crypto.Key]*peerState),
 		selfShortID:        crypto.ComputeShortID(wgMgr.PublicKey()),
 		addrToPub:          make(map[string]crypto.Key),
-		shortIDToPub:       make(map[uint32]crypto.Key),
-		shortIDCollided:    make(map[uint32]bool),
-		selfObservedWGEPs:  make(map[crypto.Key]string),
+		shortIDToPub:       make(map[uint64]crypto.Key),
+		shortIDCollided:    make(map[uint64]bool),
+		selfObservedWGEPs:  make(map[crypto.Key]observedWGEPEntry),
 		wgStatsCache:       make(map[string]wg.PeerRuntimeStats),
 		candidates:         make(map[string]time.Time),
 		candidateFails:     make(map[string]int),
 		holePunchRelayRate: make(map[string]time.Time),
+		needBootstrapRate:  make(map[crypto.Key]time.Time),
 		selfEndpoints:      make(map[string]bool),
 		seenEph:            make(map[crypto.Key]time.Time),
+		lastHandshakeTS:    make(map[crypto.Key][crypto.TAI64NSize]byte),
+		discRateTokens:     20,
+		discRateLast:       time.Now(),
 		hsCh:               make(chan func(), 128),
+		discCh:             make(chan func(), 64),
+		dhtCh:              make(chan func(), 64),
 		syncCh:             make(chan struct{}, 1),
 	}
 
@@ -354,10 +386,14 @@ func NewEngine(cfg Config) (*Engine, error) {
 		}
 		if pk, err := crypto.ParseKey(b.PublicKey); err == nil {
 			ps := e.getOrCreatePeerLocked(pk)
+			if ps == nil {
+				continue
+			}
 			ps.ip = b.IP
 			ps.hostname = b.Hostname
 			ps.wgPort = b.WGPort
 			ps.controlEndpoint = b.ControlEndpoint
+			e.registerPeerShortIDLocked(ps)
 			if b.PQKeyID != "" {
 				if pqIDKey, err := crypto.ParseKey(b.PQKeyID); err == nil {
 					ps.pqKeyID = pqIDKey
@@ -374,7 +410,23 @@ func NewEngine(cfg Config) (*Engine, error) {
 func (e *Engine) PublicKey() crypto.Key         { return e.wgMgr.PublicKey() }
 func (e *Engine) PQKeyID() crypto.Key           { return e.pqID.PQKeyID }
 func (e *Engine) PQKeyStore() *crypto.PQKeyStore { return e.pqStore }
-func (e *Engine) InfoHash() [20]byte            { return e.netKeys.InfoHash }
+func (e *Engine) InfoHash() [20]byte {
+	if e.cfg.StaticInfoHash {
+		return e.netKeys.InfoHash
+	}
+	cur, _ := e.netKeys.RotatingInfoHash(time.Now(), crypto.DefaultInfoHashRotationWindow)
+	return cur
+}
+
+func (e *Engine) activeInfoHashProvider() discovery.InfoHashProvider {
+	if e.cfg.StaticInfoHash {
+		ih := e.netKeys.InfoHash
+		return func() ([20]byte, [20]byte) { return ih, ih }
+	}
+	return func() ([20]byte, [20]byte) {
+		return e.netKeys.RotatingInfoHash(time.Now(), crypto.DefaultInfoHashRotationWindow)
+	}
+}
 func (e *Engine) LocalIP() netip.Addr {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -438,13 +490,50 @@ func (e *Engine) Run(ctx context.Context) error {
 			}
 		}()
 	}
+	// Dedicated isolated worker for external DHT/Tracker discovery dials (cannot starve hsCh!)
+	e.hsWg.Add(1)
+	go func() {
+		defer e.hsWg.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case fn := <-e.discCh:
+				if fn != nil {
+					fn()
+				}
+			}
+		}
+	}()
+	// Dedicated isolated worker for DHT bencode/UDP parsing with panic recovery (cannot stall or crash udpReadLoop!)
+	e.hsWg.Add(1)
+	go func() {
+		defer e.hsWg.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case fn := <-e.dhtCh:
+				if fn != nil {
+					func() {
+						defer func() {
+							if r := recover(); r != nil {
+								log.Printf("[dht] recovered from packet handler panic: %v", r)
+							}
+						}()
+						fn()
+					}()
+				}
+			}
+		}
+	}()
 	defer func() {
 		e.hsRunning.Store(false)
 		e.hsWg.Wait()
 	}()
 
 	log.Printf("[wg-mesh] starting node host=%s pubkey=%s pq_id=%s suite=%s info_hash=%x ctrl_udp=:%d wg_udp=:%d subnet=%s cached_pq_pks=%d",
-		e.cfg.Hostname, e.wgMgr.PublicKey().Short(), e.pqID.PQKeyID.Short(), crypto.PQSuiteName, e.netKeys.InfoHash, actualPort, e.cfg.WGPort, e.cfg.Subnet, e.pqStore.Count())
+		e.cfg.Hostname, e.wgMgr.PublicKey().Short(), e.pqID.PQKeyID.Short(), crypto.PQSuiteName, e.InfoHash(), actualPort, e.cfg.WGPort, e.cfg.Subnet, e.pqStore.Count())
 
 	// Start local Unix API
 	if err := e.startLocalAPI(ctx); err != nil {
@@ -457,7 +546,7 @@ func (e *Engine) Run(ctx context.Context) error {
 	// Start DHT (multiplexed on same UDP socket)
 	if e.cfg.EnableDHT {
 		e.dht = discovery.NewDHTClient(
-			e.netKeys.InfoHash,
+			e.InfoHash(),
 			actualPort,
 			true, // implied_port=1 works accurately through NAT!
 			e.cfg.DHTBootstrap,
@@ -467,12 +556,14 @@ func (e *Engine) Run(ctx context.Context) error {
 			},
 			e.onCandidateDiscovered,
 		)
+		e.dht.SetInfoHashProvider(e.activeInfoHashProvider())
 		go e.dht.Run(ctx)
 	}
 
-	// Start BT Tracker client (UDP + HTTP/HTTPS)
+	// Start BT Tracker client (UDP + HTTPS)
 	if e.cfg.EnableTracker {
-		e.tracker = discovery.NewTrackerClient(e.netKeys.InfoHash, actualPort, e.cfg.Trackers, e.onCandidateDiscovered)
+		e.tracker = discovery.NewTrackerClient(e.InfoHash(), actualPort, e.cfg.Trackers, e.onCandidateDiscovered)
+		e.tracker.SetInfoHashProvider(e.activeInfoHashProvider())
 		go e.tracker.Run(ctx)
 	}
 
@@ -537,15 +628,68 @@ func (e *Engine) Run(ctx context.Context) error {
 	return nil
 }
 
+func (e *Engine) collectOccupiedIPsLocked(minReporters int) []string {
+	now := time.Now()
+	extra := make([]string, 0, len(e.remoteOccupied))
+	for ip, reporters := range e.remoteOccupied {
+		live := 0
+		for pk, ts := range reporters {
+			if now.Sub(ts) > remoteOccupiedTTL {
+				delete(reporters, pk)
+				continue
+			}
+			live++
+		}
+		if live == 0 {
+			delete(e.remoteOccupied, ip)
+			continue
+		}
+		if live >= minReporters {
+			extra = append(extra, ip)
+		}
+	}
+	return extra
+}
+
+func (e *Engine) recordOccupiedIPsLocked(fromPub crypto.Key, ips []string) {
+	if len(ips) == 0 {
+		return
+	}
+	now := time.Now()
+	limit := len(ips)
+	if limit > maxOccupiedIPsPerMsg {
+		limit = maxOccupiedIPsPerMsg
+	}
+	for i := 0; i < limit; i++ {
+		ip := strings.TrimSpace(ips[i])
+		if !e.reg.IsUsableHostIPString(ip) {
+			continue
+		}
+		reporters, ok := e.remoteOccupied[ip]
+		if !ok {
+			if len(e.remoteOccupied) >= maxRemoteOccupiedIPs {
+				continue
+			}
+			reporters = make(map[crypto.Key]time.Time)
+			e.remoteOccupied[ip] = reporters
+		}
+		if len(reporters) < 32 || !reporters[fromPub].IsZero() {
+			reporters[fromPub] = now
+		}
+	}
+}
+
 func (e *Engine) assignSmallestFreeLocalIP() error {
 	e.mu.Lock()
-	extra := make([]string, 0, len(e.remoteOccupied))
-	for ip := range e.remoteOccupied {
-		extra = append(extra, ip)
-	}
+	extra := e.collectOccupiedIPsLocked(1)
+	extraQuorum := e.collectOccupiedIPsLocked(2)
 	e.mu.Unlock()
 
 	ip, err := e.reg.SmallestFreeIP(extra)
+	if errors.Is(err, registry.ErrNoFreeIP) {
+		// Defeat single-peer OccupiedIPs subnet-exhaustion DoS by falling back to multi-peer quorum / local registry.
+		ip, err = e.reg.SmallestFreeIP(extraQuorum)
+	}
 	if err != nil {
 		return err
 	}
@@ -584,12 +728,88 @@ func (e *Engine) submitHandshakeTask(fn func()) bool {
 	}
 }
 
+func (e *Engine) submitDiscoveryTask(fn func()) bool {
+	if fn == nil {
+		return false
+	}
+	if !e.hsRunning.Load() {
+		fn()
+		return true
+	}
+	select {
+	case e.discCh <- fn:
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *Engine) allowExternalDiscoveryDial() bool {
+	now := time.Now()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	elapsed := now.Sub(e.discRateLast).Seconds()
+	if elapsed > 0 {
+		e.discRateTokens += elapsed * 10.0 // 10 external discovery dials/sec steady state
+		if e.discRateTokens > 20.0 {
+			e.discRateTokens = 20.0
+		}
+		e.discRateLast = now
+	}
+	if e.discRateTokens < 1.0 {
+		return false
+	}
+	e.discRateTokens -= 1.0
+	return true
+}
+
+func isPublicGlobalIPv4(addr netip.Addr) bool {
+	if !addr.IsValid() || !addr.Is4() {
+		return false
+	}
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
+		return false
+	}
+	return true
+}
+
+func (e *Engine) parsePeerControlEndpoint(raw string) (netip.AddrPort, bool) {
+	clean, ok := registry.ValidateEndpoint(raw)
+	if !ok {
+		return netip.AddrPort{}, false
+	}
+	ap, err := netip.ParseAddrPort(clean)
+	if err != nil || !ap.IsValid() || !ap.Addr().Is4() || ap.Port() == 0 {
+		return netip.AddrPort{}, false
+	}
+	addr := ap.Addr()
+	if addr.IsUnspecified() || addr.IsMulticast() || addr.IsLinkLocalMulticast() || addr.IsLinkLocalUnicast() {
+		return netip.AddrPort{}, false
+	}
+	if addr.IsLoopback() && !e.cfg.AllowPrivateDiscovery {
+		return netip.AddrPort{}, false
+	}
+	return ap, true
+}
+
 func (e *Engine) onCandidateDiscovered(ap netip.AddrPort, source string) {
-	if !ap.IsValid() || ap.Port() == 0 {
+	if !ap.IsValid() || ap.Port() == 0 || !ap.Addr().Is4() {
+		return
+	}
+	addr := ap.Addr()
+	if addr.IsUnspecified() || addr.IsMulticast() || addr.IsLinkLocalMulticast() || addr.IsLinkLocalUnicast() {
+		return
+	}
+	// External DHT/Tracker discovery must NEVER probe loopback or private LAN addresses in production!
+	if !isPublicGlobalIPv4(addr) && !e.cfg.AllowPrivateDiscovery {
+		return
+	}
+	if !e.allowExternalDiscoveryDial() {
 		return
 	}
 	addrStr := ap.String()
-	e.submitHandshakeTask(func() {
+	e.submitDiscoveryTask(func() {
 		e.dialCandidateAddress(addrStr, source)
 	})
 }
@@ -598,11 +818,27 @@ func (e *Engine) dialCandidateAddress(addrStr string, source string) {
 	if addrStr == "" {
 		return
 	}
-	udpAddr, err := net.ResolveUDPAddr("udp4", addrStr)
-	if err != nil || udpAddr.IP == nil || udpAddr.Port == 0 {
+	var udpAddr *net.UDPAddr
+	if source == "bootstrap" {
+		// Explicit user-configured --bootstrap may use DNS hostnames.
+		resolved, err := net.ResolveUDPAddr("udp4", addrStr)
+		if err != nil || resolved.IP == nil || resolved.Port == 0 {
+			return
+		}
+		udpAddr = resolved
+	} else {
+		// All remote/untrusted sources MUST supply strict IPv4 ip:port (zero DNS resolution!).
+		ap, ok := e.parsePeerControlEndpoint(addrStr)
+		if !ok {
+			return
+		}
+		udpAddr = net.UDPAddrFromAddrPort(ap)
+	}
+	ip4 := udpAddr.IP.To4()
+	if ip4 == nil || udpAddr.Port <= 0 || udpAddr.Port > 65535 {
 		return
 	}
-	norm := fmt.Sprintf("%s:%d", udpAddr.IP.To4().String(), udpAddr.Port)
+	norm := fmt.Sprintf("%s:%d", ip4.String(), udpAddr.Port)
 
 	e.mu.Lock()
 	if e.selfEndpoints[norm] || norm == e.observedEndpoint {
@@ -824,22 +1060,31 @@ func (e *Engine) udpReadLoop(ctx context.Context) {
 		pkt := make([]byte, n)
 		copy(pkt, buf[:n])
 
-		// Multiplex BEP 5 DHT packets ('d' = 0x64), 1-layer raw WG packets (0x0A..0x0C),
+		// Multiplex BEP 5 DHT packets ('d' = 0x64), authenticated 1-layer raw WG packets (0x0A..0x0C),
 		// encrypted control/transport (0x04), and async PQ handshakes (0x05..0x09).
 		switch pkt[0] {
 		case 'd':
 			if e.dht != nil {
-				e.dht.HandlePacket(src, pkt)
+				srcCopy := src
+				pktCopy := pkt
+				select {
+				case e.dhtCh <- func() {
+					e.dht.HandlePacket(srcCopy, pktCopy)
+				}:
+				default:
+					// Drop excess DHT packets under flood without blocking control/data plane!
+				}
 			}
 		case crypto.PacketRawDirectWG:
-			e.handleRawDirectWG(src, pkt[1:])
+			e.handleRawDirectWG(src, pkt)
 		case crypto.PacketRawRelayFwd:
 			e.handleRawRelayFwd(src, pkt)
 		case crypto.PacketRawRelayDlv:
 			e.handleRawRelayDlv(src, pkt)
 		case crypto.PacketTransportData:
 			e.handleNoisePacket(src, crypto.Key{}, crypto.Key{}, pkt)
-		default:
+		case crypto.PacketPQBootstrapInit, crypto.PacketPQBootstrapResp,
+			crypto.PacketPQInit, crypto.PacketPQResp, crypto.PacketPQNeedBootstrap:
 			srcCopy := src
 			pktCopy := pkt
 			e.submitHandshakeTask(func() {
@@ -869,67 +1114,84 @@ func isValidWireGuardPacket(wgPkt []byte) bool {
 	}
 }
 
-// handleRawDirectWG processes a single-layer WireGuard packet multiplexed on :51821 (0x0A, +1B overhead, 0 extra crypto).
-func (e *Engine) handleRawDirectWG(src *net.UDPAddr, wgPkt []byte) {
-	if src == nil || !isValidWireGuardPacket(wgPkt) {
+// handleRawDirectWG processes an authenticated single-layer WireGuard packet multiplexed on :51821:
+//   [1B 0x0A][4B recvIdx LE][8B BLAKE2s-64 MAC][raw WG packet] (+13B, ZERO double encryption).
+// Security invariant: NEVER mutates ps.linkMode, directWGFailedUntil, activeRelay, or wgMgr endpoints!
+func (e *Engine) handleRawDirectWG(src *net.UDPAddr, pkt []byte) {
+	if src == nil || len(pkt) < crypto.RawDirectWGHdrSize+32 {
 		return
 	}
-	srcStr := src.String()
+	wgPkt := pkt[crypto.RawDirectWGHdrSize:]
+	if !isValidWireGuardPacket(wgPkt) {
+		return
+	}
+	recvIdx := binary.LittleEndian.Uint32(pkt[1:5])
+
 	e.mu.Lock()
-	fromPub, ok := e.addrToPub[srcStr]
+	as, ok := e.sessionsByIdx[recvIdx]
+	var sess *crypto.TransportSession
+	var isDirect bool
+	if ok && as != nil && as.sess != nil {
+		sess = as.sess
+		isDirect = as.isDirect
+	}
 	e.mu.Unlock()
-	if !ok {
+	if !ok || sess == nil || sess.IsBootstrap || !isDirect {
+		e.droppedInvalidMAC.Add(1)
 		return
 	}
+	if !sess.VerifyRawWGMAC(pkt[:5], wgPkt, pkt[5:crypto.RawDirectWGHdrSize]) {
+		e.droppedInvalidMAC.Add(1)
+		return
+	}
+	fromPub := sess.RemotePub
 	if _, regOK := e.reg.GetByPubKey(fromPub.Base64()); !regOK {
 		return
 	}
-	localProxyEP, err := e.relays.GetOrCreate(fromPub)
-	switchedToDirectNAT := false
 	e.mu.Lock()
-	ps := e.getOrCreatePeerLocked(fromPub)
-	ps.lastSeen = time.Now()
-	curHealthyLAN := ps.directSession != nil && e.isPrivateLANAddr(ps.directSession.remoteAddr) &&
-		time.Since(ps.lastDirectPong) < 18*time.Second && ps.directFailStreak == 0
-	if !curHealthyLAN {
-		now := time.Now()
-		if ps.linkMode != "direct-nat" {
-			ps.linkMode = "direct-nat"
-			ps.activeRelay = crypto.Key{}
-			ps.lastLinkSwitch = now
-			ps.linkSwitchCount++
-			if now.Add(15 * time.Minute).After(ps.directWGFailedUntil) {
-				ps.directWGFailedUntil = now.Add(15 * time.Minute)
-			}
-			switchedToDirectNAT = true
-		}
-		if err == nil && localProxyEP != "" {
-			ps.activeEndpoint = localProxyEP
-		}
+	as.lastUsed = time.Now()
+	if ps, ok := e.peers[fromPub]; ok {
+		ps.lastSeen = time.Now()
 	}
 	e.mu.Unlock()
-	if switchedToDirectNAT && err == nil && localProxyEP != "" {
-		_ = e.wgMgr.SetPeerEndpoint(fromPub.Base64(), localProxyEP)
-		e.triggerWGSync()
-	}
+
 	_ = e.relays.InjectFromRelay(fromPub, wgPkt)
 }
 
-// handleRawRelayFwd forwards a single-layer WireGuard datagram (0x0B -> 0x0C, +5B header, ZERO relay crypto)
-// strictly between two PQ-authenticated direct peers!
+// handleRawRelayFwd forwards an authenticated single-layer WireGuard datagram (0x0B -> 0x0C, +21B header,
+// ZERO payload decryption/re-encryption) strictly between two PQ-authenticated direct peers!
+// Inbound wire format:  [1B 0x0B][4B relayRecvIdx LE][8B destShortID LE][8B MAC][raw WG packet]
+// Outbound wire format: [1B 0x0C][4B destRecvIdx LE][8B srcShortID LE][8B MAC][raw WG packet]
 func (e *Engine) handleRawRelayFwd(src *net.UDPAddr, pkt []byte) {
-	if !e.cfg.AllowRelay || src == nil || len(pkt) < 5+32 || !isValidWireGuardPacket(pkt[5:]) {
+	if !e.cfg.AllowRelay || src == nil || len(pkt) < crypto.RawRelayWGHdrSize+32 {
 		return
 	}
-	srcStr := src.String()
-	destShortID := binary.LittleEndian.Uint32(pkt[1:5])
+	wgPkt := pkt[crypto.RawRelayWGHdrSize:]
+	if !isValidWireGuardPacket(wgPkt) {
+		return
+	}
+	recvIdx := binary.LittleEndian.Uint32(pkt[1:5])
+	destShortID := binary.LittleEndian.Uint64(pkt[5:13])
 
 	e.mu.Lock()
-	fromPub, okFrom := e.addrToPub[srcStr]
-	if !okFrom {
+	fromAS, okAS := e.sessionsByIdx[recvIdx]
+	if !okAS || fromAS == nil || fromAS.sess == nil || fromAS.sess.IsBootstrap || !fromAS.isDirect {
 		e.mu.Unlock()
+		e.droppedInvalidMAC.Add(1)
 		return
 	}
+	fromSess := fromAS.sess
+	e.mu.Unlock()
+
+	// Strictly verify hop-1 per-session keyed BLAKE2s MAC BEFORE any relay lookup or forwarding!
+	if !fromSess.VerifyRawWGMAC(pkt[:13], wgPkt, pkt[13:crypto.RawRelayWGHdrSize]) {
+		e.droppedInvalidMAC.Add(1)
+		return
+	}
+
+	fromPub := fromSess.RemotePub
+	e.mu.Lock()
+	fromAS.lastUsed = time.Now()
 	fromPS, okFromPS := e.peers[fromPub]
 	if !okFromPS || fromPS.directSession == nil || time.Since(fromPS.lastDirectPong) > 45*time.Second {
 		e.mu.Unlock()
@@ -945,10 +1207,12 @@ func (e *Engine) handleRawRelayFwd(src *net.UDPAddr, pkt []byte) {
 		return
 	}
 	destPS, okDestPS := e.peers[destPub]
-	if !okDestPS || destPS.directSession == nil || destPS.directSession.remoteAddr == nil || !destPS.rawWGCap {
+	if !okDestPS || destPS.directSession == nil || destPS.directSession.sess == nil ||
+		destPS.directSession.remoteAddr == nil || !destPS.rawWGCap {
 		e.mu.Unlock()
 		return
 	}
+	destSess := destPS.directSession.sess
 	destAddr := destPS.directSession.remoteAddr
 	fromShortID := fromPS.shortID
 	e.mu.Unlock()
@@ -956,57 +1220,113 @@ func (e *Engine) handleRawRelayFwd(src *net.UDPAddr, pkt []byte) {
 	if fromShortID == 0 || e.udpConn == nil {
 		return
 	}
-	// Rewrite 5B header in-place: 0x0B(destShortID) -> 0x0C(srcShortID), zero allocations, zero crypto!
+	// Rewrite 21B header in-place: 0x0B(destShortID) -> 0x0C(srcShortID) with hop-2 per-session MAC (zero payload crypto!).
 	pkt[0] = crypto.PacketRawRelayDlv
-	binary.LittleEndian.PutUint32(pkt[1:5], fromShortID)
+	binary.LittleEndian.PutUint32(pkt[1:5], destSess.RemoteIndex)
+	binary.LittleEndian.PutUint64(pkt[5:13], fromShortID)
+	mac, okMAC := destSess.SignRawWGMAC(pkt[:13], wgPkt)
+	if !okMAC {
+		return
+	}
+	copy(pkt[13:crypto.RawRelayWGHdrSize], mac[:])
 	if _, err := e.udpConn.WriteToUDP(pkt, destAddr); err == nil {
 		e.relayForwarded.Add(1)
 	}
 }
 
-// handleRawRelayDlv delivers a single-layer relayed WireGuard datagram (0x0C, +5B header, ZERO extra crypto)
+// handleRawRelayDlv delivers an authenticated single-layer relayed WireGuard datagram (0x0C, +21B header)
 // received from a PQ-authenticated relay peer directly into local kernel WireGuard.
+// Security invariant: NEVER mutates ps.relayCandidates or ps.activeRelay!
 func (e *Engine) handleRawRelayDlv(src *net.UDPAddr, pkt []byte) {
-	if src == nil || len(pkt) < 5+32 || !isValidWireGuardPacket(pkt[5:]) {
+	if src == nil || len(pkt) < crypto.RawRelayWGHdrSize+32 {
 		return
 	}
-	srcStr := src.String()
-	srcShortID := binary.LittleEndian.Uint32(pkt[1:5])
+	wgPkt := pkt[crypto.RawRelayWGHdrSize:]
+	if !isValidWireGuardPacket(wgPkt) {
+		return
+	}
+	recvIdx := binary.LittleEndian.Uint32(pkt[1:5])
+	srcShortID := binary.LittleEndian.Uint64(pkt[5:13])
 
 	e.mu.Lock()
-	relayPub, okRelay := e.addrToPub[srcStr]
-	if !okRelay || e.shortIDCollided[srcShortID] {
+	relayAS, okRelay := e.sessionsByIdx[recvIdx]
+	if !okRelay || relayAS == nil || relayAS.sess == nil || relayAS.sess.IsBootstrap || !relayAS.isDirect {
+		e.mu.Unlock()
+		e.droppedInvalidMAC.Add(1)
+		return
+	}
+	relaySess := relayAS.sess
+	if e.shortIDCollided[srcShortID] {
 		e.mu.Unlock()
 		return
 	}
 	origSrcPub, okOrig := e.shortIDToPub[srcShortID]
-	if !okOrig || origSrcPub == e.wgMgr.PublicKey() {
-		e.mu.Unlock()
-		return
-	}
 	e.mu.Unlock()
 
+	if !relaySess.VerifyRawWGMAC(pkt[:13], wgPkt, pkt[13:crypto.RawRelayWGHdrSize]) {
+		e.droppedInvalidMAC.Add(1)
+		return
+	}
+	if !okOrig || origSrcPub == e.wgMgr.PublicKey() {
+		return
+	}
 	if _, ok := e.reg.GetByPubKey(origSrcPub.Base64()); !ok {
 		return
 	}
 
 	e.mu.Lock()
-	ps := e.getOrCreatePeerLocked(origSrcPub)
-	if existing, ok := ps.relayCandidates[relayPub]; ok && existing.rttMs > 0 {
-		existing.lastSeen = time.Now()
-		ps.relayCandidates[relayPub] = existing
-	} else {
-		ps.relayCandidates[relayPub] = relayCandidate{rttMs: 25, lastSeen: time.Now()}
-	}
-	if ps.activeRelay.IsZero() {
-		ps.activeRelay = relayPub
+	relayAS.lastUsed = time.Now()
+	if ps, ok := e.peers[origSrcPub]; ok {
+		ps.lastSeen = time.Now()
 	}
 	e.mu.Unlock()
 
-	_ = e.relays.InjectFromRelay(origSrcPub, pkt[5:])
+	_ = e.relays.InjectFromRelay(origSrcPub, wgPkt)
 }
 
-// handleNoisePacket processes an incoming WireGuard-style Noise_XXpsk0 or Transport packet,
+func (e *Engine) checkAndRecordSeenEphLocked(eph crypto.Key) bool {
+	if _, dup := e.seenEph[eph]; dup {
+		return false
+	}
+	if len(e.seenEph) >= maxSeenEph {
+		now := time.Now()
+		for k, ts := range e.seenEph {
+			if now.Sub(ts) > seenEphRetention {
+				delete(e.seenEph, k)
+			}
+		}
+		if len(e.seenEph) >= maxSeenEph {
+			// Evict one arbitrary entry rather than growing unbounded
+			for k := range e.seenEph {
+				delete(e.seenEph, k)
+				break
+			}
+		}
+	}
+	e.seenEph[eph] = time.Now()
+	return true
+}
+
+func (e *Engine) checkAndRecordHandshakeTSLocked(peerKey crypto.Key, ts [crypto.TAI64NSize]byte) bool {
+	if prev, ok := e.lastHandshakeTS[peerKey]; ok {
+		if bytes.Compare(ts[:], prev[:]) <= 0 {
+			return false
+		}
+		e.lastHandshakeTS[peerKey] = ts
+		return true
+	}
+	if len(e.lastHandshakeTS) >= maxPeers*2 {
+		// Evict an arbitrary stale entry if bounded cap reached
+		for k := range e.lastHandshakeTS {
+			delete(e.lastHandshakeTS, k)
+			break
+		}
+	}
+	e.lastHandshakeTS[peerKey] = ts
+	return true
+}
+
+// handleNoisePacket processes an incoming PQ handshake or Transport packet,
 // either arriving directly over UDP (viaRelay.IsZero()) or relayed through relayPub from relayedSrcPub.
 func (e *Engine) handleNoisePacket(src *net.UDPAddr, viaRelay crypto.Key, relayedSrcPub crypto.Key, pkt []byte) {
 	if len(pkt) < 5 {
@@ -1036,16 +1356,15 @@ func (e *Engine) handleNoisePacket(src *net.UDPAddr, viaRelay crypto.Key, relaye
 		var ephX crypto.Key
 		copy(ephX[:], pkt[5+crypto.PQSNTRUPPKSize:5+crypto.PQSNTRUPPKSize+crypto.KeySize])
 		e.mu.Lock()
-		if _, dup := e.seenEph[ephX]; dup {
-			e.mu.Unlock()
+		okEph := e.checkAndRecordSeenEphLocked(ephX)
+		e.mu.Unlock()
+		if !okEph {
 			e.droppedReplay.Add(1)
 			return
 		}
-		e.seenEph[ephX] = time.Now()
-		e.mu.Unlock()
 
 		localIdx := e.randIndex()
-		msg2, bootSess, err := crypto.ConsumePQBootstrapInit(e.pqID, e.netKeys, localIdx, pkt)
+		msg2, bootSess, _, err := crypto.ConsumePQBootstrapInit(e.pqID, e.netKeys, localIdx, pkt)
 		if err != nil {
 			if errors.Is(err, crypto.ErrMAC1Failed) || errors.Is(err, crypto.ErrDecryptFailed) {
 				e.droppedInvalidMAC.Add(1)
@@ -1083,8 +1402,12 @@ func (e *Engine) handleNoisePacket(src *net.UDPAddr, viaRelay crypto.Key, relaye
 		if !ok {
 			return
 		}
-		bootSess, err := pb.bs.ConsumePQBootstrapResp(pkt)
+		bootSess, _, err := pb.bs.ConsumePQBootstrapResp(pkt)
 		if err != nil {
+			e.droppedInvalidMAC.Add(1)
+			return
+		}
+		if !pb.targetPub.IsZero() && bootSess.RemotePub != pb.targetPub {
 			e.droppedInvalidMAC.Add(1)
 			return
 		}
@@ -1099,7 +1422,7 @@ func (e *Engine) handleNoisePacket(src *net.UDPAddr, viaRelay crypto.Key, relaye
 		e.installBootstrapSession(bootSess, src, viaRelay)
 
 	case crypto.PacketPQInit:
-		// Phase 1: 1-RTT Single-MTU Full PQ Handshake (sntrup761 + mceliece348864f + X25519 + SHA-512)
+		// Phase 1: 1-RTT Single-MTU Full PQ + Hybrid Static X25519 Handshake
 		if !crypto.VerifyPQMAC1(e.netKeys.MAC1Key, pkt) {
 			e.droppedInvalidMAC.Add(1)
 			return
@@ -1110,17 +1433,16 @@ func (e *Engine) handleNoisePacket(src *net.UDPAddr, viaRelay crypto.Key, relaye
 		var ephX crypto.Key
 		copy(ephX[:], pkt[5+crypto.PQSNTRUPPKSize:5+crypto.PQSNTRUPPKSize+crypto.KeySize])
 		e.mu.Lock()
-		if _, dup := e.seenEph[ephX]; dup {
-			e.mu.Unlock()
+		okEph := e.checkAndRecordSeenEphLocked(ephX)
+		e.mu.Unlock()
+		if !okEph {
 			e.droppedReplay.Add(1)
 			return
 		}
-		e.seenEph[ephX] = time.Now()
-		e.mu.Unlock()
 
 		remoteIdx := binary.LittleEndian.Uint32(pkt[1:5])
 		localIdx := e.randIndex()
-		msg2, sess, _, err := crypto.ConsumePQInitAndCreateResp(e.pqID, e.pqStore, e.netKeys, localIdx, pkt)
+		msg2, sess, initPQID, initTS, err := crypto.ConsumePQInitAndCreateResp(e.pqID, e.pqStore, e.netKeys, localIdx, pkt)
 		if err != nil {
 			if errors.Is(err, crypto.ErrUnknownRemotePQKey) {
 				// Responder's disk cache lacks Initiator's Classic McEliece PK -> ask Initiator to run Phase 0!
@@ -1141,6 +1463,14 @@ func (e *Engine) handleNoisePacket(src *net.UDPAddr, viaRelay crypto.Key, relaye
 				e.selfEndpoints[src.String()] = true
 				e.mu.Unlock()
 			}
+			return
+		}
+		// Enforce per-peer strictly monotonic TAI64N timestamp against handshake replay across seenEph windows.
+		e.mu.Lock()
+		tsOK := e.checkAndRecordHandshakeTSLocked(initPQID, initTS)
+		e.mu.Unlock()
+		if !tsOK {
+			e.droppedReplay.Add(1)
 			return
 		}
 		// WireGuard §6.1 two-stage activation: stage responder session for RX without overwriting
@@ -1167,7 +1497,7 @@ func (e *Engine) handleNoisePacket(src *net.UDPAddr, viaRelay crypto.Key, relaye
 		if !ok {
 			return
 		}
-		sess, err := pf.hs.ConsumePQResp(pkt)
+		sess, _, err := pf.hs.ConsumePQResp(pkt)
 		if err != nil {
 			e.droppedInvalidMAC.Add(1)
 			return
@@ -1191,20 +1521,36 @@ func (e *Engine) handleNoisePacket(src *net.UDPAddr, viaRelay crypto.Key, relaye
 		}
 
 	case crypto.PacketPQNeedBootstrap:
-		initIdx, _, err := crypto.ParsePQNeedBootstrap(pkt, e.netKeys.MAC1Key)
+		initIdx, responderPQID, err := crypto.ParsePQNeedBootstrap(pkt, e.netKeys.MAC1Key)
 		if err != nil {
 			e.droppedInvalidMAC.Add(1)
 			return
 		}
 		e.mu.Lock()
 		pf, ok := e.pendingPQFull[initIdx]
-		if ok {
-			delete(e.pendingPQFull, initIdx)
-		}
-		e.mu.Unlock()
 		if !ok {
+			e.mu.Unlock()
 			return
 		}
+		// Verify responderPQID matches the exact peer we initiated Phase 1 to, and source matches path!
+		if responderPQID != pf.hs.RemotePQKeyID() || viaRelay != pf.viaRelay {
+			e.mu.Unlock()
+			e.droppedInvalidMAC.Add(1)
+			return
+		}
+		if viaRelay.IsZero() && (src == nil || pf.remoteAddr == nil || src.String() != pf.remoteAddr.String()) {
+			e.mu.Unlock()
+			e.droppedInvalidMAC.Add(1)
+			return
+		}
+		now := time.Now()
+		if last := e.needBootstrapRate[pf.targetPub]; !last.IsZero() && now.Sub(last) < 10*time.Second {
+			e.mu.Unlock()
+			return
+		}
+		e.needBootstrapRate[pf.targetPub] = now
+		delete(e.pendingPQFull, initIdx)
+		e.mu.Unlock()
 		e.initiatePQBootstrap(pf.remoteAddr, pf.viaRelay, pf.targetPub)
 
 	case crypto.PacketTransportData:
@@ -1237,16 +1583,18 @@ func (e *Engine) handleNoisePacket(src *net.UDPAddr, viaRelay crypto.Key, relaye
 				e.addrToPub[src.String()] = as.sess.RemotePub
 			}
 		}
-		if ps, ok := e.peers[as.sess.RemotePub]; ok {
-			ps.lastSeen = time.Now()
-			if !as.sess.IsBootstrap && as.isDirect && src != nil {
-				curHealthyLAN := ps.directSession != nil && e.isPrivateLANAddr(ps.directSession.remoteAddr) &&
-					time.Since(ps.lastDirectPong) < 18*time.Second && ps.directFailStreak == 0
-				if e.isPrivateLANIP(src.IP) || !curHealthyLAN {
-					ps.controlEndpoint = src.String()
-				}
-				if !e.isPrivateLANIP(src.IP) {
-					ps.wanEndpoint = src.String()
+		if !as.sess.IsBootstrap {
+			if ps, ok := e.peers[as.sess.RemotePub]; ok {
+				ps.lastSeen = time.Now()
+				if as.isDirect && src != nil {
+					curHealthyLAN := ps.directSession != nil && e.isPrivateLANAddr(ps.directSession.remoteAddr) &&
+						time.Since(ps.lastDirectPong) < 18*time.Second && ps.directFailStreak == 0
+					if e.isPrivateLANIP(src.IP) || !curHealthyLAN {
+						ps.controlEndpoint = src.String()
+					}
+					if !e.isPrivateLANIP(src.IP) {
+						ps.wanEndpoint = src.String()
+					}
 				}
 			}
 		}
@@ -1284,7 +1632,7 @@ func (e *Engine) handleNoisePacket(src *net.UDPAddr, viaRelay crypto.Key, relaye
 			return
 		}
 
-		e.handleTransportFrame(as.sess.RemotePub, src, viaRelay, pt)
+		e.handleTransportFrame(as.sess.RemotePub, as.sess.RemotePQKeyID, src, viaRelay, pt)
 	}
 }
 
@@ -1329,7 +1677,20 @@ func (e *Engine) installSession(sess *crypto.TransportSession, src *net.UDPAddr,
 		delete(e.candidateFails, src.String())
 	}
 	ps := e.getOrCreatePeerLocked(sess.RemotePub)
+	if ps == nil {
+		e.mu.Unlock()
+		return as
+	}
+	e.registerPeerShortIDLocked(ps)
 	ps.lastSeen = time.Now()
+	// Reclaim any isolated Phase 0 bootstrap state for this now-authenticated peer
+	if sess.IsPQFull {
+		for bIdx, bs := range e.bootSessions {
+			if bs.remoteWGPub == sess.RemotePub {
+				e.deleteBootSessionLocked(bIdx)
+			}
+		}
+	}
 	if isDirect {
 		newIsLAN := src != nil && e.isPrivateLANIP(src.IP)
 		curHealthyLAN := ps.directSession != nil && e.isPrivateLANAddr(ps.directSession.remoteAddr) &&
@@ -1353,7 +1714,6 @@ func (e *Engine) installSession(sess *crypto.TransportSession, src *net.UDPAddr,
 			ps.pqHandshakeCount++
 			ps.lastPQRekey = time.Now()
 			ps.lastPQRekeyAttempt = time.Time{}
-			ps.bootstrapSession = nil
 			if !sess.WGPairPSK.IsZero() && ps.wgPairPSK != sess.WGPairPSK {
 				ps.wgPairPSK = sess.WGPairPSK
 				pskChanged = true
@@ -1390,7 +1750,6 @@ func (e *Engine) installSession(sess *crypto.TransportSession, src *net.UDPAddr,
 			ps.pqHandshakeCount++
 			ps.lastPQRekey = time.Now()
 			ps.lastPQRekeyAttempt = time.Time{}
-			ps.bootstrapSession = nil
 			if !sess.WGPairPSK.IsZero() && ps.wgPairPSK != sess.WGPairPSK {
 				ps.wgPairPSK = sess.WGPairPSK
 				pskChanged = true
@@ -1429,21 +1788,30 @@ func (e *Engine) installSession(sess *crypto.TransportSession, src *net.UDPAddr,
 	return as
 }
 
+func (e *Engine) registerPeerShortIDLocked(ps *peerState) {
+	if ps == nil || ps.shortID == 0 {
+		return
+	}
+	if existingPub, exists := e.shortIDToPub[ps.shortID]; exists && existingPub != ps.pubKey {
+		e.shortIDCollided[ps.shortID] = true
+	} else {
+		e.shortIDToPub[ps.shortID] = ps.pubKey
+	}
+}
+
 func (e *Engine) getOrCreatePeerLocked(pub crypto.Key) *peerState {
 	ps, ok := e.peers[pub]
 	if !ok {
-		sid := crypto.ComputeShortID(pub)
-		if existingPub, exists := e.shortIDToPub[sid]; exists && existingPub != pub {
-			e.shortIDCollided[sid] = true
-		} else {
-			e.shortIDToPub[sid] = pub
+		if len(e.peers) >= maxPeers {
+			return nil
 		}
+		sid := crypto.ComputeShortID(pub)
 		ps = &peerState{
 			pubKey:          pub,
 			shortID:         sid,
 			pendingPings:    make(map[uint64]time.Time),
 			relayCandidates: make(map[crypto.Key]relayCandidate),
-			observedWGEPBy:  make(map[crypto.Key]string),
+			observedWGEPBy:  make(map[crypto.Key]observedWGEPEntry),
 			linkMode:        "direct",
 		}
 		e.peers[pub] = ps
@@ -1451,7 +1819,7 @@ func (e *Engine) getOrCreatePeerLocked(pub crypto.Key) *peerState {
 	return ps
 }
 
-func (e *Engine) handleTransportFrame(fromPub crypto.Key, src *net.UDPAddr, viaRelay crypto.Key, frame []byte) {
+func (e *Engine) handleTransportFrame(fromPub crypto.Key, fromPQID crypto.Key, src *net.UDPAddr, viaRelay crypto.Key, frame []byte) {
 	if len(frame) == 0 {
 		return
 	}
@@ -1461,7 +1829,7 @@ func (e *Engine) handleTransportFrame(fromPub crypto.Key, src *net.UDPAddr, viaR
 		if err := json.Unmarshal(frame[1:], &msg); err != nil {
 			return
 		}
-		e.handleControlMsg(fromPub, src, viaRelay, &msg)
+		e.handleControlMsg(fromPub, fromPQID, src, viaRelay, &msg)
 
 	case FrameRelayWGForward:
 		if !e.cfg.AllowRelay {
@@ -1573,19 +1941,22 @@ func (e *Engine) handleTransportFrame(fromPub crypto.Key, src *net.UDPAddr, viaR
 	}
 }
 
-func (e *Engine) handleControlMsg(fromPub crypto.Key, src *net.UDPAddr, viaRelay crypto.Key, msg *ControlMsg) {
-	if msg.ObservedAddress != "" {
-		e.mu.Lock()
-		e.observedEndpoint = msg.ObservedAddress
-		e.mu.Unlock()
+func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *net.UDPAddr, viaRelay crypto.Key, msg *ControlMsg) {
+	// Accept ObservedAddress ONLY from a direct non-LAN peer and strictly validated via netip.ParseAddrPort!
+	if msg.ObservedAddress != "" && viaRelay.IsZero() && src != nil && !e.isPrivateLANIP(src.IP) {
+		if cleanObs, ok := registry.ValidateEndpoint(msg.ObservedAddress); ok {
+			if ap, err := netip.ParseAddrPort(cleanObs); err == nil && (isPublicGlobalIPv4(ap.Addr()) || e.cfg.AllowPrivateDiscovery) {
+				e.mu.Lock()
+				e.observedEndpoint = cleanObs
+				e.mu.Unlock()
+			}
+		}
 	}
 
-	// Merge any reported occupied IPs for smallest-free-IP discovery
+	// Merge any reported occupied IPs (strictly validated within subnet, per-peer bounded) for smallest-free-IP discovery
 	if len(msg.OccupiedIPs) > 0 {
 		e.mu.Lock()
-		for _, ip := range msg.OccupiedIPs {
-			e.remoteOccupied[ip] = struct{}{}
-		}
+		e.recordOccupiedIPsLocked(fromPub, msg.OccupiedIPs)
 		e.signalDiscoveredLocked()
 		e.mu.Unlock()
 	}
@@ -1596,6 +1967,19 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, src *net.UDPAddr, viaRelay
 		if msg.IP == "" {
 			e.sendControlToPeer(fromPub, &ControlMsg{
 				Type:            MsgRegisterAck,
+				OccupiedIPs:     e.reg.OccupiedIPs(),
+				ObservedAddress: addrStr(src),
+			})
+			return
+		}
+
+		// Strictly validate Hostname at entry layer (reject INI injection / CR / LF / control chars!)
+		if msg.Hostname != "" && !registry.ValidateHostname(msg.Hostname) {
+			log.Printf("[registry] REJECTED registration from peer=%s: invalid hostname", fromPub.Short())
+			e.sendControlToPeer(fromPub, &ControlMsg{
+				Type:            MsgRegisterReject,
+				IP:              msg.IP,
+				Reason:          registry.ErrInvalidHostname.Error(),
 				OccupiedIPs:     e.reg.OccupiedIPs(),
 				ObservedAddress: addrStr(src),
 			})
@@ -1615,26 +1999,19 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, src *net.UDPAddr, viaRelay
 			}
 		}
 
-		// Enforce any user-configured 32-byte PQKeyID pin for this IP before accepting registration!
-		e.mu.Lock()
-		var peerPQID crypto.Key
-		if ps0, ok := e.peers[fromPub]; ok {
-			peerPQID = ps0.pqKeyID
-		}
-		e.mu.Unlock()
-		if !peerPQID.IsZero() {
-			if err := e.pqStore.CheckIPPin(msg.IP, peerPQID); err != nil {
-				log.Printf("[registry] REJECTED registration from peer=%s host=%s for ip=%s: %v",
-					fromPub.Short(), msg.Hostname, msg.IP, err)
-				e.sendControlToPeer(fromPub, &ControlMsg{
-					Type:            MsgRegisterReject,
-					IP:              msg.IP,
-					Reason:          err.Error(),
-					OccupiedIPs:     e.reg.OccupiedIPs(),
-					ObservedAddress: addrStr(src),
-				})
-				return
-			}
+		// Unconditionally enforce any user-configured 32-byte --peer-pq-key IP pin using the
+		// cryptographically authenticated session's RemotePQKeyID (NEVER mutable ps.pqKeyID, NEVER skip zero!).
+		if err := e.pqStore.CheckIPPin(msg.IP, fromPQID); err != nil {
+			log.Printf("[registry] REJECTED registration from peer=%s host=%s for ip=%s: %v",
+				fromPub.Short(), msg.Hostname, msg.IP, err)
+			e.sendControlToPeer(fromPub, &ControlMsg{
+				Type:            MsgRegisterReject,
+				IP:              msg.IP,
+				Reason:          err.Error(),
+				OccupiedIPs:     e.reg.OccupiedIPs(),
+				ObservedAddress: addrStr(src),
+			})
+			return
 		}
 
 		changed, ownerPub, err := e.reg.Register(msg.IP, fromPub, msg.Hostname, msg.WGPort, directWGEP, ctrlEP, false)
@@ -1651,17 +2028,22 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, src *net.UDPAddr, viaRelay
 			})
 			return
 		}
-		if !peerPQID.IsZero() {
-			if err := e.reg.BindPQKeyID(fromPub, peerPQID); err != nil {
+		if !fromPQID.IsZero() {
+			if err := e.reg.BindPQKeyID(fromPub, fromPQID); err != nil {
 				log.Printf("[registry] REJECTED PQKeyID change for peer=%s ip=%s: %v", fromPub.Short(), msg.IP, err)
 				return
 			}
-			e.pqStore.PinWGPub(fromPub, peerPQID)
+			e.pqStore.PinWGPub(fromPub, fromPQID)
 		}
 
 		var lanToDial []string
 		e.mu.Lock()
 		ps := e.getOrCreatePeerLocked(fromPub)
+		if ps == nil {
+			e.mu.Unlock()
+			return
+		}
+		e.registerPeerShortIDLocked(ps)
 		ps.ip = msg.IP
 		ps.hostname = msg.Hostname
 		if msg.RawWGCap {
@@ -1713,7 +2095,7 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, src *net.UDPAddr, viaRelay
 			ps.linkMode = "relay"
 			ps.activeRelay = viaRelay
 		}
-		e.remoteOccupied[msg.IP] = struct{}{}
+		e.recordOccupiedIPsLocked(fromPub, []string{msg.IP})
 		e.signalDiscoveredLocked()
 		e.mu.Unlock()
 
@@ -1751,6 +2133,7 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, src *net.UDPAddr, viaRelay
 
 	case MsgRegisterAck:
 		e.mu.Lock()
+		obsTrusted := false
 		if ps, ok := e.peers[fromPub]; ok {
 			if msg.RawWGCap {
 				ps.rawWGCap = true
@@ -1760,8 +2143,9 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, src *net.UDPAddr, viaRelay
 				e.localIPLocked = true
 				ps.registeredAcked = true
 			}
+			obsTrusted = viaRelay.IsZero() && !ps.peerBehindNAT && src != nil && !e.isPrivateLANIP(src.IP)
 		}
-		if msg.ObservedWGEndpoint != "" && e.isPublicWANEndpoint(msg.ObservedWGEndpoint) {
+		if obsTrusted && msg.ObservedWGEndpoint != "" && e.isPublicWANEndpoint(msg.ObservedWGEndpoint) {
 			e.recordSelfObservedWGEPLocked(fromPub, msg.ObservedWGEndpoint)
 		}
 		e.mu.Unlock()
@@ -1769,20 +2153,19 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, src *net.UDPAddr, viaRelay
 	case MsgRegisterReject:
 		log.Printf("[registry] peer=%s REJECTED our IP %s: %s", fromPub.Short(), msg.IP, msg.Reason)
 		e.mu.Lock()
-		for _, ip := range msg.OccupiedIPs {
-			e.remoteOccupied[ip] = struct{}{}
-		}
+		e.recordOccupiedIPsLocked(fromPub, msg.OccupiedIPs)
 		canReassign := !e.cfg.StrictIP && e.cfg.PinnedIP == "" && e.localPeerAckCount == 0
 		oldIP := e.localIP
-		extra := make([]string, 0, len(e.remoteOccupied))
-		for ip := range e.remoteOccupied {
-			extra = append(extra, ip)
-		}
+		extra := e.collectOccupiedIPsLocked(1)
+		extraQuorum := e.collectOccupiedIPsLocked(2)
 		e.mu.Unlock()
 
 		if canReassign && oldIP.IsValid() && msg.IP == oldIP.String() {
 			// Automatically pick the NEXT SMALLEST free IP and re-register to ALL peers!
 			nextIP, err := e.reg.SmallestFreeIP(extra)
+			if errors.Is(err, registry.ErrNoFreeIP) {
+				nextIP, err = e.reg.SmallestFreeIP(extraQuorum)
+			}
 			if err != nil {
 				log.Printf("[registry] failed to select replacement free IP: %v", err)
 				return
@@ -1801,42 +2184,63 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, src *net.UDPAddr, viaRelay
 		}
 
 	case MsgPeerExchange:
+		peersSlice := msg.Peers
+		if len(peersSlice) > 32 {
+			peersSlice = peersSlice[:32]
+		}
 		e.mu.Lock()
-		for _, gp := range msg.Peers {
+		gossipIPs := make([]string, 0, len(peersSlice))
+		for _, gp := range peersSlice {
 			if gp.IP != "" {
-				e.remoteOccupied[gp.IP] = struct{}{}
+				gossipIPs = append(gossipIPs, gp.IP)
 			}
 		}
+		e.recordOccupiedIPsLocked(fromPub, gossipIPs)
 		e.signalDiscoveredLocked()
+		fromPS := e.peers[fromPub]
+		fromIsPublicObserver := fromPS != nil && !fromPS.peerBehindNAT && viaRelay.IsZero() && src != nil && !e.isPrivateLANIP(src.IP)
 		e.mu.Unlock()
 
-		for _, gp := range msg.Peers {
+		for _, gp := range peersSlice {
 			pk, err := crypto.ParseKey(gp.PublicKey)
-			if err != nil || pk == e.wgMgr.PublicKey() {
+			if err != nil || pk.IsZero() || pk == e.wgMgr.PublicKey() {
 				continue
+			}
+
+			// Strictly validate gossip ControlEndpoint via netip.ParseAddrPort (no DNS, no CR/LF, no loopback in prod!)
+			cleanCtrlEP := ""
+			if gp.ControlEndpoint != "" {
+				if ap, ok := e.parsePeerControlEndpoint(gp.ControlEndpoint); ok {
+					cleanCtrlEP = ap.String()
+				}
+			}
+			cleanHost := ""
+			if gp.Hostname != "" && registry.ValidateHostname(gp.Hostname) {
+				cleanHost = gp.Hostname
 			}
 
 			var lanToDial []string
 			e.mu.Lock()
 			ps := e.getOrCreatePeerLocked(pk)
+			if ps == nil {
+				e.mu.Unlock()
+				continue
+			}
 			if gp.RawWGCap {
 				ps.rawWGCap = true
 			}
-			if gp.WGSymmetricNAT {
-				ps.wgSymmetricNAT = true
-			}
-			if gp.ObservedWGEndpoint != "" && e.isPublicWANEndpoint(gp.ObservedWGEndpoint) {
+			if fromIsPublicObserver && gp.ObservedWGEndpoint != "" && e.isPublicWANEndpoint(gp.ObservedWGEndpoint) {
 				e.recordPeerObservedWGEPLocked(ps, fromPub, gp.ObservedWGEndpoint)
 			}
-			if gp.Hostname != "" && ps.hostname == "" {
-				ps.hostname = gp.Hostname
+			if cleanHost != "" && ps.hostname == "" {
+				ps.hostname = cleanHost
 			}
 			if gp.WGPort > 0 && ps.wgPort == 0 {
 				ps.wgPort = gp.WGPort
 			}
 			directHealthy := ps.directSession != nil && time.Since(ps.lastDirectPong) < 18*time.Second && ps.directFailStreak < 3
-			if gp.ControlEndpoint != "" && (ps.controlEndpoint == "" || (!directHealthy && gp.ControlEndpoint != ps.controlEndpoint)) {
-				ps.controlEndpoint = gp.ControlEndpoint
+			if cleanCtrlEP != "" && (ps.controlEndpoint == "" || (!directHealthy && cleanCtrlEP != ps.controlEndpoint)) {
+				ps.controlEndpoint = cleanCtrlEP
 			}
 			if len(gp.LANEndpoints) > 0 {
 				added := e.mergeLANEndpointsLocked(ps, gp.LANEndpoints)
@@ -1855,7 +2259,7 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, src *net.UDPAddr, viaRelay
 				// immediately revoke it as a relay candidate so we never blackhole traffic through a 2-hop relay loop!
 				delete(ps.relayCandidates, fromPub)
 			}
-			needDirect := !directHealthy && gp.ControlEndpoint != "" && !e.cfg.DisableDirect
+			needDirect := !directHealthy && cleanCtrlEP != "" && !e.cfg.DisableDirect
 			needRelayed := !directHealthy && ps.relayedSession == nil && gp.DirectReachable && time.Since(ps.lastRelayedAttempt) > 4*time.Second
 			if needRelayed {
 				ps.lastRelayedAttempt = time.Now()
@@ -1871,18 +2275,54 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, src *net.UDPAddr, viaRelay
 			}
 			// 1. Try direct Peer Discovery connection (NAT hole punch / direct mesh)
 			if needDirect {
-				ep := gp.ControlEndpoint
+				ep := cleanCtrlEP
 				e.submitHandshakeTask(func() {
 					e.dialCandidateAddress(ep, "gossip")
 				})
 			}
 			// 2. If direct is disabled or not yet established, ALSO initiate end-to-end PQ handshake via Relay!
-			if needRelayed && (e.cfg.DisableDirect || gp.ControlEndpoint == "") {
+			if needRelayed && (e.cfg.DisableDirect || cleanCtrlEP == "") {
 				targetPK := pk
 				relayPK := fromPub
 				e.submitHandshakeTask(func() {
 					e.initiateRelayedHandshake(targetPK, relayPK)
 				})
+			}
+		}
+
+	case MsgLinkHint:
+		// Authenticated peer requests synchronized direct-nat fallback over encrypted PQ control channel.
+		if msg.LinkMode == "direct-nat" && viaRelay.IsZero() {
+			if _, ok := e.reg.GetByPubKey(fromPub.Base64()); !ok {
+				return
+			}
+			localProxyEP, err := e.relays.GetOrCreate(fromPub)
+			switched := false
+			e.mu.Lock()
+			if ps, ok := e.peers[fromPub]; ok {
+				curHealthyLAN := ps.directSession != nil && e.isPrivateLANAddr(ps.directSession.remoteAddr) &&
+					time.Since(ps.lastDirectPong) < 18*time.Second && ps.directFailStreak == 0
+				if !curHealthyLAN {
+					now := time.Now()
+					if ps.linkMode != "direct-nat" {
+						ps.linkMode = "direct-nat"
+						ps.activeRelay = crypto.Key{}
+						ps.lastLinkSwitch = now
+						ps.linkSwitchCount++
+						if now.Add(15 * time.Minute).After(ps.directWGFailedUntil) {
+							ps.directWGFailedUntil = now.Add(15 * time.Minute)
+						}
+						switched = true
+					}
+					if err == nil && localProxyEP != "" {
+						ps.activeEndpoint = localProxyEP
+					}
+				}
+			}
+			e.mu.Unlock()
+			if switched && err == nil && localProxyEP != "" {
+				_ = e.wgMgr.SetPeerEndpoint(fromPub.Base64(), localProxyEP)
+				e.triggerWGSync()
 			}
 		}
 
@@ -1920,12 +2360,18 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, src *net.UDPAddr, viaRelay
 	case MsgHolePunch:
 		// Strict 1-hop loop-proof hole-punch protocol:
 		//   1) Requester -> Relay: HolePunchRelayReq=true, HolePunchForwarded=false
-		//   2) Relay -> Target:    HolePunchRelayReq=false, HolePunchForwarded=true (rate-limited per pair)
-		//   3) Target: NEVER re-forwards; only dials TargetEndpoint!
-		//   4) Any legacy/unflagged packet is dropped to prevent infinite triangle amplification loops.
+		//   2) Relay -> Target:    HolePunchRelayReq=false, HolePunchForwarded=true (rate-limited per pair, uses real src UDP addr!)
+		//   3) Target: NEVER re-forwards; strictly validates TargetEndpoint as IPv4 ip:port (no DNS, no loopback in prod!)
 		if msg.HolePunchRelayReq && !msg.HolePunchForwarded &&
 			msg.TargetPubKey != "" && msg.TargetPubKey != e.wgMgr.PublicKey().Base64() && msg.TargetPubKey != fromPub.Base64() {
+			if src == nil {
+				return
+			}
 			if targetPK, err := crypto.ParseKey(msg.TargetPubKey); err == nil && e.cfg.AllowRelay {
+				fromEP := src.String()
+				if _, ok := e.parsePeerControlEndpoint(fromEP); !ok {
+					return
+				}
 				pairKey := fromPub.Short() + "->" + targetPK.Short()
 				now := time.Now()
 				e.mu.Lock()
@@ -1937,10 +2383,6 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, src *net.UDPAddr, viaRelay
 				e.holePunchRelayRate[pairKey] = now
 				e.mu.Unlock()
 
-				fromEP := msg.TargetEndpoint
-				if src != nil {
-					fromEP = src.String()
-				}
 				e.sendControlToPeer(targetPK, &ControlMsg{
 					Type:               MsgHolePunch,
 					TargetPubKey:       fromPub.Base64(),
@@ -1952,10 +2394,12 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, src *net.UDPAddr, viaRelay
 			}
 		}
 		if msg.HolePunchForwarded && msg.TargetEndpoint != "" && !e.cfg.DisableDirect {
-			ep := msg.TargetEndpoint
-			e.submitHandshakeTask(func() {
-				e.dialCandidateAddress(ep, "hole-punch")
-			})
+			if ap, ok := e.parsePeerControlEndpoint(msg.TargetEndpoint); ok {
+				ep := ap.String()
+				e.submitHandshakeTask(func() {
+					e.dialCandidateAddress(ep, "hole-punch")
+				})
+			}
 		}
 	}
 }
@@ -2151,6 +2595,9 @@ func (e *Engine) sendRawFrameToPeer(peerPub crypto.Key, frame []byte, directOnly
 
 	if dsSess != nil && dsAddr != nil && (directHealthy || directOnly || rsSess == nil || rsRelay.IsZero()) {
 		pkt := dsSess.Encrypt(frame)
+		if len(pkt) == 0 {
+			return false
+		}
 		_, err := e.udpConn.WriteToUDP(pkt, dsAddr)
 		return err == nil
 	}
@@ -2158,20 +2605,24 @@ func (e *Engine) sendRawFrameToPeer(peerPub crypto.Key, frame []byte, directOnly
 		return false
 	}
 	pkt := rsSess.Encrypt(frame)
+	if len(pkt) == 0 {
+		return false
+	}
 	return e.sendRelayCtrl(rsRelay, peerPub, pkt)
 }
 
 // onLocalWGToRelay is called by RelayProxyManager whenever local kernel WireGuard sends a packet
-// to 127.0.0.1:<proxyPortForPeer>. Depending on linkMode, it sends single-layer (zero double encryption!)
-// raw WireGuard packets over :51821 ("direct-nat": 0x0A +1B) or via the selected relay ("relay": 0x0B +5B),
-// with automatic fallback to encrypted frames for legacy peers during rolling upgrades.
+// to 127.0.0.1:<proxyPortForPeer>. Depending on linkMode, it sends authenticated single-layer
+// (zero double encryption!) raw WireGuard packets over :51821 ("direct-nat": 0x0A +13B) or via
+// the selected relay ("relay": 0x0B +21B with 64-bit ShortID + 8B keyed BLAKE2s MAC).
 func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 	e.mu.Lock()
 	ps, ok := e.peers[destPub]
 	var mode string
 	var relayPub crypto.Key
 	var destRawCap bool
-	var destShortID uint32
+	var destShortID uint64
+	var destDirectSess *crypto.TransportSession
 	var destDirectAddr *net.UDPAddr
 	var destShortCollided bool
 	if ok {
@@ -2181,6 +2632,7 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 		destShortID = ps.shortID
 		destShortCollided = e.shortIDCollided[destShortID]
 		if ps.directSession != nil {
+			destDirectSess = ps.directSession.sess
 			destDirectAddr = ps.directSession.remoteAddr
 		}
 	}
@@ -2193,13 +2645,17 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 	}
 
 	if mode == "direct-nat" {
-		if destRawCap && destDirectAddr != nil && udpConn != nil && isValidWireGuardPacket(wgPacket) {
-			// Single-layer direct-nat: [0x0A][raw WG packet] (+1B overhead, ZERO double encryption!)
-			raw := make([]byte, 1+len(wgPacket))
+		if destRawCap && destDirectSess != nil && destDirectAddr != nil && udpConn != nil && isValidWireGuardPacket(wgPacket) {
+			// Authenticated single-layer direct-nat: [0x0A][4B recvIdx][8B MAC][raw WG packet] (+13B, ZERO double encryption!)
+			raw := make([]byte, crypto.RawDirectWGHdrSize+len(wgPacket))
 			raw[0] = crypto.PacketRawDirectWG
-			copy(raw[1:], wgPacket)
-			if _, err := udpConn.WriteToUDP(raw, destDirectAddr); err == nil {
-				return
+			binary.LittleEndian.PutUint32(raw[1:5], destDirectSess.RemoteIndex)
+			if mac, okMAC := destDirectSess.SignRawWGMAC(raw[:5], wgPacket); okMAC {
+				copy(raw[5:crypto.RawDirectWGHdrSize], mac[:])
+				copy(raw[crypto.RawDirectWGHdrSize:], wgPacket)
+				if _, err := udpConn.WriteToUDP(raw, destDirectAddr); err == nil {
+					return
+				}
 			}
 		}
 		frame := make([]byte, 1+len(wgPacket))
@@ -2217,24 +2673,30 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 		return
 	}
 
-	// Single-layer relay fast path: [0x0B][destShortID 4B][raw WG packet] (+5B header, ZERO relay/double crypto!)
+	// Authenticated single-layer relay fast path: [0x0B][4B relayRecvIdx][8B destShortID][8B MAC][raw WG packet] (+21B)
 	if destRawCap && destShortID != 0 && !destShortCollided && udpConn != nil && isValidWireGuardPacket(wgPacket) {
 		e.mu.Lock()
 		rps := e.peers[relayPub]
+		var relaySess *crypto.TransportSession
 		var relayAddr *net.UDPAddr
 		var relayRawCap bool
-		if rps != nil && rps.directSession != nil && rps.directSession.remoteAddr != nil {
+		if rps != nil && rps.directSession != nil && rps.directSession.sess != nil && rps.directSession.remoteAddr != nil {
+			relaySess = rps.directSession.sess
 			relayAddr = rps.directSession.remoteAddr
 			relayRawCap = rps.rawWGCap
 		}
 		e.mu.Unlock()
-		if relayRawCap && relayAddr != nil {
-			raw := make([]byte, 5+len(wgPacket))
+		if relayRawCap && relaySess != nil && relayAddr != nil {
+			raw := make([]byte, crypto.RawRelayWGHdrSize+len(wgPacket))
 			raw[0] = crypto.PacketRawRelayFwd
-			binary.LittleEndian.PutUint32(raw[1:5], destShortID)
-			copy(raw[5:], wgPacket)
-			if _, err := udpConn.WriteToUDP(raw, relayAddr); err == nil {
-				return
+			binary.LittleEndian.PutUint32(raw[1:5], relaySess.RemoteIndex)
+			binary.LittleEndian.PutUint64(raw[5:13], destShortID)
+			if mac, okMAC := relaySess.SignRawWGMAC(raw[:13], wgPacket); okMAC {
+				copy(raw[13:crypto.RawRelayWGHdrSize], mac[:])
+				copy(raw[crypto.RawRelayWGHdrSize:], wgPacket)
+				if _, err := udpConn.WriteToUDP(raw, relayAddr); err == nil {
+					return
+				}
 			}
 		}
 	}
@@ -2361,7 +2823,9 @@ func (e *Engine) probeAndEvaluateLinks() {
 			pkt := ps.directSession.sess.Encrypt(pingFrame)
 			addr := ps.directSession.remoteAddr
 			e.mu.Unlock()
-			_, _ = e.udpConn.WriteToUDP(pkt, addr)
+			if len(pkt) > 0 {
+				_, _ = e.udpConn.WriteToUDP(pkt, addr)
+			}
 			e.mu.Lock()
 			ps = e.peers[pk]
 			if ps == nil {
@@ -2575,6 +3039,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 					}
 					e.mu.Unlock()
 					_ = e.wgMgr.SetPeerEndpoint(pk.Base64(), localProxyEP)
+					e.sendControlToPeer(pk, &ControlMsg{Type: MsgLinkHint, LinkMode: "direct-nat"})
 					needSync = true
 				}
 				continue
@@ -2683,6 +3148,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 						}
 						e.mu.Unlock()
 						_ = e.wgMgr.SetPeerEndpoint(pk.Base64(), localProxyEP)
+						e.sendControlToPeer(pk, &ControlMsg{Type: MsgLinkHint, LinkMode: "direct-nat"})
 						needSync = true
 					}
 					continue
@@ -2781,11 +3247,6 @@ func (e *Engine) cleanupExpired() {
 	now := time.Now()
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	for idx, ph := range e.handshakes {
-		if now.Sub(ph.createdAt) > 30*time.Second {
-			delete(e.handshakes, idx)
-		}
-	}
 	for idx, pb := range e.pendingPQBoot {
 		if now.Sub(pb.createdAt) > 30*time.Second {
 			delete(e.pendingPQBoot, idx)
@@ -2796,8 +3257,13 @@ func (e *Engine) cleanupExpired() {
 			delete(e.pendingPQFull, idx)
 		}
 	}
+	for idx, bs := range e.bootSessions {
+		if now.Sub(bs.lastActivity) > bootSessionIdleTimeout || (bs.as != nil && bs.as.sess != nil && bs.as.sess.IsExpired()) {
+			e.deleteBootSessionLocked(idx)
+		}
+	}
 	for eph, seen := range e.seenEph {
-		if now.Sub(seen) > 3*time.Minute {
+		if now.Sub(seen) > seenEphRetention {
 			delete(e.seenEph, eph)
 		}
 	}
@@ -2807,9 +3273,30 @@ func (e *Engine) cleanupExpired() {
 			// Unconfirmed responder sessions (e.g. lost PacketPQResp) expire quickly in 60s.
 			maxIdle = 60 * time.Second
 		}
-		if now.Sub(as.lastUsed) > maxIdle {
+		if (as.sess != nil && as.sess.IsExpired()) || now.Sub(as.lastUsed) > maxIdle {
 			delete(e.sessionsByIdx, idx)
+			if as.sess != nil && as.sess.IsBootstrap {
+				e.deleteBootSessionLocked(idx)
+			}
 		}
+	}
+	// Prune stale addrToPub entries that no longer match any active peer's current directSession address.
+	liveAddrs := make(map[string]crypto.Key, len(e.peers))
+	for pk, ps := range e.peers {
+		if ps.directSession != nil && ps.directSession.remoteAddr != nil && !ps.directSession.sess.IsExpired() {
+			liveAddrs[ps.directSession.remoteAddr.String()] = pk
+		}
+		if len(ps.observedWGEPBy) > 0 {
+			e.recomputePeerObservedWGEPLocked(ps, now)
+		}
+	}
+	for addr := range e.addrToPub {
+		if _, ok := liveAddrs[addr]; !ok {
+			delete(e.addrToPub, addr)
+		}
+	}
+	if len(e.selfObservedWGEPs) > 0 {
+		e.recomputeSelfObservedWGEPLocked(now)
 	}
 	for ep, ts := range e.candidates {
 		if now.Sub(ts) > 30*time.Minute {
@@ -2830,6 +3317,12 @@ func (e *Engine) cleanupExpired() {
 			delete(e.holePunchRelayRate, k)
 		}
 	}
+	for k, ts := range e.needBootstrapRate {
+		if now.Sub(ts) > 1*time.Minute {
+			delete(e.needBootstrapRate, k)
+		}
+	}
+	_ = e.collectOccupiedIPsLocked(1)
 }
 
 func (e *Engine) computeDirectWGEndpointLocked(ps *peerState) string {
@@ -2861,76 +3354,127 @@ func (e *Engine) computeDirectWGEndpointLocked(ps *peerState) string {
 }
 
 func (e *Engine) isPublicWANEndpoint(ep string) bool {
-	if ep == "" {
+	clean, ok := registry.ValidateEndpoint(ep)
+	if !ok {
 		return false
 	}
-	host, portStr, err := net.SplitHostPort(ep)
-	if err != nil || host == "" || portStr == "" || portStr == "0" {
+	ap, err := netip.ParseAddrPort(clean)
+	if err != nil || !ap.IsValid() || !ap.Addr().Is4() || ap.Port() == 0 {
 		return false
 	}
-	ip := net.ParseIP(host)
-	if ip == nil {
+	addr := ap.Addr()
+	if !isPublicGlobalIPv4(addr) {
 		return false
 	}
-	v4 := ip.To4()
-	if v4 == nil || v4.IsLoopback() || v4.IsUnspecified() || e.isPrivateLANIP(v4) {
+	ip4 := addr.As4()
+	if e.isPrivateLANIP(net.IP(ip4[:])) {
 		return false
 	}
 	return true
 }
 
 func (e *Engine) recordSelfObservedWGEPLocked(observerPub crypto.Key, ep string) {
-	if e.selfObservedWGEPs == nil {
-		e.selfObservedWGEPs = make(map[crypto.Key]string)
+	if !e.isPublicWANEndpoint(ep) {
+		return
 	}
-	e.selfObservedWGEPs[observerPub] = ep
-	// Compare ports reported by distinct observers to classify Cone NAT vs Symmetric NAT!
-	var firstPort string
+	now := time.Now()
+	if e.selfObservedWGEPs == nil {
+		e.selfObservedWGEPs = make(map[crypto.Key]observedWGEPEntry)
+	}
+	if _, exists := e.selfObservedWGEPs[observerPub]; !exists && len(e.selfObservedWGEPs) >= maxObservedWGEPObserver {
+		e.recomputeSelfObservedWGEPLocked(now)
+		if len(e.selfObservedWGEPs) >= maxObservedWGEPObserver {
+			return
+		}
+	}
+	e.selfObservedWGEPs[observerPub] = observedWGEPEntry{ep: ep, seenAt: now}
+	e.recomputeSelfObservedWGEPLocked(now)
+}
+
+func (e *Engine) recomputeSelfObservedWGEPLocked(now time.Time) {
+	var firstPort uint16
+	var latestEP string
+	var latestTS time.Time
 	symmetric := false
-	for _, obsEP := range e.selfObservedWGEPs {
-		_, p, err := net.SplitHostPort(obsEP)
-		if err != nil || p == "" {
+	for obs, ent := range e.selfObservedWGEPs {
+		if now.Sub(ent.seenAt) > observedWGEPTTL {
+			delete(e.selfObservedWGEPs, obs)
 			continue
 		}
-		if firstPort == "" {
-			firstPort = p
-		} else if p != firstPort {
+		ap, err := netip.ParseAddrPort(ent.ep)
+		if err != nil || ap.Port() == 0 {
+			delete(e.selfObservedWGEPs, obs)
+			continue
+		}
+		if latestTS.IsZero() || ent.seenAt.After(latestTS) {
+			latestTS = ent.seenAt
+			latestEP = ap.String()
+		}
+		if firstPort == 0 {
+			firstPort = ap.Port()
+		} else if ap.Port() != firstPort {
 			symmetric = true
-			break
 		}
 	}
 	e.selfWGSymmetricNAT = symmetric
 	if symmetric {
 		e.selfObservedWGEP = ""
 	} else {
-		e.selfObservedWGEP = ep
+		e.selfObservedWGEP = latestEP
 	}
 }
 
 func (e *Engine) recordPeerObservedWGEPLocked(ps *peerState, observerPub crypto.Key, ep string) {
-	if ps.observedWGEPBy == nil {
-		ps.observedWGEPBy = make(map[crypto.Key]string)
+	if !e.isPublicWANEndpoint(ep) {
+		return
 	}
-	ps.observedWGEPBy[observerPub] = ep
-	var firstPort string
+	now := time.Now()
+	if ps.observedWGEPBy == nil {
+		ps.observedWGEPBy = make(map[crypto.Key]observedWGEPEntry)
+	}
+	if _, exists := ps.observedWGEPBy[observerPub]; !exists && len(ps.observedWGEPBy) >= maxObservedWGEPObserver {
+		e.recomputePeerObservedWGEPLocked(ps, now)
+		if len(ps.observedWGEPBy) >= maxObservedWGEPObserver {
+			return
+		}
+	}
+	ps.observedWGEPBy[observerPub] = observedWGEPEntry{ep: ep, seenAt: now}
+	e.recomputePeerObservedWGEPLocked(ps, now)
+}
+
+func (e *Engine) recomputePeerObservedWGEPLocked(ps *peerState, now time.Time) {
+	var firstPort uint16
+	var latestEP string
+	var latestTS time.Time
 	symmetric := false
-	for _, obsEP := range ps.observedWGEPBy {
-		_, p, err := net.SplitHostPort(obsEP)
-		if err != nil || p == "" {
+	for obs, ent := range ps.observedWGEPBy {
+		if now.Sub(ent.seenAt) > observedWGEPTTL {
+			delete(ps.observedWGEPBy, obs)
 			continue
 		}
-		if firstPort == "" {
-			firstPort = p
-		} else if p != firstPort {
+		ap, err := netip.ParseAddrPort(ent.ep)
+		if err != nil || ap.Port() == 0 {
+			delete(ps.observedWGEPBy, obs)
+			continue
+		}
+		if latestTS.IsZero() || ent.seenAt.After(latestTS) {
+			latestTS = ent.seenAt
+			latestEP = ap.String()
+		}
+		if firstPort == 0 {
+			firstPort = ap.Port()
+		} else if ap.Port() != firstPort {
 			symmetric = true
-			break
 		}
 	}
 	if symmetric {
 		ps.wgSymmetricNAT = true
 		ps.observedWGEP = ""
-	} else if !ps.wgSymmetricNAT {
-		ps.observedWGEP = ep
+	} else if latestEP != "" {
+		ps.wgSymmetricNAT = false
+		ps.observedWGEP = latestEP
+	} else {
+		ps.observedWGEP = ""
 	}
 }
 
@@ -3084,8 +3628,13 @@ func (e *Engine) Status() StatusSnapshot {
 			st.PQHandshakes = ps.pqHandshakeCount
 			if (ps.directSession != nil && ps.directSession.sess.IsPQFull) || (ps.relayedSession != nil && ps.relayedSession.sess.IsPQFull) {
 				st.PQState = "pq-1rtt"
-			} else if ps.bootstrapSession != nil {
-				st.PQState = "bootstrap"
+			} else {
+				for _, bs := range e.bootSessions {
+					if bs.remoteWGPub == pk {
+						st.PQState = "bootstrap"
+						break
+					}
+				}
 			}
 			if d := e.computeDirectWGEndpointLocked(ps); d != "" {
 				st.DirectEndpoint = d
@@ -3141,7 +3690,7 @@ func (e *Engine) Status() StatusSnapshot {
 		PQCachedPeers:      e.pqStore.Count(),
 		PQHandshakes:       e.pqHandshakes.Load(),
 		PQBootstraps:       e.pqBootstraps.Load(),
-		InfoHash:           discovery.FormatInfoHash(e.netKeys.InfoHash),
+		InfoHash:           discovery.FormatInfoHash(e.InfoHash()),
 		ControlPort:        e.ActualControlPort(),
 		WGPort:             e.cfg.WGPort,
 		ObservedEndpoint:   obsEP,
@@ -3311,22 +3860,37 @@ func (e *Engine) localLANEndpoints() []string {
 }
 
 func (e *Engine) mergeLANEndpointsLocked(ps *peerState, incoming []string) []string {
+	if len(ps.lanEndpoints) >= maxLANEndpointsPerPeer {
+		return nil
+	}
 	existing := make(map[string]struct{}, len(ps.lanEndpoints))
 	for _, ep := range ps.lanEndpoints {
 		existing[ep] = struct{}{}
 	}
 	var added []string
 	for _, raw := range incoming {
-		raw = strings.TrimSpace(raw)
-		if raw == "" || e.selfEndpoints[raw] {
+		if len(ps.lanEndpoints) >= maxLANEndpointsPerPeer {
+			break
+		}
+		clean, ok := registry.ValidateEndpoint(strings.TrimSpace(raw))
+		if !ok || e.selfEndpoints[clean] {
 			continue
 		}
-		if _, ok := existing[raw]; ok {
+		ap, err := netip.ParseAddrPort(clean)
+		if err != nil || !ap.IsValid() || !ap.Addr().Is4() || ap.Port() == 0 {
 			continue
 		}
-		existing[raw] = struct{}{}
-		ps.lanEndpoints = append(ps.lanEndpoints, raw)
-		added = append(added, raw)
+		ip4 := ap.Addr().As4()
+		// Strictly require RFC1918 private LAN IPv4 (rejects domains, public IPs, loopback, overlay subnets!)
+		if !e.isPrivateLANIP(net.IP(ip4[:])) {
+			continue
+		}
+		if _, dup := existing[clean]; dup {
+			continue
+		}
+		existing[clean] = struct{}{}
+		ps.lanEndpoints = append(ps.lanEndpoints, clean)
+		added = append(added, clean)
 	}
 	return added
 }

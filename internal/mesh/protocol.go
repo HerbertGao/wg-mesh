@@ -16,7 +16,7 @@ const (
 	FrameRelayCtrlDeliver byte = 0x14 // [1B tag][32B srcPub][raw PQ handshake/transport packet]
 	FrameDirectWG         byte = 0x15 // [1B tag][raw WireGuard UDP packet over NAT-punched direct UDP]
 
-	// Upper-layer reliable static Classic McEliece PK sync frames (carried over PSK+ephemeral-PQ bootstrap session).
+	// Upper-layer reliable static Classic McEliece PK sync frames (carried over PSK+ephemeral-PQ+X25519 bootstrap session).
 	FramePQPubKeyReq   byte = 0x16 // [1B tag][1B flags][32B localPQID][32B wantRemotePQID]
 	FramePQPubKeyChunk byte = 0x17 // [1B tag][32B senderPQID][4B totalLen LE][4B offset LE][chunk <= 1100B]
 	FramePQPubKeyAck   byte = 0x18 // [1B tag][32B senderPQID][1B complete][2B missingCount LE][missingIdx uint16 LE...]
@@ -30,26 +30,30 @@ const (
 	MsgPing           = "ping"
 	MsgPong           = "pong"
 	MsgHolePunch      = "hole_punch"
+	MsgLinkHint       = "link_hint"
 )
 
-// ControlMsg is exchanged over authenticated Noise_XXpsk0 transport sessions.
+// ControlMsg is exchanged over authenticated PQ-1RTT transport sessions.
 type ControlMsg struct {
 	Type string `json:"type"`
 
 	// Register / RegisterAck / RegisterReject
-	IP              string   `json:"ip,omitempty"`
-	Hostname        string   `json:"hostname,omitempty"`
-	PQKeyID         string   `json:"pq_key_id,omitempty"` // 32-byte SHA-512 fingerprint of (WGPub || ClassicMcEliecePK)
-	WGPort          uint16   `json:"wg_port,omitempty"`
-	ControlPort     uint16   `json:"control_port,omitempty"`
-	LANEndpoints    []string `json:"lan_endpoints,omitempty"` // local private LAN ip:ctrl_port endpoints for LAN-first direct connections
-	Reason          string   `json:"reason,omitempty"`
-	OwnerPubKey     string   `json:"owner_pubkey,omitempty"`
+	IP                 string   `json:"ip,omitempty"`
+	Hostname           string   `json:"hostname,omitempty"`
+	PQKeyID            string   `json:"pq_key_id,omitempty"` // 32-byte SHA-512 fingerprint of (WGPub || ClassicMcEliecePK)
+	WGPort             uint16   `json:"wg_port,omitempty"`
+	ControlPort        uint16   `json:"control_port,omitempty"`
+	LANEndpoints       []string `json:"lan_endpoints,omitempty"` // local private LAN ip:ctrl_port endpoints for LAN-first direct connections
+	Reason             string   `json:"reason,omitempty"`
+	OwnerPubKey        string   `json:"owner_pubkey,omitempty"`
 	OccupiedIPs        []string `json:"occupied_ips,omitempty"`
 	ObservedAddress    string   `json:"observed_address,omitempty"`     // STUN-like observed ip:ctrl_port of receiver
 	ObservedWGEndpoint string   `json:"observed_wg_endpoint,omitempty"` // observed public ip:wg_port from kernel `wg show` (for 1-layer Cone NAT punching!)
 	WGSymmetricNAT     bool     `json:"wg_symmetric_nat,omitempty"`     // true if sender's :51820 NAT port varies per destination
-	RawWGCap           bool     `json:"raw_wg_cap,omitempty"`           // supports 1-layer zero-double-crypto raw WG mux/relay (0x0A/0x0B/0x0C)
+	RawWGCap           bool     `json:"raw_wg_cap,omitempty"`           // supports authenticated 1-layer zero-double-crypto raw WG mux/relay (0x0A/0x0B/0x0C)
+
+	// Authenticated LinkHint (e.g. "direct-nat") so link mode transitions NEVER rely on unauthenticated raw WG packets
+	LinkMode string `json:"link_mode,omitempty"`
 
 	// PeerExchange (Gossip)
 	Peers []GossipPeer `json:"peers,omitempty"`
@@ -68,18 +72,18 @@ type ControlMsg struct {
 
 // GossipPeer advertises a known peer and its reachability/RTT for Peer Discovery & Relay path selection.
 type GossipPeer struct {
-	PublicKey       string   `json:"public_key"`
-	PQKeyID         string   `json:"pq_key_id,omitempty"`
-	IP              string   `json:"ip,omitempty"`
-	Hostname        string   `json:"hostname,omitempty"`
+	PublicKey          string   `json:"public_key"`
+	PQKeyID            string   `json:"pq_key_id,omitempty"`
+	IP                 string   `json:"ip,omitempty"`
+	Hostname           string   `json:"hostname,omitempty"`
 	ControlEndpoint    string   `json:"control_endpoint,omitempty"`
 	ObservedWGEndpoint string   `json:"observed_wg_endpoint,omitempty"` // observed public ip:wg_port of this peer (from kernel `wg show`)
 	WGSymmetricNAT     bool     `json:"wg_symmetric_nat,omitempty"`
 	RawWGCap           bool     `json:"raw_wg_cap,omitempty"`
 	LANEndpoints       []string `json:"lan_endpoints,omitempty"`
-	WGPort          uint16   `json:"wg_port,omitempty"`
-	DirectRTTMs     int64    `json:"direct_rtt_ms,omitempty"` // RTT from sender to this peer (>0 means sender can relay to it!)
-	DirectReachable bool     `json:"direct_reachable,omitempty"`
+	WGPort             uint16   `json:"wg_port,omitempty"`
+	DirectRTTMs        int64    `json:"direct_rtt_ms,omitempty"` // RTT from sender to this peer (>0 means sender can relay to it!)
+	DirectReachable    bool     `json:"direct_reachable,omitempty"`
 }
 
 func encodeControlFrame(msg *ControlMsg) ([]byte, error) {

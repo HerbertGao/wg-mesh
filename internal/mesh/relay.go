@@ -10,14 +10,11 @@ import (
 )
 
 // RelayProxyManager maintains per-peer local loopback UDP sockets (127.0.0.1:<port>)
-// that seamlessly bridge kernel WireGuard traffic over Noise-authenticated relay peers.
+// that seamlessly bridge kernel WireGuard traffic over authenticated single-layer mux/relay peers.
 //
-// Outbound flow (Node B -> Node C via Relay A):
-//   kernel wg (B) --UDP--> 127.0.0.1:proxyPortForC --Noise RelayWGForward--> Relay A --Noise RelayWGDeliver--> Node C
-//
-// Inbound flow (Node C receiving relayed WG datagram from B via Relay A):
-//   Node C RelayProxyManager injects raw WG packet FROM 127.0.0.1:proxyPortForB --UDP--> 127.0.0.1:C_wg_port (kernel wg)
-//   kernel wg (C) replies directly to 127.0.0.1:proxyPortForB -> automatically relayed back to B!
+// Security invariant: inbound loopback datagrams are ONLY accepted from the exact configured
+// local WireGuard port (127.0.0.1:<localWGPort>), and outbound injections are ALWAYS sent strictly
+// to that fixed localWGAddr so unprivileged local processes cannot hijack or inject traffic.
 type RelayProxyManager struct {
 	localWGAddr *net.UDPAddr
 	onOutbound  func(destPub crypto.Key, wgPacket []byte)
@@ -26,18 +23,17 @@ type RelayProxyManager struct {
 	proxies map[crypto.Key]*peerRelayProxy
 	closed  bool
 
-	TxPackets atomic.Uint64
-	RxPackets atomic.Uint64
-	TxBytes   atomic.Uint64
-	RxBytes   atomic.Uint64
+	TxPackets            atomic.Uint64
+	RxPackets            atomic.Uint64
+	TxBytes              atomic.Uint64
+	RxBytes              atomic.Uint64
+	DroppedInvalidSource atomic.Uint64
 }
 
 type peerRelayProxy struct {
 	peerPub   crypto.Key
 	conn      *net.UDPConn
 	localAddr string // "127.0.0.1:<port>"
-	wgAddr    *net.UDPAddr
-	wgAddrMu  sync.RWMutex
 	closed    atomic.Bool
 }
 
@@ -70,7 +66,6 @@ func (m *RelayProxyManager) GetOrCreate(peerPub crypto.Key) (string, error) {
 		peerPub:   peerPub,
 		conn:      conn,
 		localAddr: fmt.Sprintf("127.0.0.1:%d", la.Port),
-		wgAddr:    m.localWGAddr,
 	}
 	m.proxies[peerPub] = p
 	go m.readLoop(p)
@@ -87,11 +82,11 @@ func (m *RelayProxyManager) readLoop(p *peerRelayProxy) {
 		if n == 0 || p.closed.Load() {
 			continue
 		}
-		// Remember actual kernel WireGuard source port if it differs from default
-		if src != nil && src.IP.IsLoopback() && src.Port > 0 {
-			p.wgAddrMu.Lock()
-			p.wgAddr = src
-			p.wgAddrMu.Unlock()
+		// Strictly enforce loopback IP AND exact local WireGuard listen port!
+		// Never allow arbitrary local ports to send or overwrite the target wgAddr.
+		if src == nil || !src.IP.IsLoopback() || m.localWGAddr == nil || m.localWGAddr.Port == 0 || src.Port != m.localWGAddr.Port {
+			m.DroppedInvalidSource.Add(1)
+			continue
 		}
 		pkt := make([]byte, n)
 		copy(pkt, buf[:n])
@@ -103,7 +98,7 @@ func (m *RelayProxyManager) readLoop(p *peerRelayProxy) {
 	}
 }
 
-// InjectFromRelay delivers a raw WireGuard UDP datagram from srcPub into the local kernel WireGuard port,
+// InjectFromRelay delivers a raw WireGuard UDP datagram from srcPub into the fixed local kernel WireGuard port,
 // originating from srcPub's dedicated loopback proxy socket so kernel WireGuard learns the return address.
 func (m *RelayProxyManager) InjectFromRelay(srcPub crypto.Key, wgPacket []byte) error {
 	if _, err := m.GetOrCreate(srcPub); err != nil {
@@ -115,9 +110,7 @@ func (m *RelayProxyManager) InjectFromRelay(srcPub crypto.Key, wgPacket []byte) 
 	if p == nil || p.closed.Load() {
 		return fmt.Errorf("proxy closed")
 	}
-	p.wgAddrMu.RLock()
-	target := p.wgAddr
-	p.wgAddrMu.RUnlock()
+	target := m.localWGAddr
 	if target == nil || target.Port == 0 {
 		return nil
 	}

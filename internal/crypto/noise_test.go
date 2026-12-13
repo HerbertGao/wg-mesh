@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-func TestDeriveNetworkKeysDomainSeparation(t *testing.T) {
+func TestDeriveNetworkKeysDomainSeparationAndRotatingInfoHash(t *testing.T) {
 	psk, err := GeneratePSK()
 	if err != nil {
 		t.Fatal(err)
@@ -17,7 +17,7 @@ func TestDeriveNetworkKeysDomainSeparation(t *testing.T) {
 		t.Fatalf("derivation not deterministic")
 	}
 	// Ensure domain separation between derived keys
-	if d1.MAC1Key == d1.NoisePSK || d1.NoisePSK == d1.WGPresharedKey || d1.MAC1Key == d1.WGPresharedKey {
+	if d1.MAC1Key == d1.NoisePSK || d1.NoisePSK == d1.WGPresharedKey || d1.MAC1Key == d1.WGPresharedKey || d1.InfoHashKey == d1.MAC1Key {
 		t.Fatalf("derived keys must be domain separated")
 	}
 	if bytes.Equal(d1.InfoHash[:], psk[:20]) {
@@ -25,89 +25,20 @@ func TestDeriveNetworkKeysDomainSeparation(t *testing.T) {
 	}
 	// Different subnet -> different derived keys
 	dOtherSubnet := DeriveNetworkKeys(psk, "192.168.39.0/24")
-	if d1.InfoHash == dOtherSubnet.InfoHash {
+	if d1.InfoHash == dOtherSubnet.InfoHash || d1.InfoHashKey == dOtherSubnet.InfoHashKey {
 		t.Fatalf("different subnets should produce different info_hash")
 	}
-}
 
-func TestNoiseXXpsk0HandshakeAndReplayProtection(t *testing.T) {
-	psk, _ := GeneratePSK()
-	netKeys := DeriveNetworkKeys(psk, "192.168.38.0/24")
-
-	privA, pubA, err := GenerateKeyPair()
-	if err != nil {
-		t.Fatal(err)
+	// Rotating InfoHash changes cleanly across epochs and overlaps prev/cur smoothly
+	tDay1 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	tDay2 := tDay1.Add(24 * time.Hour)
+	cur1, prev1 := d1.RotatingInfoHash(tDay1, DefaultInfoHashRotationWindow)
+	cur2, prev2 := d1.RotatingInfoHash(tDay2, DefaultInfoHashRotationWindow)
+	if cur1 == prev1 || cur1 == cur2 || cur1 == d1.InfoHash {
+		t.Fatalf("rotating info_hash must differ across epochs and from static info_hash")
 	}
-	privB, pubB, err := GenerateKeyPair()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// 1. A -> B: Msg1
-	hsA, msg1, err := NewInitiatorHandshake(privA, pubA, netKeys, 1001)
-	if err != nil {
-		t.Fatalf("CreateMsg1: %v", err)
-	}
-
-	// Verify wrong PSK is rejected immediately via MAC1!
-	wrongPSK, _ := GeneratePSK()
-	wrongNetKeys := DeriveNetworkKeys(wrongPSK, "192.168.38.0/24")
-	if VerifyMAC1(wrongNetKeys.MAC1Key, msg1) {
-		t.Fatalf("wrong PSK must fail MAC1")
-	}
-	if _, _, _, err := ConsumeMsg1AndCreateMsg2(privB, pubB, wrongNetKeys, 2001, msg1); err != ErrMAC1Failed {
-		t.Fatalf("expected ErrMAC1Failed with wrong PSK, got %v", err)
-	}
-
-	// 2. B consumes Msg1 -> creates Msg2
-	hsB, msg2, _, err := ConsumeMsg1AndCreateMsg2(privB, pubB, netKeys, 2001, msg1)
-	if err != nil {
-		t.Fatalf("ConsumeMsg1: %v", err)
-	}
-
-	// 3. A consumes Msg2 -> creates Msg3 + TransportSession
-	regPayload := []byte(`{"type":"register","ip":"192.168.38.2"}`)
-	msg3, sessA, err := hsA.ConsumeMsg2AndCreateMsg3(msg2, regPayload)
-	if err != nil {
-		t.Fatalf("ConsumeMsg2: %v", err)
-	}
-	if sessA.RemotePub != pubB {
-		t.Fatalf("A did not authenticate B's static pubkey")
-	}
-
-	// 4. B consumes Msg3 -> TransportSession
-	gotPayload, sessB, err := hsB.ConsumeMsg3(msg3)
-	if err != nil {
-		t.Fatalf("ConsumeMsg3: %v", err)
-	}
-	if sessB.RemotePub != pubA {
-		t.Fatalf("B did not authenticate A's static pubkey")
-	}
-	if !bytes.Equal(gotPayload, regPayload) {
-		t.Fatalf("payload mismatch: got %q want %q", gotPayload, regPayload)
-	}
-
-	// 5. Bidirectional encrypted transport + replay protection
-	ct1 := sessA.Encrypt([]byte("hello from A"))
-	pt1, err := sessB.Decrypt(ct1)
-	if err != nil || string(pt1) != "hello from A" {
-		t.Fatalf("decrypt A->B failed: %v %q", err, pt1)
-	}
-	// Replay of ct1 MUST be rejected!
-	if _, err := sessB.Decrypt(ct1); err != ErrReplayDetected {
-		t.Fatalf("expected ErrReplayDetected on replayed packet, got %v", err)
-	}
-
-	ct2 := sessB.Encrypt([]byte("reply from B"))
-	pt2, err := sessA.Decrypt(ct2)
-	if err != nil || string(pt2) != "reply from B" {
-		t.Fatalf("decrypt B->A failed: %v %q", err, pt2)
-	}
-
-	// 6. TAI64N skew validation
-	oldTS := TAI64N(time.Now().Add(-5 * time.Minute))
-	if err := ValidateTimestamp(oldTS, time.Now()); err == nil {
-		t.Fatalf("expected old TAI64N timestamp to fail validation")
+	if prev2 != cur1 {
+		t.Fatalf("next epoch prev must match current epoch for seamless boundary transition")
 	}
 }
 
@@ -134,7 +65,7 @@ func TestReplayWindow2048_OutOfOrderHighThroughput(t *testing.T) {
 	if _, err := sessRecv.Decrypt(pkts[2200]); err != nil {
 		t.Fatalf("decrypt leading pkt 2200 failed: %v", err)
 	}
-	// Packet 700 (1500 behind leading edge, inside 2048 window — would fail old 64-pkt window!) MUST succeed
+	// Packet 700 (1500 behind leading edge, inside 2048 window) MUST succeed
 	if _, err := sessRecv.Decrypt(pkts[700]); err != nil {
 		t.Fatalf("expected pkt 700 (1500 behind) to succeed inside 2048 replay window, got %v", err)
 	}
@@ -159,5 +90,80 @@ func TestReplayWindow2048_OutOfOrderHighThroughput(t *testing.T) {
 	}
 	if _, err := sessRecv.Decrypt(pkts[552]); err != nil {
 		t.Fatalf("expected pkt 552 (2047 behind 2599) to succeed, got %v", err)
+	}
+}
+
+func TestSessionHardExpiryNonceCeilingRawMACAndMonotonicTAI64N(t *testing.T) {
+	k1, _ := GeneratePSK()
+	k2, _ := GeneratePSK()
+	var remotePub Key
+	sessA, err := newTransportSession(10, 20, remotePub, k1, k2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessB, err := newTransportSession(20, 10, remotePub, k2, k1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. RawWGMAC authenticates outer header + WG payload and rejects any tampering
+	hdr := []byte{PacketRawDirectWG, 20, 0, 0, 0}
+	wgPayload := make([]byte, 48)
+	wgPayload[0] = 4
+	copy(wgPayload[16:], []byte("test-wg-payload-for-raw-mac-ok!"))
+	mac, ok := sessA.SignRawWGMAC(hdr, wgPayload)
+	if !ok {
+		t.Fatalf("expected SignRawWGMAC to succeed on live session")
+	}
+	if !sessB.VerifyRawWGMAC(hdr, wgPayload, mac[:]) {
+		t.Fatalf("expected VerifyRawWGMAC to succeed with matching session key")
+	}
+	badPayload := append([]byte(nil), wgPayload...)
+	badPayload[20] ^= 0xFF
+	if sessB.VerifyRawWGMAC(hdr, badPayload, mac[:]) {
+		t.Fatalf("expected tampered WG payload to fail RawWGMAC")
+	}
+	badMAC := mac
+	badMAC[0] ^= 0x01
+	if sessB.VerifyRawWGMAC(hdr, wgPayload, badMAC[:]) {
+		t.Fatalf("expected tampered MAC to fail RawWGMAC")
+	}
+
+	// 2. Hard session lifetime (REJECT_AFTER_TIME)
+	validPkt := sessA.Encrypt([]byte("before-expiry"))
+	sessA.CreatedAt = time.Now().Add(-20 * time.Minute)
+	sessB.CreatedAt = time.Now().Add(-20 * time.Minute)
+	if !sessA.IsExpired() {
+		t.Fatalf("expected aged session to report IsExpired=true")
+	}
+	if ct := sessA.Encrypt([]byte("after-expiry")); ct != nil {
+		t.Fatalf("expired session must refuse to Encrypt")
+	}
+	if _, err := sessB.Decrypt(validPkt); err != ErrSessionExpired {
+		t.Fatalf("expected ErrSessionExpired on aged session Decrypt, got %v", err)
+	}
+	if sessB.VerifyRawWGMAC(hdr, wgPayload, mac[:]) {
+		t.Fatalf("expired session must reject RawWGMAC")
+	}
+
+	// 3. Nonce ceiling (RejectAfterMessages = 2^60)
+	sessC, _ := newTransportSession(30, 40, remotePub, k1, k2)
+	sessC.sendNonce = RejectAfterMessages
+	if !sessC.IsExpired() || sessC.Encrypt([]byte("overflow")) != nil {
+		t.Fatalf("session at RejectAfterMessages must refuse Encrypt")
+	}
+
+	// 4. TAI64N skew validation and strict local monotonicity
+	oldTS := TAI64N(time.Now().Add(-5 * time.Minute))
+	if err := ValidateTimestamp(oldTS, time.Now()); err == nil {
+		t.Fatalf("expected old TAI64N timestamp to fail validation")
+	}
+	prev := NextTAI64N()
+	for i := 0; i < 100; i++ {
+		cur := NextTAI64N()
+		if bytes.Compare(cur[:], prev[:]) <= 0 {
+			t.Fatalf("NextTAI64N must be strictly monotonic: prev=%x cur=%x", prev, cur)
+		}
+		prev = cur
 	}
 }

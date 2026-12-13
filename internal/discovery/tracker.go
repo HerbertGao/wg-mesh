@@ -16,20 +16,23 @@ import (
 	"time"
 )
 
-// DefaultTrackers provides a curated set of public BitTorrent UDP (BEP 15) and HTTP/HTTPS (BEP 3) trackers.
+// DefaultTrackers provides public BitTorrent UDP (BEP 15) and HTTPS (BEP 3) trackers
+// (no plaintext http:// trackers by default to reduce passive metadata leakage).
 var DefaultTrackers = []string{
 	"udp://tracker.opentrackr.org:1337/announce",
 	"udp://open.stealth.si:80/announce",
 	"udp://tracker.torrent.eu.org:451/announce",
 	"udp://open.demonii.com:1337/announce",
 	"udp://tracker-udp.gbitt.info:80/announce",
-	"http://tracker.opentrackr.org:1337/announce",
-	"http://tracker.dler.org:6969/announce",
+	"https://tracker.tamersunion.org:443/announce",
 }
 
-// TrackerClient announces to UDP (BEP 15) and HTTP/HTTPS (BEP 3) BitTorrent trackers.
+const trackerUserAgent = "Transmission/4.0.5"
+
+// TrackerClient announces to UDP (BEP 15) and HTTPS/HTTP (BEP 3) BitTorrent trackers.
 type TrackerClient struct {
 	infoHash     [20]byte
+	infoHashFn   InfoHashProvider
 	peerID       [20]byte
 	announcePort uint16
 	trackers     []string
@@ -58,9 +61,34 @@ func NewTrackerClient(infoHash [20]byte, announcePort uint16, trackers []string,
 		},
 		trackerHealthy: make(map[string]bool),
 	}
-	copy(c.peerID[:], "-WM0100-")
-	_, _ = rand.Read(c.peerID[8:])
+	// Use a standard, non-fingerprinting BitTorrent client peer_id format with cryptographic randomness.
+	copy(c.peerID[:], "-TR4050-")
+	const alphaNum = "0123456789abcdefghijklmnopqrstuvwxyz"
+	var rnd [12]byte
+	_, _ = rand.Read(rnd[:])
+	for i := 0; i < 12; i++ {
+		c.peerID[8+i] = alphaNum[int(rnd[i])%len(alphaNum)]
+	}
 	return c
+}
+
+// SetInfoHashProvider configures dynamic time-window InfoHash rotation (current + previous window).
+func (c *TrackerClient) SetInfoHashProvider(fn InfoHashProvider) {
+	c.mu.Lock()
+	c.infoHashFn = fn
+	c.mu.Unlock()
+}
+
+func (c *TrackerClient) currentInfoHashes() (cur [20]byte, prev [20]byte, hasPrev bool) {
+	c.mu.Lock()
+	fn := c.infoHashFn
+	staticIH := c.infoHash
+	c.mu.Unlock()
+	if fn != nil {
+		cur, prev = fn()
+		return cur, prev, prev != cur
+	}
+	return staticIH, [20]byte{}, false
 }
 
 func (c *TrackerClient) Stats() (healthy int, total int, discovered int, lastAnnounce time.Time) {
@@ -85,8 +113,16 @@ func (c *TrackerClient) Run(ctx context.Context) {
 }
 
 func (c *TrackerClient) AnnounceAll(ctx context.Context) {
+	curIH, prevIH, hasPrev := c.currentInfoHashes()
+	c.announceAllForHash(ctx, curIH, true)
+	if hasPrev && time.Now().UTC().Hour() < 2 {
+		c.announceAllForHash(ctx, prevIH, false)
+	}
+}
+
+func (c *TrackerClient) announceAllForHash(ctx context.Context, ih [20]byte, updateStats bool) {
 	var wg sync.WaitGroup
-	var okMu sync.Mutex
+	var localMu sync.Mutex
 	okCnt := 0
 	foundCnt := 0
 
@@ -94,16 +130,22 @@ func (c *TrackerClient) AnnounceAll(ctx context.Context) {
 		wg.Add(1)
 		go func(rawURL string) {
 			defer wg.Done()
-			peers, err := c.announceOne(ctx, rawURL)
-			okMu.Lock()
-			if err == nil {
-				okCnt++
-				c.trackerHealthy[rawURL] = true
-				foundCnt += len(peers)
-			} else {
-				c.trackerHealthy[rawURL] = false
+			peers, err := c.announceOne(ctx, rawURL, ih)
+			if len(peers) > 50 {
+				peers = peers[:50]
 			}
-			okMu.Unlock()
+			c.mu.Lock()
+			if updateStats {
+				c.trackerHealthy[rawURL] = (err == nil)
+			}
+			c.mu.Unlock()
+
+			if err == nil {
+				localMu.Lock()
+				okCnt++
+				foundCnt += len(peers)
+				localMu.Unlock()
+			}
 			for _, ap := range peers {
 				if c.onPeer != nil {
 					c.onPeer(ap, "tracker:"+rawURL)
@@ -113,33 +155,35 @@ func (c *TrackerClient) AnnounceAll(ctx context.Context) {
 	}
 	wg.Wait()
 
-	c.mu.Lock()
-	c.okCount = okCnt
-	c.discoveredCnt += foundCnt
-	c.lastAnnounce = time.Now()
-	c.mu.Unlock()
-	if okCnt > 0 {
-		log.Printf("[tracker] info_hash=%x healthy=%d/%d peers_returned=%d", c.infoHash[:6], okCnt, len(c.trackers), foundCnt)
+	if updateStats {
+		c.mu.Lock()
+		c.okCount = okCnt
+		c.discoveredCnt += foundCnt
+		c.lastAnnounce = time.Now()
+		c.mu.Unlock()
+		if okCnt > 0 {
+			log.Printf("[tracker] info_hash=%x healthy=%d/%d peers_returned=%d", ih[:6], okCnt, len(c.trackers), foundCnt)
+		}
 	}
 }
 
-func (c *TrackerClient) announceOne(ctx context.Context, rawURL string) ([]netip.AddrPort, error) {
+func (c *TrackerClient) announceOne(ctx context.Context, rawURL string, ih [20]byte) ([]netip.AddrPort, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, err
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "udp":
-		return c.announceUDP(ctx, u.Host)
+		return c.announceUDP(ctx, u.Host, ih)
 	case "http", "https":
-		return c.announceHTTP(ctx, rawURL)
+		return c.announceHTTP(ctx, rawURL, ih)
 	default:
 		return nil, fmt.Errorf("unsupported tracker scheme: %s", u.Scheme)
 	}
 }
 
 // announceUDP implements BEP 15 BitTorrent UDP Tracker protocol (connect + announce).
-func (c *TrackerClient) announceUDP(ctx context.Context, hostPort string) ([]netip.AddrPort, error) {
+func (c *TrackerClient) announceUDP(ctx context.Context, hostPort string, ih [20]byte) ([]netip.AddrPort, error) {
 	var dialer net.Dialer
 	dialer.Timeout = 4 * time.Second
 	conn, err := dialer.DialContext(ctx, "udp4", hostPort)
@@ -150,10 +194,9 @@ func (c *TrackerClient) announceUDP(ctx context.Context, hostPort string) ([]net
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 
 	// Step 1: Connect request (16 bytes)
-	var txID uint32
 	var rnd [4]byte
 	_, _ = rand.Read(rnd[:])
-	txID = binary.BigEndian.Uint32(rnd[:])
+	txID := binary.BigEndian.Uint32(rnd[:])
 
 	var connReq [16]byte
 	binary.BigEndian.PutUint64(connReq[0:8], 0x41727101980) // BEP 15 magic constant
@@ -183,7 +226,7 @@ func (c *TrackerClient) announceUDP(ctx context.Context, hostPort string) ([]net
 	binary.BigEndian.PutUint64(annReq[0:8], connID)
 	binary.BigEndian.PutUint32(annReq[8:12], 1) // action = announce
 	binary.BigEndian.PutUint32(annReq[12:16], txID2)
-	copy(annReq[16:36], c.infoHash[:])
+	copy(annReq[16:36], ih[:])
 	copy(annReq[36:56], c.peerID[:])
 	// downloaded(56..64)=0, left(64..72)=0, uploaded(72..80)=0, event(80..84)=0, ip(84..88)=0
 	copy(annReq[88:92], keyBytes[:])
@@ -205,15 +248,15 @@ func (c *TrackerClient) announceUDP(ctx context.Context, hostPort string) ([]net
 	return parseCompactPeers4(buf[20:n]), nil
 }
 
-// announceHTTP implements BEP 3 HTTP/HTTPS BitTorrent Tracker announce.
-func (c *TrackerClient) announceHTTP(ctx context.Context, rawURL string) ([]netip.AddrPort, error) {
+// announceHTTP implements BEP 3 HTTPS/HTTP BitTorrent Tracker announce.
+func (c *TrackerClient) announceHTTP(ctx context.Context, rawURL string, ih [20]byte) ([]netip.AddrPort, error) {
 	sep := "?"
 	if strings.Contains(rawURL, "?") {
 		sep = "&"
 	}
 	fullURL := fmt.Sprintf("%s%sinfo_hash=%s&peer_id=%s&port=%d&uploaded=0&downloaded=0&left=0&compact=1&numwant=50",
 		rawURL, sep,
-		percentEncodeRaw(c.infoHash[:]),
+		percentEncodeRaw(ih[:]),
 		percentEncodeRaw(c.peerID[:]),
 		c.announcePort,
 	)
@@ -221,7 +264,7 @@ func (c *TrackerClient) announceHTTP(ctx context.Context, rawURL string) ([]neti
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "wg-mesh/1.0")
+	req.Header.Set("User-Agent", trackerUserAgent)
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, err
@@ -255,6 +298,9 @@ func (c *TrackerClient) announceHTTP(ctx context.Context, rawURL string) ([]neti
 	case []any:
 		var out []netip.AddrPort
 		for _, item := range p {
+			if len(out) >= 50 {
+				break
+			}
 			pm, ok := item.(map[string]any)
 			if !ok {
 				continue

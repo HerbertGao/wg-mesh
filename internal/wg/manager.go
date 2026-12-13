@@ -3,6 +3,7 @@ package wg
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -17,14 +18,108 @@ import (
 	"github.com/vincent-163/wg-mesh/internal/crypto"
 )
 
+var (
+	ErrInvalidInterface = errors.New("invalid network interface name")
+	ErrInvalidEndpoint  = errors.New("invalid wireguard endpoint")
+)
+
+// ValidateInterfaceName verifies iface conforms to Linux IFNAMSIZ (1..15) safe ASCII rules
+// and cannot smuggle flags or path characters into `ip`/`wg` commands.
+func ValidateInterfaceName(name string) error {
+	if len(name) == 0 || len(name) > 15 {
+		return fmt.Errorf("%w: length %d (must be 1..15)", ErrInvalidInterface, len(name))
+	}
+	if name == "." || name == ".." || name[0] == '-' {
+		return fmt.Errorf("%w: %q", ErrInvalidInterface, name)
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'
+		if !ok {
+			return fmt.Errorf("%w: invalid char in %q", ErrInvalidInterface, name)
+		}
+	}
+	return nil
+}
+
+// SanitizeCommentField stops at the first CR/LF/NUL and keeps only safe printable ASCII
+// [a-zA-Z0-9._:/-] so INI comments in wireguard.conf can never contain injected lines or control characters.
+func SanitizeCommentField(s string) string {
+	var sb strings.Builder
+	for i := 0; i < len(s) && sb.Len() < 64; i++ {
+		c := s[i]
+		if c == '\r' || c == '\n' || c == 0 {
+			break
+		}
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == '-' || c == ':' || c == '/'
+		if ok {
+			sb.WriteByte(c)
+		}
+	}
+	return sb.String()
+}
+
+func validateStrictEndpoint(ep string) (string, bool) {
+	if ep == "" {
+		return "", false
+	}
+	for i := 0; i < len(ep); i++ {
+		if ep[i] <= 0x20 || ep[i] >= 0x7f {
+			return "", false
+		}
+	}
+	ap, err := netip.ParseAddrPort(ep)
+	if err != nil || !ap.IsValid() || ap.Port() == 0 {
+		return "", false
+	}
+	return ap.String(), true
+}
+
+func writeFileAtomic0600(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".wg-conf-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := f.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = f.Close()
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	ok = true
+	return nil
+}
+
 // PeerSpec describes a WireGuard peer entry to write into wireguard.conf and sync to kernel wg.
 type PeerSpec struct {
 	PublicKey           string
-	PresharedKey        string
+	PresharedKey        string // Ephemeral per-peer rotated PQ WGPairPSK (live syncconf ONLY, never written to disk)
 	AllowedIP           string // single host IP e.g. "192.168.38.2"
 	Endpoint            string // active endpoint (either direct IP:WGPort or local relay 127.0.0.1:RelayPort)
 	DirectEndpoint      string // metadata comment only
-	LinkMode            string // "direct" or "relay:<peer>"
+	LinkMode            string // "direct", "direct-nat", or "relay:<peer>"
 	Hostname            string
 	PersistentKeepalive int
 }
@@ -40,24 +135,28 @@ type PeerRuntimeStats struct {
 
 // Manager manages the local WireGuard keypair, wireguard.conf file, and kernel wg interface.
 type Manager struct {
-	mu           sync.Mutex
-	iface        string
-	confPath     string
-	listenPort   uint16
-	prefixBits   int
-	privateKey   crypto.Key
-	publicKey    crypto.Key
-	localIP      netip.Addr
-	wgPSK        crypto.Key
+	mu            sync.Mutex
+	iface         string
+	confPath      string
+	listenPort    uint16
+	prefixBits    int
+	privateKey    crypto.Key
+	publicKey     crypto.Key
+	localIP       netip.Addr
+	wgPSK         crypto.Key
 	dryRun        bool
 	ifaceCreated  bool
 	lastAppliedIP netip.Addr
-	lastApplied   string
+	lastDiskConf  string
+	lastLiveConf  string
 }
 
 // NewManager initializes a WireGuard Manager. If wireguard.conf already contains a valid PrivateKey
 // (and optionally Address), it reuses them; otherwise it generates a fresh Curve25519 private key locally.
 func NewManager(iface string, confPath string, listenPort uint16, prefixBits int, wgPSK crypto.Key, dryRun bool) (*Manager, error) {
+	if err := ValidateInterfaceName(iface); err != nil {
+		return nil, err
+	}
 	m := &Manager{
 		iface:      iface,
 		confPath:   confPath,
@@ -147,14 +246,22 @@ func (m *Manager) InterfaceName() string { return m.iface }
 func (m *Manager) ListenPort() uint16    { return m.listenPort }
 func (m *Manager) ConfPath() string      { return m.confPath }
 
+// LastLiveConfig returns the most recently rendered live WireGuard config sent to `wg syncconf /dev/stdin`.
+func (m *Manager) LastLiveConfig() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lastLiveConf
+}
+
 func (m *Manager) SetLocalIP(ip netip.Addr) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.localIP = ip
 }
 
-// Sync writes wireguard.conf (with full [Interface] Address + [Peer] entries) atomically with chmod 0600,
-// and applies the live configuration to the kernel WireGuard interface without dropping active sessions.
+// Sync writes wireguard.conf (WITHOUT ephemeral 120s-rotated WGPairPSK, preserving forward secrecy on disk
+// and minimizing flash wear) atomically with chmod 0600, and applies the live configuration (INCLUDING
+// per-peer rotated WGPairPSK) directly to the kernel WireGuard interface via `wg syncconf /dev/stdin`.
 func (m *Manager) Sync(peers []PeerSpec) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -163,23 +270,22 @@ func (m *Manager) Sync(peers []PeerSpec) error {
 		return peers[i].AllowedIP < peers[j].AllowedIP
 	})
 
-	fullConf := m.renderConfig(peers, true)
-	if m.ifaceCreated && fullConf == m.lastApplied {
+	diskConf := m.renderConfig(peers, true, false)
+	liveConf := m.renderConfig(peers, false, true)
+
+	if m.ifaceCreated && diskConf == m.lastDiskConf && liveConf == m.lastLiveConf {
 		return nil
 	}
-	wgOnlyConf := m.renderConfig(peers, false)
 
-	// Write full wireguard.conf atomically with strict 0600 permissions
-	tmpConf := m.confPath + ".tmp"
-	if err := os.WriteFile(tmpConf, []byte(fullConf), 0o600); err != nil {
-		return fmt.Errorf("write %s: %w", tmpConf, err)
-	}
-	if err := os.Rename(tmpConf, m.confPath); err != nil {
-		return fmt.Errorf("rename %s: %w", m.confPath, err)
+	if diskConf != m.lastDiskConf {
+		if err := writeFileAtomic0600(m.confPath, []byte(diskConf)); err != nil {
+			return fmt.Errorf("write %s: %w", m.confPath, err)
+		}
+		m.lastDiskConf = diskConf
 	}
 
 	if m.dryRun {
-		m.lastApplied = fullConf
+		m.lastLiveConf = liveConf
 		return nil
 	}
 
@@ -187,29 +293,39 @@ func (m *Manager) Sync(peers []PeerSpec) error {
 		return err
 	}
 
-	// Sync live peers using `wg syncconf <iface> /dev/stdin` (does NOT tear down existing handshakes,
-	// avoids temp files, and works cleanly under Linux AppArmor enforce profiles for /usr/bin/wg!).
-	cmd := exec.Command("wg", "syncconf", m.iface, "/dev/stdin")
-	cmd.Stdin = strings.NewReader(wgOnlyConf)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("wg syncconf %s: %w (%s)", m.iface, err, strings.TrimSpace(string(out)))
+	if liveConf != m.lastLiveConf {
+		// Sync live peers using `wg syncconf <iface> /dev/stdin` (does NOT tear down existing handshakes,
+		// avoids temp files, never writes ephemeral WGPairPSK to disk, and works under Linux AppArmor!).
+		cmd := exec.Command("wg", "syncconf", m.iface, "/dev/stdin")
+		cmd.Stdin = strings.NewReader(liveConf)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("wg syncconf %s: %w (%s)", m.iface, err, strings.TrimSpace(string(out)))
+		}
+		m.lastLiveConf = liveConf
 	}
-	m.lastApplied = fullConf
 	return nil
 }
 
 // SetPeerEndpoint performs a fast, zero-downtime live endpoint switch (e.g. Direct <-> Local Relay)
-// using `wg set <iface> peer <pubkey> endpoint <endpoint>`.
+// using `wg set <iface> peer <pubkey> endpoint <endpoint>` after strict key and endpoint validation.
 func (m *Manager) SetPeerEndpoint(pubKeyB64 string, endpoint string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.dryRun || endpoint == "" || !m.ifaceCreated {
 		return nil
 	}
-	out, err := exec.Command("wg", "set", m.iface, "peer", pubKeyB64, "endpoint", endpoint).CombinedOutput()
+	pk, err := crypto.ParseKey(pubKeyB64)
 	if err != nil {
-		return fmt.Errorf("wg set endpoint %s: %w (%s)", endpoint, err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("wg set invalid pubkey: %w", err)
+	}
+	cleanEP, ok := validateStrictEndpoint(endpoint)
+	if !ok {
+		return fmt.Errorf("%w: %q", ErrInvalidEndpoint, endpoint)
+	}
+	out, err := exec.Command("wg", "set", m.iface, "peer", pk.Base64(), "endpoint", cleanEP).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("wg set endpoint %s: %w (%s)", cleanEP, err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
@@ -297,8 +413,8 @@ func (m *Manager) ensureInterfaceLocked() error {
 			}
 		}
 	}
-	// Set MTU 1380 (leaves safe headroom for 1-layer WG 60B + 5B raw relay header = 1445B over 1492B PPPoE / 1450B mobile/cloud) & bring UP
-	_ = exec.Command("ip", "link", "set", "dev", m.iface, "mtu", "1380").Run()
+	// Set MTU 1360 (leaves safe headroom for 1-layer WG 32B + 21B authenticated raw relay header + 28B outer IP/UDP = 1441B <= 1450B!)
+	_ = exec.Command("ip", "link", "set", "dev", m.iface, "mtu", "1360").Run()
 	if out, err := exec.Command("ip", "link", "set", "up", "dev", m.iface).CombinedOutput(); err != nil {
 		return fmt.Errorf("ip link set up %s: %w (%s)", m.iface, err, strings.TrimSpace(string(out)))
 	}
@@ -307,7 +423,9 @@ func (m *Manager) ensureInterfaceLocked() error {
 	return nil
 }
 
-func (m *Manager) renderConfig(peers []PeerSpec, includeAddress bool) string {
+// renderConfig renders WireGuard INI config with strict per-field validation/sanitization
+// to guarantee INI injection (CR/LF/directives) is impossible even if callers supply untrusted input.
+func (m *Manager) renderConfig(peers []PeerSpec, includeAddress bool, includeEphemeralPSK bool) string {
 	var sb strings.Builder
 	sb.WriteString("# Managed by wg-mesh (do not hand-edit; IP->PublicKey bindings are immutable FCFS)\n")
 	sb.WriteString("[Interface]\n")
@@ -319,22 +437,45 @@ func (m *Manager) renderConfig(peers []PeerSpec, includeAddress bool) string {
 		fmt.Fprintf(&sb, "ListenPort = %d\n", m.listenPort)
 	}
 	for _, p := range peers {
+		// Strictly validate PublicKey and AllowedIP; reject the entire peer entry if malformed.
+		pubKey, err := crypto.ParseKey(p.PublicKey)
+		if err != nil || pubKey.IsZero() {
+			continue
+		}
+		allowedAddr, err := netip.ParseAddr(strings.TrimSpace(p.AllowedIP))
+		if err != nil || !allowedAddr.Is4() {
+			continue
+		}
+
+		// Determine safe PresharedKey: disk config NEVER includes ephemeral rotated WGPairPSK.
+		var pskKey crypto.Key
+		if includeEphemeralPSK && p.PresharedKey != "" {
+			if parsed, err := crypto.ParseKey(p.PresharedKey); err == nil && !parsed.IsZero() {
+				pskKey = parsed
+			}
+		}
+		if pskKey.IsZero() && !m.wgPSK.IsZero() {
+			pskKey = m.wgPSK
+		}
+
 		sb.WriteString("\n")
-		if p.Hostname != "" || p.LinkMode != "" {
-			fmt.Fprintf(&sb, "# host=%s mode=%s direct=%s\n", p.Hostname, p.LinkMode, p.DirectEndpoint)
+		safeHost := SanitizeCommentField(p.Hostname)
+		safeMode := SanitizeCommentField(p.LinkMode)
+		safeDirect := ""
+		if cleanDirect, ok := validateStrictEndpoint(p.DirectEndpoint); ok {
+			safeDirect = cleanDirect
+		}
+		if safeHost != "" || safeMode != "" {
+			fmt.Fprintf(&sb, "# host=%s mode=%s direct=%s\n", safeHost, safeMode, safeDirect)
 		}
 		sb.WriteString("[Peer]\n")
-		sb.WriteString("PublicKey = " + p.PublicKey + "\n")
-		psk := p.PresharedKey
-		if psk == "" && !m.wgPSK.IsZero() {
-			psk = m.wgPSK.Base64()
+		sb.WriteString("PublicKey = " + pubKey.Base64() + "\n")
+		if !pskKey.IsZero() {
+			sb.WriteString("PresharedKey = " + pskKey.Base64() + "\n")
 		}
-		if psk != "" {
-			sb.WriteString("PresharedKey = " + psk + "\n")
-		}
-		fmt.Fprintf(&sb, "AllowedIPs = %s/32\n", p.AllowedIP)
-		if p.Endpoint != "" {
-			sb.WriteString("Endpoint = " + p.Endpoint + "\n")
+		fmt.Fprintf(&sb, "AllowedIPs = %s/32\n", allowedAddr.Unmap().String())
+		if cleanEP, ok := validateStrictEndpoint(p.Endpoint); ok {
+			sb.WriteString("Endpoint = " + cleanEP + "\n")
 		}
 		ka := p.PersistentKeepalive
 		if ka <= 0 {

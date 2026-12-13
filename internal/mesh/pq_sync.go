@@ -19,6 +19,11 @@ const (
 
 	pqFlagNeedPK byte = 1 << 0
 	pqFlagHavePK byte = 1 << 1
+
+	// Resource bounds on isolated Phase 0 bootstrap state to prevent 261KB/session OOM DoS.
+	maxBootSessions          = 32
+	maxConcurrentPKTransfers = 8
+	bootSessionIdleTimeout   = 30 * time.Second
 )
 
 type pqAckSignal struct {
@@ -26,14 +31,20 @@ type pqAckSignal struct {
 	missing  []uint16
 }
 
-type pqSyncState struct {
+// bootstrapPeerState holds ALL Phase 0 PK-sync state completely isolated from Engine.peers!
+// Phase 0 NEVER mutates Engine.peers[claimedWGPub] (pqKeyID, endpoints, wgPairPSK, etc.).
+type bootstrapPeerState struct {
+	as                 *activeSession
+	remoteWGPub        crypto.Key
+	remotePQID         crypto.Key
 	recvPQID           crypto.Key
 	recvBuf            []byte
 	recvGot            []bool
 	recvCount          int
+	lastActivity       time.Time
 	lastAckSent        time.Time
 	remoteHasOurPK     bool
-	sendingSessionIdx  uint32
+	sending            bool
 	sendAckCh          chan pqAckSignal
 	lastUpgradeAttempt time.Time
 }
@@ -96,6 +107,9 @@ func (e *Engine) sendOnSession(as *activeSession, frame []byte) {
 		return
 	}
 	pkt := sess.Encrypt(frame)
+	if len(pkt) == 0 {
+		return
+	}
 	if isDirect {
 		if addr != nil && udpConn != nil {
 			_, _ = udpConn.WriteToUDP(pkt, addr)
@@ -105,44 +119,47 @@ func (e *Engine) sendOnSession(as *activeSession, frame []byte) {
 	}
 }
 
+// installBootstrapSession stores the Phase 0 session STRICTLY inside e.bootSessions (and e.sessionsByIdx),
+// NEVER touching e.peers[claimedWGPub], ps.pqKeyID, endpoints, or wgPairPSK!
 func (e *Engine) installBootstrapSession(sess *crypto.TransportSession, src *net.UDPAddr, viaRelay crypto.Key) {
 	isDirect := viaRelay.IsZero()
+	now := time.Now()
 	as := &activeSession{
 		sess:       sess,
 		remoteAddr: src,
 		viaRelay:   viaRelay,
 		isDirect:   isDirect,
-		lastUsed:   time.Now(),
+		lastUsed:   now,
 	}
 
 	haveRemote := e.pqStore.HasPQID(sess.RemotePQKeyID)
 
 	e.mu.Lock()
+	// Enforce bounded isolated bootSessions table (evict expired or oldest entry if at cap)
+	if len(e.bootSessions) >= maxBootSessions {
+		var oldestIdx uint32
+		var oldestTime time.Time
+		for idx, bs := range e.bootSessions {
+			if now.Sub(bs.lastActivity) > bootSessionIdleTimeout {
+				e.deleteBootSessionLocked(idx)
+				continue
+			}
+			if oldestTime.IsZero() || bs.lastActivity.Before(oldestTime) {
+				oldestTime = bs.lastActivity
+				oldestIdx = idx
+			}
+		}
+		if len(e.bootSessions) >= maxBootSessions && oldestIdx != 0 {
+			e.deleteBootSessionLocked(oldestIdx)
+		}
+	}
 	e.sessionsByIdx[sess.LocalIndex] = as
-	ps := e.getOrCreatePeerLocked(sess.RemotePub)
-	ps.lastSeen = time.Now()
-	ps.pqKeyID = sess.RemotePQKeyID
-	ps.bootstrapSession = as
-	if isDirect && src != nil {
-		if !e.isPrivateLANIP(src.IP) {
-			ps.wanEndpoint = src.String()
-		}
-		if ps.controlEndpoint == "" || e.isPrivateLANIP(src.IP) {
-			ps.controlEndpoint = src.String()
-		}
-	} else if !isDirect {
-		if ps.relayCandidates == nil {
-			ps.relayCandidates = make(map[crypto.Key]relayCandidate)
-		}
-		if _, ok := ps.relayCandidates[viaRelay]; !ok {
-			ps.relayCandidates[viaRelay] = relayCandidate{rttMs: 50, lastSeen: time.Now()}
-		}
-	}
-	if ps.pqSync == nil {
-		ps.pqSync = &pqSyncState{}
-	}
-	if ps.pqSync.sendAckCh == nil {
-		ps.pqSync.sendAckCh = make(chan pqAckSignal, 8)
+	e.bootSessions[sess.LocalIndex] = &bootstrapPeerState{
+		as:           as,
+		remoteWGPub:  sess.RemotePub,
+		remotePQID:   sess.RemotePQKeyID,
+		lastActivity: now,
+		sendAckCh:    make(chan pqAckSignal, 8),
 	}
 	e.mu.Unlock()
 
@@ -158,11 +175,35 @@ func (e *Engine) installBootstrapSession(sess *crypto.TransportSession, src *net
 	e.sendOnSession(as, req)
 
 	if !haveRemote {
-		go e.watchPKReceive(sess.RemotePub, sess.RemotePQKeyID, as)
+		go e.watchPKReceive(sess.LocalIndex, sess.RemotePQKeyID, as)
 	}
 }
 
-func (e *Engine) watchPKReceive(peerPub, wantPQID crypto.Key, as *activeSession) {
+func (e *Engine) deleteBootSessionLocked(localIdx uint32) {
+	if bs, ok := e.bootSessions[localIdx]; ok {
+		if bs.recvBuf != nil {
+			crypto.ZeroBytes(bs.recvBuf)
+			bs.recvBuf = nil
+		}
+		bs.recvGot = nil
+		delete(e.bootSessions, localIdx)
+	}
+	if as, ok := e.sessionsByIdx[localIdx]; ok && as.sess != nil && as.sess.IsBootstrap {
+		delete(e.sessionsByIdx, localIdx)
+	}
+}
+
+func (e *Engine) activePKTransferCountLocked() int {
+	cnt := 0
+	for _, bs := range e.bootSessions {
+		if bs.recvBuf != nil {
+			cnt++
+		}
+	}
+	return cnt
+}
+
+func (e *Engine) watchPKReceive(bootIdx uint32, wantPQID crypto.Key, as *activeSession) {
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	deadline := time.Now().Add(8 * time.Second)
@@ -172,17 +213,17 @@ func (e *Engine) watchPKReceive(peerPub, wantPQID crypto.Key, as *activeSession)
 			return
 		}
 		e.mu.Lock()
-		ps := e.peers[peerPub]
-		if ps == nil || ps.bootstrapSession != as {
+		bs := e.bootSessions[bootIdx]
+		if bs == nil || bs.as != as {
 			e.mu.Unlock()
 			return
 		}
 		var missing []uint16
 		recvCount := 0
-		if ps.pqSync != nil && ps.pqSync.recvPQID == wantPQID && len(ps.pqSync.recvGot) == pqTotalChunks {
-			recvCount = ps.pqSync.recvCount
+		if bs.recvPQID == wantPQID && len(bs.recvGot) == pqTotalChunks {
+			recvCount = bs.recvCount
 			for i := 0; i < pqTotalChunks && len(missing) < 64; i++ {
-				if !ps.pqSync.recvGot[i] {
+				if !bs.recvGot[i] {
 					missing = append(missing, uint16(i))
 				}
 			}
@@ -210,48 +251,43 @@ func (e *Engine) handlePQPubKeyReq(as *activeSession, frame []byte) {
 	if remotePQID != as.sess.RemotePQKeyID {
 		return
 	}
-	fromPub := as.sess.RemotePub
 	haveRemote := e.pqStore.HasPQID(remotePQID)
 
 	startSender := false
 	var ackCh chan pqAckSignal
 
 	e.mu.Lock()
-	ps := e.getOrCreatePeerLocked(fromPub)
-	ps.pqKeyID = remotePQID
-	if ps.pqSync == nil {
-		ps.pqSync = &pqSyncState{sendAckCh: make(chan pqAckSignal, 8)}
+	bs := e.bootSessions[as.sess.LocalIndex]
+	if bs == nil || bs.as != as {
+		e.mu.Unlock()
+		return
 	}
-	if ps.pqSync.sendAckCh == nil {
-		ps.pqSync.sendAckCh = make(chan pqAckSignal, 8)
-	}
+	bs.lastActivity = time.Now()
 	if flags&pqFlagHavePK != 0 {
-		ps.pqSync.remoteHasOurPK = true
+		bs.remoteHasOurPK = true
 	}
-	if flags&pqFlagNeedPK != 0 && wantID == e.pqID.PQKeyID {
-		if ps.pqSync.sendingSessionIdx != as.sess.LocalIndex {
-			ps.pqSync.sendingSessionIdx = as.sess.LocalIndex
-			ackCh = ps.pqSync.sendAckCh
-			startSender = true
-		}
+	if flags&pqFlagNeedPK != 0 && wantID == e.pqID.PQKeyID && !bs.sending {
+		bs.sending = true
+		ackCh = bs.sendAckCh
+		startSender = true
 	}
 	e.mu.Unlock()
 
 	if startSender {
-		go e.runPKSender(fromPub, as, ackCh)
+		go e.runPKSender(as.sess.LocalIndex, as, ackCh)
 	}
 	if haveRemote {
 		// Let peer know we already have their verified PK cached.
 		e.sendOnSession(as, encodePQPubKeyReq(pqFlagHavePK, e.pqID.PQKeyID, remotePQID))
 	}
-	e.maybeUpgradePeerToPQFull(fromPub, as)
+	e.maybeUpgradeBootToPQFull(as.sess.LocalIndex)
 }
 
-func (e *Engine) runPKSender(peerPub crypto.Key, as *activeSession, ackCh chan pqAckSignal) {
+func (e *Engine) runPKSender(bootIdx uint32, as *activeSession, ackCh chan pqAckSignal) {
 	defer func() {
 		e.mu.Lock()
-		if ps := e.peers[peerPub]; ps != nil && ps.pqSync != nil && ps.pqSync.sendingSessionIdx == as.sess.LocalIndex {
-			ps.pqSync.sendingSessionIdx = 0
+		if bs := e.bootSessions[bootIdx]; bs != nil && bs.as == as {
+			bs.sending = false
 		}
 		e.mu.Unlock()
 	}()
@@ -285,11 +321,12 @@ func (e *Engine) runPKSender(peerPub crypto.Key, as *activeSession, ackCh chan p
 		case sig := <-ackCh:
 			if sig.complete {
 				e.mu.Lock()
-				if ps := e.peers[peerPub]; ps != nil && ps.pqSync != nil {
-					ps.pqSync.remoteHasOurPK = true
+				if bs := e.bootSessions[bootIdx]; bs != nil {
+					bs.remoteHasOurPK = true
+					bs.lastActivity = time.Now()
 				}
 				e.mu.Unlock()
-				e.maybeUpgradePeerToPQFull(peerPub, as)
+				e.maybeUpgradeBootToPQFull(bootIdx)
 				return
 			}
 			if len(sig.missing) > 0 {
@@ -308,15 +345,14 @@ func (e *Engine) runPKSender(peerPub crypto.Key, as *activeSession, ackCh chan p
 			timer.Reset(220 * time.Millisecond)
 
 		case <-timer.C:
-			// Check if peer already upgraded or bootstrap session replaced
 			e.mu.Lock()
-			ps := e.peers[peerPub]
-			done := ps == nil || ps.bootstrapSession != as || (ps.pqSync != nil && ps.pqSync.remoteHasOurPK)
+			bs := e.bootSessions[bootIdx]
+			done := bs == nil || bs.as != as || bs.remoteHasOurPK
 			e.mu.Unlock()
 			if done {
 				return
 			}
-			// Re-send last chunk to trigger a fresh selective ACK from receiver
+			// Re-send first & last chunk to trigger a fresh selective ACK from receiver
 			sendList([]int{0, pqTotalChunks - 1})
 			timer.Reset(250 * time.Millisecond)
 		}
@@ -355,8 +391,19 @@ func (e *Engine) handlePQPubKeyChunk(as *activeSession, frame []byte) {
 	fromPub := as.sess.RemotePub
 	if e.pqStore.HasPQID(senderPQID) {
 		e.sendOnSession(as, encodePQPubKeyAck(senderPQID, true, nil))
-		e.maybeUpgradePeerToPQFull(fromPub, as)
+		e.maybeUpgradeBootToPQFull(as.sess.LocalIndex)
 		return
+	}
+
+	// If this WGPub is already bound to a mesh IP in our immutable registry, enforce any --peer-pq-key IP pin
+	// BEFORE even allocating a 261 KB receive buffer!
+	if b, ok := e.reg.GetByPubKey(fromPub.Base64()); ok {
+		if err := e.pqStore.CheckIPPin(b.IP, senderPQID); err != nil {
+			log.Printf("[pq] REJECTED Phase 0 PK chunk from peer=%s ip=%s pq_id=%s: %v",
+				fromPub.Short(), b.IP, senderPQID.Short(), err)
+			e.droppedInvalidMAC.Add(1)
+			return
+		}
 	}
 
 	var completedBuf []byte
@@ -364,32 +411,38 @@ func (e *Engine) handlePQPubKeyChunk(as *activeSession, frame []byte) {
 	var missing []uint16
 
 	e.mu.Lock()
-	ps := e.getOrCreatePeerLocked(fromPub)
-	if ps.pqSync == nil {
-		ps.pqSync = &pqSyncState{sendAckCh: make(chan pqAckSignal, 8)}
+	bs := e.bootSessions[as.sess.LocalIndex]
+	if bs == nil || bs.as != as {
+		e.mu.Unlock()
+		return
 	}
-	st := ps.pqSync
-	if st.recvPQID != senderPQID || len(st.recvBuf) != crypto.PQMcEliecePKSize {
-		st.recvPQID = senderPQID
-		st.recvBuf = make([]byte, crypto.PQMcEliecePKSize)
-		st.recvGot = make([]bool, pqTotalChunks)
-		st.recvCount = 0
+	bs.lastActivity = time.Now()
+	if bs.recvPQID != senderPQID || len(bs.recvBuf) != crypto.PQMcEliecePKSize {
+		// Enforce strict concurrent 261 KB buffer cap to prevent memory exhaustion OOM.
+		if bs.recvBuf == nil && e.activePKTransferCountLocked() >= maxConcurrentPKTransfers {
+			e.mu.Unlock()
+			return
+		}
+		bs.recvPQID = senderPQID
+		bs.recvBuf = make([]byte, crypto.PQMcEliecePKSize)
+		bs.recvGot = make([]bool, pqTotalChunks)
+		bs.recvCount = 0
 	}
-	if !st.recvGot[chunkIdx] {
-		copy(st.recvBuf[offset:offset+len(chunk)], chunk)
-		st.recvGot[chunkIdx] = true
-		st.recvCount++
+	if !bs.recvGot[chunkIdx] {
+		copy(bs.recvBuf[offset:offset+len(chunk)], chunk)
+		bs.recvGot[chunkIdx] = true
+		bs.recvCount++
 	}
-	if st.recvCount == pqTotalChunks {
-		completedBuf = st.recvBuf
-		st.recvBuf = nil
-		st.recvGot = nil
-		st.recvCount = 0
-	} else if chunkIdx == pqTotalChunks-1 || (st.recvCount%32 == 0 && time.Since(st.lastAckSent) > 60*time.Millisecond) {
-		st.lastAckSent = time.Now()
+	if bs.recvCount == pqTotalChunks {
+		completedBuf = bs.recvBuf
+		bs.recvBuf = nil
+		bs.recvGot = nil
+		bs.recvCount = 0
+	} else if chunkIdx == pqTotalChunks-1 || (bs.recvCount%32 == 0 && time.Since(bs.lastAckSent) > 60*time.Millisecond) {
+		bs.lastAckSent = time.Now()
 		sendNack = true
 		for i := 0; i < pqTotalChunks && len(missing) < 64; i++ {
-			if !st.recvGot[i] {
+			if !bs.recvGot[i] {
 				missing = append(missing, uint16(i))
 			}
 		}
@@ -414,7 +467,7 @@ func (e *Engine) handlePQPubKeyChunk(as *activeSession, frame []byte) {
 		ack := encodePQPubKeyAck(senderPQID, true, nil)
 		e.sendOnSession(as, ack)
 		e.sendOnSession(as, encodePQPubKeyReq(pqFlagHavePK, e.pqID.PQKeyID, senderPQID))
-		e.maybeUpgradePeerToPQFull(fromPub, as)
+		e.maybeUpgradeBootToPQFull(as.sess.LocalIndex)
 	}
 }
 
@@ -441,14 +494,14 @@ func (e *Engine) handlePQPubKeyAck(as *activeSession, frame []byte) {
 		}
 	}
 
-	fromPub := as.sess.RemotePub
 	var ch chan pqAckSignal
 	e.mu.Lock()
-	if ps := e.peers[fromPub]; ps != nil && ps.pqSync != nil {
+	if bs := e.bootSessions[as.sess.LocalIndex]; bs != nil && bs.as == as {
+		bs.lastActivity = time.Now()
 		if complete {
-			ps.pqSync.remoteHasOurPK = true
+			bs.remoteHasOurPK = true
 		}
-		ch = ps.pqSync.sendAckCh
+		ch = bs.sendAckCh
 	}
 	e.mu.Unlock()
 
@@ -459,62 +512,60 @@ func (e *Engine) handlePQPubKeyAck(as *activeSession, frame []byte) {
 		}
 	}
 	if complete {
-		e.maybeUpgradePeerToPQFull(fromPub, as)
+		e.maybeUpgradeBootToPQFull(as.sess.LocalIndex)
 	}
 }
 
-// maybeUpgradePeerToPQFull transitions a peer from Phase 0 Bootstrap to Phase 1 1-RTT Full PQ
+// maybeUpgradeBootToPQFull transitions an isolated Phase 0 bootstrap session to Phase 1 1-RTT Full PQ
 // once both peers have verified & cached each other's 261 KB Classic McEliece public keys.
-func (e *Engine) maybeUpgradePeerToPQFull(peerPub crypto.Key, bootAS *activeSession) {
-	cached, ok := e.pqStore.GetByWGPub(peerPub)
-	if !ok {
-		return
-	}
+func (e *Engine) maybeUpgradeBootToPQFull(bootIdx uint32) {
 	now := time.Now()
 	e.mu.Lock()
-	ps := e.peers[peerPub]
-	if ps == nil {
+	bs := e.bootSessions[bootIdx]
+	if bs == nil || bs.as == nil {
 		e.mu.Unlock()
 		return
 	}
-	if ps.pqSync == nil {
-		ps.pqSync = &pqSyncState{}
-	}
-	remoteReady := ps.pqSync.remoteHasOurPK
-	// Check if already upgraded to a fresh full PQ session on this path
-	if bootAS != nil && bootAS.isDirect && ps.directSession != nil && ps.directSession.sess.IsPQFull &&
-		time.Since(ps.directSession.sess.CreatedAt) < 10*time.Second {
-		e.mu.Unlock()
-		return
-	}
-	if bootAS != nil && !bootAS.isDirect && ps.relayedSession != nil && ps.relayedSession.sess.IsPQFull &&
-		time.Since(ps.relayedSession.sess.CreatedAt) < 10*time.Second {
-		e.mu.Unlock()
-		return
-	}
+	remotePQID := bs.remotePQID
+	remotePub := bs.remoteWGPub
+	remoteReady := bs.remoteHasOurPK
+	bootAS := bs.as
 	if !remoteReady {
 		e.mu.Unlock()
 		return
 	}
-	if !ps.pqSync.lastUpgradeAttempt.IsZero() && now.Sub(ps.pqSync.lastUpgradeAttempt) < 300*time.Millisecond {
+	// Check if peer already upgraded to a fresh full PQ session on this path
+	if ps := e.peers[remotePub]; ps != nil {
+		if bootAS.isDirect && ps.directSession != nil && ps.directSession.sess.IsPQFull &&
+			time.Since(ps.directSession.sess.CreatedAt) < 10*time.Second {
+			e.mu.Unlock()
+			return
+		}
+		if !bootAS.isDirect && ps.relayedSession != nil && ps.relayedSession.sess.IsPQFull &&
+			time.Since(ps.relayedSession.sess.CreatedAt) < 10*time.Second {
+			e.mu.Unlock()
+			return
+		}
+	}
+	if !bs.lastUpgradeAttempt.IsZero() && now.Sub(bs.lastUpgradeAttempt) < 300*time.Millisecond {
 		e.mu.Unlock()
 		return
 	}
-	weAreLeader := bytes.Compare(e.pqID.PQKeyID[:], cached.PQKeyID[:]) < 0
-	var targetAddr *net.UDPAddr
-	var viaRelay crypto.Key
-	if bootAS != nil {
-		targetAddr = bootAS.remoteAddr
-		viaRelay = bootAS.viaRelay
-	} else if ps.controlEndpoint != "" {
-		targetAddr, _ = net.ResolveUDPAddr("udp4", ps.controlEndpoint)
-	}
-	if weAreLeader {
-		ps.pqSync.lastUpgradeAttempt = now
-	}
+	targetAddr := bootAS.remoteAddr
+	viaRelay := bootAS.viaRelay
 	e.mu.Unlock()
 
+	cached, ok := e.pqStore.GetByPQID(remotePQID)
+	if !ok || cached.WGPub != remotePub {
+		return
+	}
+	weAreLeader := bytes.Compare(e.pqID.PQKeyID[:], cached.PQKeyID[:]) < 0
 	if weAreLeader {
+		e.mu.Lock()
+		if bs2 := e.bootSessions[bootIdx]; bs2 != nil {
+			bs2.lastUpgradeAttempt = now
+		}
+		e.mu.Unlock()
 		e.initiatePQHandshake(cached, targetAddr, viaRelay)
 		return
 	}
@@ -522,26 +573,26 @@ func (e *Engine) maybeUpgradePeerToPQFull(peerPub crypto.Key, bootAS *activeSess
 	go func() {
 		time.Sleep(350 * time.Millisecond)
 		e.mu.Lock()
-		ps2 := e.peers[peerPub]
-		if ps2 == nil {
+		bs2 := e.bootSessions[bootIdx]
+		if bs2 == nil || bs2.as != bootAS {
 			e.mu.Unlock()
 			return
 		}
-		if bootAS != nil && bootAS.isDirect && ps2.directSession != nil && ps2.directSession.sess.IsPQFull {
+		if ps2 := e.peers[remotePub]; ps2 != nil {
+			if bootAS.isDirect && ps2.directSession != nil && ps2.directSession.sess.IsPQFull {
+				e.mu.Unlock()
+				return
+			}
+			if !bootAS.isDirect && ps2.relayedSession != nil && ps2.relayedSession.sess.IsPQFull {
+				e.mu.Unlock()
+				return
+			}
+		}
+		if time.Since(bs2.lastUpgradeAttempt) < 500*time.Millisecond {
 			e.mu.Unlock()
 			return
 		}
-		if bootAS != nil && !bootAS.isDirect && ps2.relayedSession != nil && ps2.relayedSession.sess.IsPQFull {
-			e.mu.Unlock()
-			return
-		}
-		if ps2.pqSync != nil && time.Since(ps2.pqSync.lastUpgradeAttempt) < 500*time.Millisecond {
-			e.mu.Unlock()
-			return
-		}
-		if ps2.pqSync != nil {
-			ps2.pqSync.lastUpgradeAttempt = time.Now()
-		}
+		bs2.lastUpgradeAttempt = time.Now()
 		e.mu.Unlock()
 		e.initiatePQHandshake(cached, targetAddr, viaRelay)
 	}()

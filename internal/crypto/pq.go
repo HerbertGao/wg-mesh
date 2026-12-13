@@ -21,18 +21,22 @@ import (
 )
 
 const (
-	// Post-Quantum wire packet types (disjoint from 'd'=0x64 DHT and legacy 0x01..0x03).
-	PacketPQBootstrapInit byte = 0x05 // Phase 0: 1-RTT PSK + ephemeral sntrup761 + X25519 Init (1303 B)
-	PacketPQBootstrapResp byte = 0x06 // Phase 0: 1-RTT PSK + ephemeral sntrup761 + X25519 Resp (1188 B)
-	PacketPQInit          byte = 0x07 // Phase 1: 1-RTT Single-MTU Full PQ Init (1367 B)
-	PacketPQResp          byte = 0x08 // Phase 1: 1-RTT Single-MTU Full PQ Resp (1220 B)
+	// Post-Quantum wire packet types (disjoint from 'd'=0x64 DHT).
+	PacketPQBootstrapInit byte = 0x05 // Phase 0: 1-RTT PSK + ephemeral sntrup761 + hybrid X25519 Init (1303 B)
+	PacketPQBootstrapResp byte = 0x06 // Phase 0: 1-RTT PSK + ephemeral sntrup761 + hybrid X25519 Resp (1188 B)
+	PacketPQInit          byte = 0x07 // Phase 1: 1-RTT Single-MTU Full PQ + Hybrid X25519 Init (1367 B)
+	PacketPQResp          byte = 0x08 // Phase 1: 1-RTT Single-MTU Full PQ + Hybrid X25519 Resp (1220 B)
 	PacketPQNeedBootstrap byte = 0x09 // Stateless hint: responder lacks initiator's cached McEliece PK (53 B)
 
-	// Single-layer WireGuard data-plane mux/relay packets (zero double encryption! Inner WG already carries
+	// Authenticated single-layer WireGuard data-plane mux/relay packets (zero double encryption!
+	// Outer header carries ReceiverIndex + 8-byte keyed BLAKE2s-64 MAC; inner WG carries
 	// ChaCha20-Poly1305 + 120s-rotated post-quantum WGPairPSK).
-	PacketRawDirectWG byte = 0x0A // [1B 0x0A][raw WireGuard UDP packet] (+1B overhead, 0 extra crypto)
-	PacketRawRelayFwd byte = 0x0B // [1B 0x0B][4B destShortID LE][raw WireGuard UDP packet] (+5B, 0 relay crypto)
-	PacketRawRelayDlv byte = 0x0C // [1B 0x0C][4B srcShortID LE][raw WireGuard UDP packet] (+5B, 0 relay crypto)
+	PacketRawDirectWG byte = 0x0A // [1B 0x0A][4B recvIdx LE][8B MAC][raw WG packet] (+13B, 0 double crypto)
+	PacketRawRelayFwd byte = 0x0B // [1B 0x0B][4B recvIdx LE][8B destShortID LE][8B MAC][raw WG packet] (+21B)
+	PacketRawRelayDlv byte = 0x0C // [1B 0x0C][4B recvIdx LE][8B srcShortID LE][8B MAC][raw WG packet] (+21B)
+
+	RawDirectWGHdrSize = 1 + 4 + RawWGMACSize     // 13 B
+	RawRelayWGHdrSize  = 1 + 4 + 8 + RawWGMACSize // 21 B
 
 	PQSuiteName = "sntrup761+mceliece348864f+x25519+chacha20poly1305+sha512"
 
@@ -43,15 +47,15 @@ const (
 	PQSNTRUPCTSize   = sntrup761.CiphertextSize       // 1039 B
 
 	// Exact single-MTU wire packet sizes (all fit in 1 RTT and a single 1500/1492 MTU, even when relayed!).
-	PQBootstrapInitSize = 1 + 4 + PQSNTRUPPKSize + KeySize + (KeySize + KeySize + TAI64NSize + AEADTagSize) + MAC1Size             // 1303 B
-	PQBootstrapRespSize = 1 + 4 + 4 + PQSNTRUPCTSize + KeySize + (KeySize + KeySize + TAI64NSize + AEADTagSize) + MAC1Size         // 1188 B
-	PQInitSize          = 1 + 4 + PQSNTRUPPKSize + KeySize + PQMcElieceCTSize + (KeySize + TAI64NSize + AEADTagSize) + MAC1Size    // 1367 B
-	PQRespSize          = 1 + 4 + 4 + PQSNTRUPCTSize + KeySize + (PQMcElieceCTSize + TAI64NSize + AEADTagSize) + MAC1Size          // 1220 B
-	PQNeedBootstrapSize = 1 + 4 + KeySize + MAC1Size                                                                                // 53 B
+	PQBootstrapInitSize = 1 + 4 + PQSNTRUPPKSize + KeySize + (KeySize + KeySize + TAI64NSize + AEADTagSize) + MAC1Size          // 1303 B
+	PQBootstrapRespSize = 1 + 4 + 4 + PQSNTRUPCTSize + KeySize + (KeySize + KeySize + TAI64NSize + AEADTagSize) + MAC1Size      // 1188 B
+	PQInitSize          = 1 + 4 + PQSNTRUPPKSize + KeySize + PQMcElieceCTSize + (KeySize + TAI64NSize + AEADTagSize) + MAC1Size // 1367 B
+	PQRespSize          = 1 + 4 + 4 + PQSNTRUPCTSize + KeySize + (PQMcElieceCTSize + TAI64NSize + AEADTagSize) + MAC1Size       // 1220 B
+	PQNeedBootstrapSize = 1 + 4 + KeySize + MAC1Size                                                                            // 53 B
 
-	pqBootstrapProtocolName = "PQWG_Bootstrap_sntrup761_25519_ChaChaPoly_SHA512"
-	pqFullProtocolName      = "PQWG_IKpsk2_sntrup761_mceliece348864f_25519_ChaChaPoly_SHA512"
-	pqPrologue              = "wg-mesh-pq-v1"
+	pqBootstrapProtocolName = "PQWG_Bootstrap_sntrup761_25519_ChaChaPoly_SHA512_v2"
+	pqFullProtocolName      = "PQWG_IKpsk2_sntrup761_mceliece348864f_25519_ChaChaPoly_SHA512_v2"
+	pqPrologue              = "wg-mesh-pq-v2"
 
 	pqIdentityFileMagic = "WGPQID01"
 	pqPubCacheFileMagic = "WGPQPK01"
@@ -89,6 +93,7 @@ func hmacSHA512_32(key Key, data ...[]byte) Key {
 
 func pqKDF2(ck Key, input []byte) (t1 Key, t2 Key) {
 	prk := hmacSHA512_32(ck, input)
+	defer prk.Zero()
 	t1 = hmacSHA512_32(prk, []byte{0x01})
 	t2 = hmacSHA512_32(prk, t1[:], []byte{0x02})
 	return t1, t2
@@ -96,6 +101,7 @@ func pqKDF2(ck Key, input []byte) (t1 Key, t2 Key) {
 
 func pqKDF3(ck Key, input []byte) (t1 Key, t2 Key, t3 Key) {
 	prk := hmacSHA512_32(ck, input)
+	defer prk.Zero()
 	t1 = hmacSHA512_32(prk, []byte{0x01})
 	t2 = hmacSHA512_32(prk, t1[:], []byte{0x02})
 	t3 = hmacSHA512_32(prk, t2[:], []byte{0x03})
@@ -133,10 +139,11 @@ func ComputePQKeyID(wgPub Key, mcPKBytes []byte) Key {
 	return sha512Hash32([]byte("wg-mesh-pq-static-v1:mceliece348864f:"), wgPub[:], mcPKBytes)
 }
 
-// ComputeShortID returns a deterministic non-zero 32-bit peer identifier for 5-byte single-layer relay forwarding.
-func ComputeShortID(wgPub Key) uint32 {
-	h := sha512Hash32([]byte("wg-mesh-short-id-v1:"), wgPub[:])
-	id := binary.LittleEndian.Uint32(h[:4])
+// ComputeShortID returns a deterministic non-zero 64-bit peer identifier for single-layer relay forwarding
+// (resistant to offline birthday collisions).
+func ComputeShortID(wgPub Key) uint64 {
+	h := sha512Hash32([]byte("wg-mesh-short-id-v2:"), wgPub[:])
+	id := binary.LittleEndian.Uint64(h[:8])
 	if id == 0 {
 		id = 1
 	}
@@ -158,8 +165,25 @@ func newPQSymmetricState(protocolName string) *pqSymmetricState {
 	return ss
 }
 
+func (ss *pqSymmetricState) zero() {
+	if ss == nil {
+		return
+	}
+	ss.ck.Zero()
+	ss.h.Zero()
+	ss.k.Zero()
+	ss.hasKey = false
+	ss.nonce = 0
+}
+
 func (ss *pqSymmetricState) mixHash(data []byte) {
 	ss.h = sha512Hash32(ss.h[:], data)
+}
+
+func (ss *pqSymmetricState) mixHashUint32(v uint32) {
+	var b [4]byte
+	binary.LittleEndian.PutUint32(b[:], v)
+	ss.mixHash(b[:])
 }
 
 func (ss *pqSymmetricState) mixKey(ikm []byte) {
@@ -172,6 +196,7 @@ func (ss *pqSymmetricState) mixKeyAndHash(ikm []byte) {
 	var tempH Key
 	ss.ck, tempH, ss.k = pqKDF3(ss.ck, ikm)
 	ss.mixHash(tempH[:])
+	tempH.Zero()
 	ss.hasKey = true
 	ss.nonce = 0
 }
@@ -219,20 +244,65 @@ func (ss *pqSymmetricState) split3() (k1, k2, k3 Key) {
 	return pqKDF3(ss.ck, ss.h[:])
 }
 
+// writeFileAtomic0600 safely writes data to path via a randomized 0600 temp file and atomic rename.
+func writeFileAtomic0600(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".wg-mesh-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := f.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = f.Close()
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	ok = true
+	return nil
+}
+
 // --- Local Persistent Classic McEliece Identity & 32B-Committed Peer Cache ---
 
-// PQIdentity holds this node's long-term Classic McEliece static keypair and its 32-byte PQKeyID.
+// PQIdentity holds this node's long-term Classic McEliece static keypair, bound X25519 static keypair,
+// and its 32-byte PQKeyID. Raw McEliece SK bytes are NOT retained in memory after load/save.
 type PQIdentity struct {
+	WGPriv  Key
 	WGPub   Key
 	PQKeyID Key
 	SK      kem.PrivateKey
-	SKBytes []byte
 	PK      kem.PublicKey
 	PKBytes []byte
 }
 
-// GeneratePQIdentity creates a fresh Classic McEliece-348864f static keypair bound to wgPub.
-func GeneratePQIdentity(wgPub Key) (*PQIdentity, error) {
+// GeneratePQIdentity creates a fresh Classic McEliece-348864f static keypair bound to (wgPriv, wgPub).
+func GeneratePQIdentity(wgPriv, wgPub Key) (*PQIdentity, error) {
+	if wgPriv.IsZero() || wgPub.IsZero() {
+		return nil, errors.New("non-zero wg keypair required for PQIdentity")
+	}
+	derivedPub, err := PublicKeyFromPrivate(wgPriv)
+	if err != nil || subtle.ConstantTimeCompare(derivedPub[:], wgPub[:]) != 1 {
+		return nil, errors.New("wgPriv does not match wgPub")
+	}
 	sch := mceliece348864f.Scheme()
 	pk, sk, err := sch.GenerateKeyPair()
 	if err != nil {
@@ -242,15 +312,11 @@ func GeneratePQIdentity(wgPub Key) (*PQIdentity, error) {
 	if err != nil {
 		return nil, err
 	}
-	skBytes, err := sk.MarshalBinary()
-	if err != nil {
-		return nil, err
-	}
 	return &PQIdentity{
+		WGPriv:  wgPriv,
 		WGPub:   wgPub,
 		PQKeyID: ComputePQKeyID(wgPub, pkBytes),
 		SK:      sk,
-		SKBytes: pkClone(skBytes),
 		PK:      pk,
 		PKBytes: pkClone(pkBytes),
 	}, nil
@@ -258,11 +324,18 @@ func GeneratePQIdentity(wgPub Key) (*PQIdentity, error) {
 
 // LoadOrGeneratePQIdentity loads a persisted Classic McEliece static keypair from path (if bound
 // to the same wgPub) or generates and atomically persists a new one with mode 0600.
-func LoadOrGeneratePQIdentity(path string, wgPub Key) (*PQIdentity, error) {
-	if id, err := loadPQIdentity(path, wgPub); err == nil {
+func LoadOrGeneratePQIdentity(path string, wgPriv, wgPub Key) (*PQIdentity, error) {
+	if wgPriv.IsZero() || wgPub.IsZero() {
+		return nil, errors.New("non-zero wg keypair required for PQIdentity")
+	}
+	derivedPub, err := PublicKeyFromPrivate(wgPriv)
+	if err != nil || subtle.ConstantTimeCompare(derivedPub[:], wgPub[:]) != 1 {
+		return nil, errors.New("wgPriv does not match wgPub")
+	}
+	if id, err := loadPQIdentity(path, wgPriv, wgPub); err == nil {
 		return id, nil
 	}
-	id, err := GeneratePQIdentity(wgPub)
+	id, err := GeneratePQIdentity(wgPriv, wgPub)
 	if err != nil {
 		return nil, err
 	}
@@ -274,7 +347,7 @@ func LoadOrGeneratePQIdentity(path string, wgPub Key) (*PQIdentity, error) {
 	return id, nil
 }
 
-func loadPQIdentity(path string, wgPub Key) (*PQIdentity, error) {
+func loadPQIdentity(path string, wgPriv, wgPub Key) (*PQIdentity, error) {
 	if path == "" {
 		return nil, os.ErrNotExist
 	}
@@ -282,6 +355,8 @@ func loadPQIdentity(path string, wgPub Key) (*PQIdentity, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer ZeroBytes(data)
+
 	// Format: [8B magic][32B wgPub][4B skLen][sk][4B pkLen][pk]
 	const headerLen = 8 + KeySize + 4
 	if len(data) < headerLen || string(data[:8]) != pqIdentityFileMagic {
@@ -299,6 +374,7 @@ func loadPQIdentity(path string, wgPub Key) (*PQIdentity, error) {
 		return nil, errors.New("invalid pq identity sk length")
 	}
 	skBytes := pkClone(data[off : off+skLen])
+	defer ZeroBytes(skBytes)
 	off += skLen
 	pkLen := int(binary.LittleEndian.Uint32(data[off : off+4]))
 	off += 4
@@ -317,32 +393,32 @@ func loadPQIdentity(path string, wgPub Key) (*PQIdentity, error) {
 		return nil, fmt.Errorf("unmarshal mceliece pk: %w", err)
 	}
 	return &PQIdentity{
+		WGPriv:  wgPriv,
 		WGPub:   wgPub,
 		PQKeyID: ComputePQKeyID(wgPub, pkBytes),
 		SK:      sk,
-		SKBytes: skBytes,
 		PK:      pk,
 		PKBytes: pkBytes,
 	}, nil
 }
 
 func savePQIdentity(path string, id *PQIdentity) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
+	skBytes, err := id.SK.MarshalBinary()
+	if err != nil {
+		return fmt.Errorf("marshal mceliece sk: %w", err)
 	}
-	buf := make([]byte, 0, 8+KeySize+4+len(id.SKBytes)+4+len(id.PKBytes))
+	defer ZeroBytes(skBytes)
+
+	buf := make([]byte, 0, 8+KeySize+4+len(skBytes)+4+len(id.PKBytes))
+	defer ZeroBytes(buf)
 	buf = append(buf, pqIdentityFileMagic...)
 	buf = append(buf, id.WGPub[:]...)
-	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(id.SKBytes)))
-	buf = append(buf, id.SKBytes...)
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(skBytes)))
+	buf = append(buf, skBytes...)
 	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(id.PKBytes)))
 	buf = append(buf, id.PKBytes...)
 
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, buf, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return writeFileAtomic0600(path, buf)
 }
 
 // CachedPQPeer holds a remote peer's verified Classic McEliece static public key indexed by its 32-byte PQKeyID.
@@ -447,7 +523,7 @@ func (s *PQKeyStore) PinIP(ip string, pqKeyID Key) {
 	s.mu.Unlock()
 }
 
-// CheckIPPin verifies that a peer claiming ip has a PQKeyID matching any user-configured 32-byte pin.
+// CheckIPPin verifies that a peer claiming ip has a non-zero PQKeyID matching any user-configured 32-byte pin.
 func (s *PQKeyStore) CheckIPPin(ip string, pqKeyID Key) error {
 	s.mu.RLock()
 	pinned, ok := s.pinnedByIP[strings.TrimSpace(ip)]
@@ -455,7 +531,7 @@ func (s *PQKeyStore) CheckIPPin(ip string, pqKeyID Key) error {
 	if !ok {
 		return nil
 	}
-	if subtle.ConstantTimeCompare(pinned[:], pqKeyID[:]) != 1 {
+	if pqKeyID.IsZero() || subtle.ConstantTimeCompare(pinned[:], pqKeyID[:]) != 1 {
 		return fmt.Errorf("%w: ip=%s got=%s want=%s", ErrPQKeyPinMismatch, ip, pqKeyID.Short(), pinned.Short())
 	}
 	return nil
@@ -500,12 +576,8 @@ func (s *PQKeyStore) Put(expectedPQID Key, wgPub Key, mcPKBytes []byte) (*Cached
 		buf = append(buf, wgPub[:]...)
 		buf = append(buf, pkCopy...)
 		dest := filepath.Join(s.dir, expectedPQID.Hex()+".pk")
-		tmp := dest + ".tmp"
-		if err := os.WriteFile(tmp, buf, 0o600); err != nil {
+		if err := writeFileAtomic0600(dest, buf); err != nil {
 			return nil, fmt.Errorf("write pq pk cache: %w", err)
-		}
-		if err := os.Rename(tmp, dest); err != nil {
-			return nil, fmt.Errorf("rename pq pk cache: %w", err)
 		}
 	}
 
@@ -550,45 +622,68 @@ func pkClone(b []byte) []byte {
 }
 
 // ============================================================================================
-// Phase 0: 1-RTT PSK + Ephemeral sntrup761 + X25519 Bootstrap Handshake (Packets 0x05 & 0x06)
+// Phase 0: 1-RTT PSK + Ephemeral sntrup761 + Hybrid Static X25519 Bootstrap Handshake (0x05 & 0x06)
 // Used ONLY when one side does not yet have the other's 261 KB Classic McEliece PK cached.
+// Both peers cryptographically prove ownership of their static X25519 WGPriv via esX, seX, ssX,
+// preventing a PSK holder from impersonating another node's WGPub during Phase 0 PK sync!
 // ============================================================================================
 
 type PQBootstrapState struct {
-	ss           *pqSymmetricState
-	localID      *PQIdentity
-	netKeys      DerivedNetworkKeys
-	localIndex   uint32
-	ephSNTRUPSK  *sntrup761.PrivateKey
-	ephX25519SK  Key
-	completed    bool
-	createdAt    time.Time
+	ss          *pqSymmetricState
+	localID     *PQIdentity
+	netKeys     DerivedNetworkKeys
+	localIndex  uint32
+	ephSNTRUPSK *sntrup761.PrivateKey
+	ephX25519SK Key
+	completed   bool
+	createdAt   time.Time
 }
 
-// NewPQBootstrapInitiator starts a 1-RTT Phase 0 PSK+Ephemeral-PQ handshake (1303 bytes, single MTU).
+func (bs *PQBootstrapState) zero() {
+	if bs == nil {
+		return
+	}
+	bs.ephX25519SK.Zero()
+	if bs.ephSNTRUPSK != nil {
+		ZeroBytes(bs.ephSNTRUPSK[:])
+	}
+	if bs.ss != nil {
+		bs.ss.zero()
+	}
+}
+
+// NewPQBootstrapInitiator starts a 1-RTT Phase 0 PSK+Ephemeral-PQ+Static-X25519 handshake (1303 bytes, single MTU).
 func NewPQBootstrapInitiator(localID *PQIdentity, netKeys DerivedNetworkKeys, localIndex uint32) (*PQBootstrapState, []byte, error) {
+	if localID == nil || localID.WGPriv.IsZero() {
+		return nil, nil, errors.New("invalid local PQIdentity")
+	}
 	epkPQ, eskPQ, err := sntrup761.GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, nil, fmt.Errorf("sntrup761 keygen: %w", err)
 	}
 	ephXSK, ephXPK, err := GenerateKeyPair()
 	if err != nil {
+		ZeroBytes(eskPQ[:])
 		return nil, nil, err
 	}
 
 	ss := newPQSymmetricState(pqBootstrapProtocolName)
 	ss.mixKeyAndHash(netKeys.NoisePSK[:])
+	ss.mixHashUint32(localIndex)
 	ss.mixHash(epkPQ[:])
 	ss.mixHash(ephXPK[:])
 	ss.mixKey(ephXPK[:])
 
-	ts := TAI64N(time.Now())
+	ts := NextTAI64N()
 	plain := make([]byte, 0, KeySize+KeySize+TAI64NSize)
 	plain = append(plain, localID.PQKeyID[:]...)
 	plain = append(plain, localID.WGPub[:]...)
 	plain = append(plain, ts[:]...)
 	encID, err := ss.encryptAndHash(plain)
 	if err != nil {
+		ephXSK.Zero()
+		ZeroBytes(eskPQ[:])
+		ss.zero()
 		return nil, nil, err
 	}
 
@@ -612,13 +707,18 @@ func NewPQBootstrapInitiator(localID *PQIdentity, netKeys DerivedNetworkKeys, lo
 }
 
 // ConsumePQBootstrapInit validates Msg1 (0x05) and finishes Responder side in 1 RTT, returning
-// Msg2 (0x06, 1188 bytes) and a BootstrapOnly TransportSession strictly for upper-layer PK sync.
-func ConsumePQBootstrapInit(localID *PQIdentity, netKeys DerivedNetworkKeys, localIndex uint32, msg1 []byte) ([]byte, *TransportSession, error) {
+// Msg2 (0x06, 1188 bytes), a BootstrapOnly TransportSession strictly for upper-layer PK sync,
+// and the verified initiator TAI64N timestamp.
+func ConsumePQBootstrapInit(localID *PQIdentity, netKeys DerivedNetworkKeys, localIndex uint32, msg1 []byte) ([]byte, *TransportSession, [TAI64NSize]byte, error) {
+	var initTS [TAI64NSize]byte
+	if localID == nil || localID.WGPriv.IsZero() {
+		return nil, nil, initTS, errors.New("invalid local PQIdentity")
+	}
 	if len(msg1) != PQBootstrapInitSize || msg1[0] != PacketPQBootstrapInit {
-		return nil, nil, ErrInvalidPacket
+		return nil, nil, initTS, ErrInvalidPacket
 	}
 	if !VerifyPQMAC1(netKeys.MAC1Key, msg1) {
-		return nil, nil, ErrMAC1Failed
+		return nil, nil, initTS, ErrMAC1Failed
 	}
 
 	remoteIndex := binary.LittleEndian.Uint32(msg1[1:5])
@@ -632,55 +732,88 @@ func ConsumePQBootstrapInit(localID *PQIdentity, netKeys DerivedNetworkKeys, loc
 	encID := msg1[off : len(msg1)-MAC1Size]
 
 	ss := newPQSymmetricState(pqBootstrapProtocolName)
+	defer ss.zero()
 	ss.mixKeyAndHash(netKeys.NoisePSK[:])
+	ss.mixHashUint32(remoteIndex)
 	ss.mixHash(remoteEPKPQ[:])
 	ss.mixHash(remoteEPKX[:])
 	ss.mixKey(remoteEPKX[:])
 
 	plain, err := ss.decryptAndHash(encID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, initTS, err
 	}
 	if len(plain) != KeySize+KeySize+TAI64NSize {
-		return nil, nil, ErrInvalidPacket
+		return nil, nil, initTS, ErrInvalidPacket
 	}
 	var remotePQID, remoteWGPub Key
-	var ts [TAI64NSize]byte
 	copy(remotePQID[:], plain[0:KeySize])
 	copy(remoteWGPub[:], plain[KeySize:2*KeySize])
-	copy(ts[:], plain[2*KeySize:])
-	if err := ValidateTimestamp(ts, time.Now()); err != nil {
-		return nil, nil, err
+	copy(initTS[:], plain[2*KeySize:])
+	if err := ValidateTimestamp(initTS, time.Now()); err != nil {
+		return nil, nil, initTS, err
 	}
 
-	// Encapsulate to initiator's ephemeral sntrup761 PK + ephemeral X25519 DH
+	// Encapsulate to initiator's ephemeral sntrup761 PK + ephemeral & static X25519 DH
 	ectPQ, ssPQ, err := sntrup761.Encapsulate(rand.Reader, &remoteEPKPQ)
 	if err != nil {
-		return nil, nil, fmt.Errorf("sntrup761 encap: %w", err)
+		return nil, nil, initTS, fmt.Errorf("sntrup761 encap: %w", err)
 	}
+	defer ZeroBytes(ssPQ[:])
+
 	ephXSK, ephXPK, err := GenerateKeyPair()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, initTS, err
 	}
+	defer ephXSK.Zero()
+
 	eeX, err := DH(ephXSK, remoteEPKX)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, initTS, err
 	}
+	defer eeX.Zero()
 
+	// Initiator static proof: initiator MUST possess remoteWGPriv to compute DH(remoteWGPriv, ephXPK)
+	// and decrypt encResp!
+	esX, err := DH(ephXSK, remoteWGPub)
+	if err != nil {
+		return nil, nil, initTS, err
+	}
+	defer esX.Zero()
+
+	// Responder static proof + mutual static DH mixed after encrypting respPlain (when initiator learns localID.WGPub)
+	seX, err := DH(localID.WGPriv, remoteEPKX)
+	if err != nil {
+		return nil, nil, initTS, err
+	}
+	defer seX.Zero()
+
+	ssX, err := DH(localID.WGPriv, remoteWGPub)
+	if err != nil {
+		return nil, nil, initTS, err
+	}
+	defer ssX.Zero()
+
+	ss.mixHashUint32(localIndex)
+	ss.mixHashUint32(remoteIndex)
 	ss.mixHash(ectPQ[:])
 	ss.mixKey(ssPQ[:])
 	ss.mixHash(ephXPK[:])
 	ss.mixKey(eeX[:])
+	ss.mixKey(esX[:])
 
-	respTS := TAI64N(time.Now())
+	respTS := NextTAI64N()
 	respPlain := make([]byte, 0, KeySize+KeySize+TAI64NSize)
 	respPlain = append(respPlain, localID.PQKeyID[:]...)
 	respPlain = append(respPlain, localID.WGPub[:]...)
 	respPlain = append(respPlain, respTS[:]...)
 	encResp, err := ss.encryptAndHash(respPlain)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, initTS, err
 	}
+
+	ss.mixKey(seX[:])
+	ss.mixKey(ssX[:])
 
 	pkt := make([]byte, 0, PQBootstrapRespSize)
 	pkt = append(pkt, PacketPQBootstrapResp)
@@ -692,31 +825,35 @@ func ConsumePQBootstrapInit(localID *PQIdentity, netKeys DerivedNetworkKeys, loc
 	pkt = appendPQMAC1(netKeys.MAC1Key, pkt)
 
 	kRecv, kSend := ss.split2()
+	defer kRecv.Zero()
+	defer kSend.Zero()
 	sess, err := newTransportSession(localIndex, remoteIndex, remoteWGPub, kSend, kRecv)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, initTS, err
 	}
 	sess.RemotePQKeyID = remotePQID
 	sess.IsBootstrap = true
-	return pkt, sess, nil
+	return pkt, sess, initTS, nil
 }
 
-// ConsumePQBootstrapResp completes Initiator side of Phase 0 in 1 RTT, returning a BootstrapOnly TransportSession.
-func (bs *PQBootstrapState) ConsumePQBootstrapResp(msg2 []byte) (*TransportSession, error) {
+// ConsumePQBootstrapResp completes Initiator side of Phase 0 in 1 RTT, returning a BootstrapOnly
+// TransportSession and the verified responder TAI64N timestamp.
+func (bs *PQBootstrapState) ConsumePQBootstrapResp(msg2 []byte) (*TransportSession, [TAI64NSize]byte, error) {
+	var respTS [TAI64NSize]byte
 	if bs.completed {
-		return nil, ErrHandshakeComplete
+		return nil, respTS, ErrHandshakeComplete
 	}
 	if len(msg2) != PQBootstrapRespSize || msg2[0] != PacketPQBootstrapResp {
-		return nil, ErrInvalidPacket
+		return nil, respTS, ErrInvalidPacket
 	}
 	if !VerifyPQMAC1(bs.netKeys.MAC1Key, msg2) {
-		return nil, ErrMAC1Failed
+		return nil, respTS, ErrMAC1Failed
 	}
 
 	remoteIndex := binary.LittleEndian.Uint32(msg2[1:5])
 	recvIndex := binary.LittleEndian.Uint32(msg2[5:9])
 	if recvIndex != bs.localIndex {
-		return nil, ErrInvalidPacket
+		return nil, respTS, ErrInvalidPacket
 	}
 
 	off := 9
@@ -729,46 +866,77 @@ func (bs *PQBootstrapState) ConsumePQBootstrapResp(msg2 []byte) (*TransportSessi
 	encResp := msg2[off : len(msg2)-MAC1Size]
 
 	ssPQ := sntrup761.Decapsulate(&ectPQ, bs.ephSNTRUPSK)
+	defer ZeroBytes(ssPQ[:])
+
 	eeX, err := DH(bs.ephX25519SK, remoteEPKX)
 	if err != nil {
-		return nil, err
+		return nil, respTS, err
 	}
+	defer eeX.Zero()
 
+	esX, err := DH(bs.localID.WGPriv, remoteEPKX)
+	if err != nil {
+		return nil, respTS, err
+	}
+	defer esX.Zero()
+
+	bs.ss.mixHashUint32(remoteIndex)
+	bs.ss.mixHashUint32(bs.localIndex)
 	bs.ss.mixHash(ectPQ[:])
 	bs.ss.mixKey(ssPQ[:])
 	bs.ss.mixHash(remoteEPKX[:])
 	bs.ss.mixKey(eeX[:])
+	bs.ss.mixKey(esX[:])
 
 	plain, err := bs.ss.decryptAndHash(encResp)
 	if err != nil {
-		return nil, err
+		return nil, respTS, err
 	}
 	if len(plain) != KeySize+KeySize+TAI64NSize {
-		return nil, ErrInvalidPacket
+		return nil, respTS, ErrInvalidPacket
 	}
 	var remotePQID, remoteWGPub Key
-	var ts [TAI64NSize]byte
 	copy(remotePQID[:], plain[0:KeySize])
 	copy(remoteWGPub[:], plain[KeySize:2*KeySize])
-	copy(ts[:], plain[2*KeySize:])
-	if err := ValidateTimestamp(ts, time.Now()); err != nil {
-		return nil, err
+	copy(respTS[:], plain[2*KeySize:])
+	if err := ValidateTimestamp(respTS, time.Now()); err != nil {
+		return nil, respTS, err
 	}
 
+	seX, err := DH(bs.ephX25519SK, remoteWGPub)
+	if err != nil {
+		return nil, respTS, err
+	}
+	defer seX.Zero()
+
+	ssX, err := DH(bs.localID.WGPriv, remoteWGPub)
+	if err != nil {
+		return nil, respTS, err
+	}
+	defer ssX.Zero()
+
+	bs.ss.mixKey(seX[:])
+	bs.ss.mixKey(ssX[:])
+
 	kSend, kRecv := bs.ss.split2()
+	defer kSend.Zero()
+	defer kRecv.Zero()
 	bs.completed = true
+	bs.zero()
+
 	sess, err := newTransportSession(bs.localIndex, remoteIndex, remoteWGPub, kSend, kRecv)
 	if err != nil {
-		return nil, err
+		return nil, respTS, err
 	}
 	sess.RemotePQKeyID = remotePQID
 	sess.IsBootstrap = true
-	return sess, nil
+	return sess, respTS, nil
 }
 
 // ============================================================================================
-// Phase 1: 1-RTT Single-MTU Full Post-Quantum Handshake (Packets 0x07 & 0x08)
-// sntrup761 (ephemeral FS) + Classic McEliece-348864f (mutual static auth) + X25519 + SHA-512
+// Phase 1: 1-RTT Single-MTU Full Post-Quantum + Hybrid Static X25519 Handshake (0x07 & 0x08)
+// sntrup761 (ephemeral FS) + Classic McEliece-348864f (mutual static PQ auth) +
+// X25519 (ephemeral FS + mutual static esX/seX/ssX proof of WGPriv) + SHA-512
 // Msg 1 = 1367 B | Msg 2 = 1220 B (both fit in 1 RTT and a single MTU, even over Relay!)
 // ============================================================================================
 
@@ -784,10 +952,31 @@ type PQHandshakeState struct {
 	createdAt   time.Time
 }
 
+func (hs *PQHandshakeState) zero() {
+	if hs == nil {
+		return
+	}
+	hs.ephX25519SK.Zero()
+	if hs.ephSNTRUPSK != nil {
+		ZeroBytes(hs.ephSNTRUPSK[:])
+	}
+	if hs.ss != nil {
+		hs.ss.zero()
+	}
+}
+
+// RemotePQKeyID returns the responder's 32-byte PQKeyID targeted by this in-flight handshake.
+func (hs *PQHandshakeState) RemotePQKeyID() Key {
+	if hs == nil || hs.remotePeer == nil {
+		return Key{}
+	}
+	return hs.remotePeer.PQKeyID
+}
+
 // NewPQInitiatorHandshake builds the 1-RTT single-MTU PacketPQInit (0x07, 1367 bytes)
-// using the responder's locally cached Classic McEliece public key.
+// using the responder's locally cached Classic McEliece public key and X25519 static WGPub.
 func NewPQInitiatorHandshake(localID *PQIdentity, remote *CachedPQPeer, netKeys DerivedNetworkKeys, localIndex uint32) (*PQHandshakeState, []byte, error) {
-	if localID == nil || remote == nil || remote.PK == nil {
+	if localID == nil || localID.WGPriv.IsZero() || remote == nil || remote.PK == nil || remote.WGPub.IsZero() {
 		return nil, nil, ErrUnknownRemotePQKey
 	}
 	epkPQ, eskPQ, err := sntrup761.GenerateKey(rand.Reader)
@@ -796,27 +985,46 @@ func NewPQInitiatorHandshake(localID *PQIdentity, remote *CachedPQPeer, netKeys 
 	}
 	ephXSK, ephXPK, err := GenerateKeyPair()
 	if err != nil {
+		ZeroBytes(eskPQ[:])
 		return nil, nil, err
 	}
 	mcCTR, ssMCR, err := mceliece348864f.Scheme().Encapsulate(remote.PK)
 	if err != nil {
+		ephXSK.Zero()
+		ZeroBytes(eskPQ[:])
 		return nil, nil, fmt.Errorf("mceliece encap to responder: %w", err)
 	}
+	defer ZeroBytes(ssMCR)
+
+	// Hybrid static X25519 DH to Responder's WGPub (proves Responder holds both McEliece SK and WGPriv!)
+	esX, err := DH(ephXSK, remote.WGPub)
+	if err != nil {
+		ephXSK.Zero()
+		ZeroBytes(eskPQ[:])
+		return nil, nil, err
+	}
+	defer esX.Zero()
 
 	ss := newPQSymmetricState(pqFullProtocolName)
 	ss.mixKeyAndHash(netKeys.NoisePSK[:])
+	ss.mixHashUint32(localIndex)
 	ss.mixHash(remote.PQKeyID[:]) // Pre-message commitment to Responder's 32B static PQKeyID
+	ss.mixHash(remote.WGPub[:])   // Pre-message commitment to Responder's 32B static X25519 WGPub
 	ss.mixHash(epkPQ[:])
 	ss.mixHash(ephXPK[:])
 	ss.mixHash(mcCTR)
 	ss.mixKey(ssMCR)
+	ss.mixKey(esX[:])
 
-	ts := TAI64N(time.Now())
+	ts := NextTAI64N()
 	plain := make([]byte, 0, KeySize+TAI64NSize)
 	plain = append(plain, localID.PQKeyID[:]...)
 	plain = append(plain, ts[:]...)
 	encInit, err := ss.encryptAndHash(plain)
 	if err != nil {
+		ephXSK.Zero()
+		ZeroBytes(eskPQ[:])
+		ss.zero()
 		return nil, nil, err
 	}
 
@@ -842,16 +1050,20 @@ func NewPQInitiatorHandshake(localID *PQIdentity, remote *CachedPQPeer, netKeys 
 }
 
 // ConsumePQInitAndCreateResp processes PacketPQInit (0x07, 1367 B) and produces PacketPQResp (0x08, 1220 B)
-// plus the ready-to-use 1-RTT TransportSession (with per-peer PQ WGPairPSK).
-// If Responder authenticated the packet with its own McEliece SK but does not yet have the Initiator's
-// Classic McEliece PK cached locally, it returns (nil, nil, initPQID, ErrUnknownRemotePQKey).
-func ConsumePQInitAndCreateResp(localID *PQIdentity, store *PQKeyStore, netKeys DerivedNetworkKeys, localIndex uint32, msg1 []byte) ([]byte, *TransportSession, Key, error) {
+// plus the ready-to-use 1-RTT TransportSession (with per-peer PQ WGPairPSK) and verified initiator TAI64N.
+// If Responder authenticated the packet with its own McEliece SK + WGPriv but does not yet have the Initiator's
+// Classic McEliece PK cached locally, it returns (nil, nil, initPQID, initTS, ErrUnknownRemotePQKey).
+func ConsumePQInitAndCreateResp(localID *PQIdentity, store *PQKeyStore, netKeys DerivedNetworkKeys, localIndex uint32, msg1 []byte) ([]byte, *TransportSession, Key, [TAI64NSize]byte, error) {
 	var initPQID Key
+	var initTS [TAI64NSize]byte
+	if localID == nil || localID.WGPriv.IsZero() {
+		return nil, nil, initPQID, initTS, errors.New("invalid local PQIdentity")
+	}
 	if len(msg1) != PQInitSize || msg1[0] != PacketPQInit {
-		return nil, nil, initPQID, ErrInvalidPacket
+		return nil, nil, initPQID, initTS, ErrInvalidPacket
 	}
 	if !VerifyPQMAC1(netKeys.MAC1Key, msg1) {
-		return nil, nil, initPQID, ErrMAC1Failed
+		return nil, nil, initPQID, initTS, ErrMAC1Failed
 	}
 
 	remoteIndex := binary.LittleEndian.Uint32(msg1[1:5])
@@ -868,72 +1080,105 @@ func ConsumePQInitAndCreateResp(localID *PQIdentity, store *PQKeyStore, netKeys 
 
 	ssMCR, err := mceliece348864f.Scheme().Decapsulate(localID.SK, mcCTR)
 	if err != nil {
-		return nil, nil, initPQID, ErrDecryptFailed
+		return nil, nil, initPQID, initTS, ErrDecryptFailed
 	}
+	defer ZeroBytes(ssMCR)
+
+	esX, err := DH(localID.WGPriv, remoteEPKX)
+	if err != nil {
+		return nil, nil, initPQID, initTS, err
+	}
+	defer esX.Zero()
 
 	ss := newPQSymmetricState(pqFullProtocolName)
+	defer ss.zero()
 	ss.mixKeyAndHash(netKeys.NoisePSK[:])
+	ss.mixHashUint32(remoteIndex)
 	ss.mixHash(localID.PQKeyID[:])
+	ss.mixHash(localID.WGPub[:])
 	ss.mixHash(remoteEPKPQ[:])
 	ss.mixHash(remoteEPKX[:])
 	ss.mixHash(mcCTR)
 	ss.mixKey(ssMCR)
+	ss.mixKey(esX[:])
 
 	plain, err := ss.decryptAndHash(encInit)
 	if err != nil {
-		return nil, nil, initPQID, err
+		return nil, nil, initPQID, initTS, err
 	}
 	if len(plain) != KeySize+TAI64NSize {
-		return nil, nil, initPQID, ErrInvalidPacket
+		return nil, nil, initPQID, initTS, ErrInvalidPacket
 	}
-	var ts [TAI64NSize]byte
 	copy(initPQID[:], plain[0:KeySize])
-	copy(ts[:], plain[KeySize:])
-	if err := ValidateTimestamp(ts, time.Now()); err != nil {
-		return nil, nil, initPQID, err
+	copy(initTS[:], plain[KeySize:])
+	if err := ValidateTimestamp(initTS, time.Now()); err != nil {
+		return nil, nil, initPQID, initTS, err
 	}
 
 	// Look up Initiator's verified Classic McEliece PK from local 32B-indexed cache
 	remotePeer, ok := store.GetByPQID(initPQID)
 	if !ok {
-		return nil, nil, initPQID, ErrUnknownRemotePQKey
+		return nil, nil, initPQID, initTS, ErrUnknownRemotePQKey
 	}
 
-	// Responder ephemeral sntrup761 + X25519 + static McEliece encapsulation to Initiator
+	// Responder ephemeral sntrup761 + X25519 + static McEliece encapsulation + static X25519 DH to Initiator
 	ectPQ, ssPQ, err := sntrup761.Encapsulate(rand.Reader, &remoteEPKPQ)
 	if err != nil {
-		return nil, nil, initPQID, fmt.Errorf("sntrup761 encap: %w", err)
+		return nil, nil, initPQID, initTS, fmt.Errorf("sntrup761 encap: %w", err)
 	}
+	defer ZeroBytes(ssPQ[:])
+
 	ephXSK, ephXPK, err := GenerateKeyPair()
 	if err != nil {
-		return nil, nil, initPQID, err
+		return nil, nil, initPQID, initTS, err
 	}
+	defer ephXSK.Zero()
+
 	eeX, err := DH(ephXSK, remoteEPKX)
 	if err != nil {
-		return nil, nil, initPQID, err
+		return nil, nil, initPQID, initTS, err
 	}
+	defer eeX.Zero()
+
+	ssX, err := DH(localID.WGPriv, remotePeer.WGPub)
+	if err != nil {
+		return nil, nil, initPQID, initTS, err
+	}
+	defer ssX.Zero()
+
+	seX, err := DH(ephXSK, remotePeer.WGPub)
+	if err != nil {
+		return nil, nil, initPQID, initTS, err
+	}
+	defer seX.Zero()
+
 	mcCTI, ssMCI, err := mceliece348864f.Scheme().Encapsulate(remotePeer.PK)
 	if err != nil {
-		return nil, nil, initPQID, fmt.Errorf("mceliece encap to initiator: %w", err)
+		return nil, nil, initPQID, initTS, fmt.Errorf("mceliece encap to initiator: %w", err)
 	}
+	defer ZeroBytes(ssMCI)
 
+	ss.mixHashUint32(localIndex)
+	ss.mixHashUint32(remoteIndex)
 	ss.mixHash(ectPQ[:])
 	ss.mixKey(ssPQ[:])
 	ss.mixHash(ephXPK[:])
 	ss.mixKey(eeX[:])
+	ss.mixKey(ssX[:])
 
-	respTS := TAI64N(time.Now())
+	respTS := NextTAI64N()
 	respPlain := make([]byte, 0, PQMcElieceCTSize+TAI64NSize)
 	respPlain = append(respPlain, mcCTI...)
 	respPlain = append(respPlain, respTS[:]...)
 	encResp, err := ss.encryptAndHash(respPlain)
 	if err != nil {
-		return nil, nil, initPQID, err
+		return nil, nil, initPQID, initTS, err
 	}
 
-	// Mix initiator-static McEliece shared secret into chaining key AFTER encrypting mcCTI
-	// so Initiator MUST possess its own Classic McEliece SK to derive valid transport/WG keys!
+	// Mix initiator-static McEliece shared secret + ephemeral-static X25519 DH AFTER encrypting mcCTI
+	// so Initiator MUST possess BOTH its Classic McEliece SK AND its X25519 WGPriv to derive valid keys!
 	ss.mixKeyAndHash(ssMCI)
+	ss.mixKey(seX[:])
 
 	pkt := make([]byte, 0, PQRespSize)
 	pkt = append(pkt, PacketPQResp)
@@ -945,32 +1190,36 @@ func ConsumePQInitAndCreateResp(localID *PQIdentity, store *PQKeyStore, netKeys 
 	pkt = appendPQMAC1(netKeys.MAC1Key, pkt)
 
 	kRecv, kSend, wgPairPSK := ss.split3()
+	defer kRecv.Zero()
+	defer kSend.Zero()
 	sess, err := newTransportSession(localIndex, remoteIndex, remotePeer.WGPub, kSend, kRecv)
 	if err != nil {
-		return nil, nil, initPQID, err
+		wgPairPSK.Zero()
+		return nil, nil, initPQID, initTS, err
 	}
 	sess.RemotePQKeyID = remotePeer.PQKeyID
 	sess.WGPairPSK = wgPairPSK
 	sess.IsPQFull = true
-	return pkt, sess, initPQID, nil
+	return pkt, sess, initPQID, initTS, nil
 }
 
 // ConsumePQResp finishes Initiator side of the 1-RTT single-MTU handshake upon receiving PacketPQResp (0x08).
-func (hs *PQHandshakeState) ConsumePQResp(msg2 []byte) (*TransportSession, error) {
+func (hs *PQHandshakeState) ConsumePQResp(msg2 []byte) (*TransportSession, [TAI64NSize]byte, error) {
+	var respTS [TAI64NSize]byte
 	if hs.completed {
-		return nil, ErrHandshakeComplete
+		return nil, respTS, ErrHandshakeComplete
 	}
 	if len(msg2) != PQRespSize || msg2[0] != PacketPQResp {
-		return nil, ErrInvalidPacket
+		return nil, respTS, ErrInvalidPacket
 	}
 	if !VerifyPQMAC1(hs.netKeys.MAC1Key, msg2) {
-		return nil, ErrMAC1Failed
+		return nil, respTS, ErrMAC1Failed
 	}
 
 	remoteIndex := binary.LittleEndian.Uint32(msg2[1:5])
 	recvIndex := binary.LittleEndian.Uint32(msg2[5:9])
 	if recvIndex != hs.localIndex {
-		return nil, ErrInvalidPacket
+		return nil, respTS, ErrInvalidPacket
 	}
 
 	off := 9
@@ -983,46 +1232,71 @@ func (hs *PQHandshakeState) ConsumePQResp(msg2 []byte) (*TransportSession, error
 	encResp := msg2[off : len(msg2)-MAC1Size]
 
 	ssPQ := sntrup761.Decapsulate(&ectPQ, hs.ephSNTRUPSK)
+	defer ZeroBytes(ssPQ[:])
+
 	eeX, err := DH(hs.ephX25519SK, remoteEPKX)
 	if err != nil {
-		return nil, err
+		return nil, respTS, err
 	}
+	defer eeX.Zero()
 
+	ssX, err := DH(hs.localID.WGPriv, hs.remotePeer.WGPub)
+	if err != nil {
+		return nil, respTS, err
+	}
+	defer ssX.Zero()
+
+	seX, err := DH(hs.localID.WGPriv, remoteEPKX)
+	if err != nil {
+		return nil, respTS, err
+	}
+	defer seX.Zero()
+
+	hs.ss.mixHashUint32(remoteIndex)
+	hs.ss.mixHashUint32(hs.localIndex)
 	hs.ss.mixHash(ectPQ[:])
 	hs.ss.mixKey(ssPQ[:])
 	hs.ss.mixHash(remoteEPKX[:])
 	hs.ss.mixKey(eeX[:])
+	hs.ss.mixKey(ssX[:])
 
 	plain, err := hs.ss.decryptAndHash(encResp)
 	if err != nil {
-		return nil, err
+		return nil, respTS, err
 	}
 	if len(plain) != PQMcElieceCTSize+TAI64NSize {
-		return nil, ErrInvalidPacket
+		return nil, respTS, ErrInvalidPacket
 	}
 	mcCTI := plain[0:PQMcElieceCTSize]
-	var ts [TAI64NSize]byte
-	copy(ts[:], plain[PQMcElieceCTSize:])
-	if err := ValidateTimestamp(ts, time.Now()); err != nil {
-		return nil, err
+	copy(respTS[:], plain[PQMcElieceCTSize:])
+	if err := ValidateTimestamp(respTS, time.Now()); err != nil {
+		return nil, respTS, err
 	}
 
 	ssMCI, err := mceliece348864f.Scheme().Decapsulate(hs.localID.SK, mcCTI)
 	if err != nil {
-		return nil, ErrDecryptFailed
+		return nil, respTS, ErrDecryptFailed
 	}
+	defer ZeroBytes(ssMCI)
+
 	hs.ss.mixKeyAndHash(ssMCI)
+	hs.ss.mixKey(seX[:])
 
 	kSend, kRecv, wgPairPSK := hs.ss.split3()
+	defer kSend.Zero()
+	defer kRecv.Zero()
 	hs.completed = true
+	hs.zero()
+
 	sess, err := newTransportSession(hs.localIndex, remoteIndex, hs.remotePeer.WGPub, kSend, kRecv)
 	if err != nil {
-		return nil, err
+		wgPairPSK.Zero()
+		return nil, respTS, err
 	}
 	sess.RemotePQKeyID = hs.remotePeer.PQKeyID
 	sess.WGPairPSK = wgPairPSK
 	sess.IsPQFull = true
-	return sess, nil
+	return sess, respTS, nil
 }
 
 // BuildPQNeedBootstrap builds a 53-byte authenticated hint telling Initiator that Responder

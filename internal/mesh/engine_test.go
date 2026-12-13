@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"strings"
 	"sync"
@@ -31,6 +32,10 @@ func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() boo
 
 func startNode(t *testing.T, ctx context.Context, cfg Config) *Engine {
 	t.Helper()
+	// Localhost multi-node integration tests run on 127.0.0.1; explicit production-mode tests can test AllowPrivateDiscovery=false directly.
+	if cfg.DryRunWG && !cfg.AllowPrivateDiscovery {
+		cfg.AllowPrivateDiscovery = true
+	}
 	eng, err := NewEngine(cfg)
 	if err != nil {
 		t.Fatalf("NewEngine(%s): %v", cfg.Hostname, err)
@@ -714,16 +719,21 @@ func TestPQ1RTT_32BytePin_CacheReload_And_Rekey(t *testing.T) {
 		}
 		return false
 	})
-	waitUntil(t, 4*time.Second, "nodeA wireguard.conf contains per-peer PQ PresharedKey", func() bool {
+	// Verify ephemeral rotated WGPairPSK is applied to live syncconf config AND NOT leaked to disk wireguard.conf!
+	waitUntil(t, 4*time.Second, "nodeA live syncconf contains per-peer PQ PresharedKey while wireguard.conf keeps disk clean", func() bool {
 		wgConfA, err := os.ReadFile(dirA + "/wireguard.conf")
 		if err != nil {
 			return false
 		}
+		liveConfA := nodeA.wgMgr.LastLiveConfig()
 		nodeA.mu.Lock()
 		curPSK := nodeA.peers[nodeB1.PublicKey()].wgPairPSK
 		nodeA.mu.Unlock()
-		return strings.Contains(string(wgConfA), "PresharedKey = "+firstPairPSK.Base64()) ||
-			(!curPSK.IsZero() && strings.Contains(string(wgConfA), "PresharedKey = "+curPSK.Base64()))
+		inLive := strings.Contains(liveConfA, "PresharedKey = "+firstPairPSK.Base64()) ||
+			(!curPSK.IsZero() && strings.Contains(liveConfA, "PresharedKey = "+curPSK.Base64()))
+		notOnDisk := !strings.Contains(string(wgConfA), firstPairPSK.Base64()) &&
+			(curPSK.IsZero() || !strings.Contains(string(wgConfA), curPSK.Base64()))
+		return inLive && notOnDisk
 	})
 
 	// 3. Wait for automatic periodic 1-RTT PQ rekey and confirm WGPairPSK rotates identically on BOTH sides!
@@ -868,7 +878,7 @@ func TestLinkRecoveryRegressions_DefectsAtoE(t *testing.T) {
 	delete(nodeB.candidates, newNatEP)
 	nodeB.mu.Unlock()
 
-	nodeB.handleControlMsg(nodeA.PublicKey(), nil, crypto.Key{}, &ControlMsg{
+	nodeB.handleControlMsg(nodeA.PublicKey(), nodeA.PQKeyID(), nil, crypto.Key{}, &ControlMsg{
 		Type: MsgPeerExchange,
 		Peers: []GossipPeer{{
 			PublicKey:       nodeA.PublicKey().Base64(),
@@ -899,7 +909,7 @@ func TestLinkRecoveryRegressions_DefectsAtoE(t *testing.T) {
 	beforeSwitchCount := psA.linkSwitchCount
 	nodeB.mu.Unlock()
 
-	nodeB.handleTransportFrame(nodeA.PublicKey(), wanAddr, crypto.Key{}, append([]byte{FrameDirectWG}, []byte("dummy-wg")...))
+	nodeB.handleTransportFrame(nodeA.PublicKey(), nodeA.PQKeyID(), wanAddr, crypto.Key{}, append([]byte{FrameDirectWG}, []byte("dummy-wg")...))
 
 	nodeB.mu.Lock()
 	psA = nodeB.peers[nodeA.PublicKey()]
@@ -938,7 +948,7 @@ func TestLinkRecoveryRegressions_DefectsAtoE(t *testing.T) {
 	}
 
 	// --- Defect D: MsgRegister clears sticky peerBehindNAT when WAN src.Port == remoteCtrlPort ---
-	nodeB.handleControlMsg(nodeA.PublicKey(), wanAddr, crypto.Key{}, &ControlMsg{
+	nodeB.handleControlMsg(nodeA.PublicKey(), nodeA.PQKeyID(), wanAddr, crypto.Key{}, &ControlMsg{
 		Type:        MsgRegister,
 		IP:          "192.168.38.1",
 		Hostname:    "reg-a",
@@ -1127,7 +1137,7 @@ func TestStressHardening_HolePunchLoopProof_And_LostPQRespNoSplitBrain(t *testin
 		if err != nil {
 			return 0, nil, err
 		}
-		resp2, respSess, _, err := crypto.ConsumePQInitAndCreateResp(nodeB.pqID, nodeB.pqStore, nodeB.netKeys, 888888, init2)
+		resp2, respSess, _, _, err := crypto.ConsumePQInitAndCreateResp(nodeB.pqID, nodeB.pqStore, nodeB.netKeys, 888888, init2)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -1135,7 +1145,7 @@ func TestStressHardening_HolePunchLoopProof_And_LostPQRespNoSplitBrain(t *testin
 		srcA := nodeB.peers[nodeA.PublicKey()].directSession.remoteAddr
 		nodeB.mu.Unlock()
 		nodeB.stageResponderSession(respSess, srcA, crypto.Key{})
-		initSess, err := hs2.ConsumePQResp(resp2)
+		initSess, _, err := hs2.ConsumePQResp(resp2)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -1292,10 +1302,13 @@ func TestSingleLayerRawWG_DirectNAT_Relay_And_ConeNAT(t *testing.T) {
 		t.Fatalf("expected relay A to forward >=2 single-layer packets, got %d", nodeA.Status().RelayForwardedPkts)
 	}
 
-	// 2. Verify unauthenticated spoofed 0x0A packet is silently dropped
+	// 2. Verify unauthenticated spoofed 0x0A packet is silently dropped (even with valid WG header!)
 	beforeRx := nodeB.Status().RelayRxPackets
 	spoofSrc := &net.UDPAddr{IP: net.ParseIP("198.51.100.99"), Port: 12345}
-	nodeB.handleRawDirectWG(spoofSrc, wgTransportPkt)
+	spoofRaw0A := make([]byte, crypto.RawDirectWGHdrSize+len(wgTransportPkt))
+	spoofRaw0A[0] = crypto.PacketRawDirectWG
+	copy(spoofRaw0A[crypto.RawDirectWGHdrSize:], wgTransportPkt)
+	nodeB.handleRawDirectWG(spoofSrc, spoofRaw0A)
 	if nodeB.Status().RelayRxPackets != beforeRx {
 		t.Fatalf("spoofed unauthenticated 0x0A packet must be silently dropped")
 	}
@@ -1337,5 +1350,341 @@ func TestSingleLayerRawWG_DirectNAT_Relay_And_ConeNAT(t *testing.T) {
 	}
 	if !symFlag || symEP != "" {
 		t.Fatalf("Symmetric NAT detection failed: sym=%v ep=%q", symFlag, symEP)
+	}
+}
+
+// TestSecurityHardening_AllAuditFixes validates all P0/P1/P2/P3 security audit fixes at the Engine layer:
+//   - P0 #2: Rejects Hostname/Endpoint INI newline injection at ingress and registry layers.
+//   - P1 #3: Rejects spoofed 0x0A/0x0B/0x0C packets even from exact victim src IP:Port (8B session MAC + zero state mutation).
+//   - P1 #4: Drops loopback/private external discovery candidates when AllowPrivateDiscovery=false.
+//   - P1 #5: Isolates Phase 0 bootstrap from Engine.peers (never overwrites ps.pqKeyID/endpoints),
+//            enforces CheckIPPin even for zero PQKeyID, and validates PacketPQNeedBootstrap responderPQID & src.
+//   - P2 #6: RelayProxyManager strictly enforces src.Port == localWGPort (local non-privileged user cannot hijack).
+//   - P2 #7: Enforces per-peer strictly monotonic TAI64N and >=5m seenEph retention.
+//   - P2 #8: Strict LANEndpoints (private IPv4 only, <=8), forbids DNS/loopback in Gossip & HolePunch,
+//            and defeats single-peer OccupiedIPs subnet exhaustion.
+//   - P3 #11: Socket is 0600 inside 0700 StateDir.
+func TestSecurityHardening_AllAuditFixes(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	psk, err := crypto.GeneratePSK()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fakeWGA, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fakeWGA.Close()
+	wgPortA := uint16(fakeWGA.LocalAddr().(*net.UDPAddr).Port)
+
+	dirA := t.TempDir()
+	nodeA := startNode(t, ctx, Config{
+		PSK:           psk,
+		Hostname:      "sec-a",
+		StateDir:      dirA,
+		ControlPort:   0,
+		WGPort:        wgPortA,
+		PinnedIP:      "192.168.38.1",
+		EnableDHT:     false,
+		EnableTracker: false,
+		DryRunWG:      true,
+		AllowRelay:    true,
+		LinkProbeIntv: 500 * time.Millisecond,
+	})
+	addrA := fmt.Sprintf("127.0.0.1:%d", nodeA.ActualControlPort())
+
+	nodeB := startNode(t, ctx, Config{
+		PSK:            psk,
+		Hostname:       "sec-b",
+		StateDir:       t.TempDir(),
+		ControlPort:    0,
+		WGPort:         59821,
+		PinnedIP:       "192.168.38.2",
+		EnableDHT:      false,
+		EnableTracker:  false,
+		BootstrapPeers: []string{addrA},
+		DryRunWG:       true,
+		AllowRelay:     true,
+		LinkProbeIntv:  500 * time.Millisecond,
+	})
+
+	waitUntil(t, 10*time.Second, "sec-a and sec-b complete PQ-1RTT handshake", func() bool {
+		for _, p := range nodeA.Status().Peers {
+			if p.PublicKey == nodeB.PublicKey().Base64() && p.PQState == "pq-1rtt" && p.DirectReachable {
+				return true
+			}
+		}
+		return false
+	})
+
+	// --- P3 #11: Verify StateDir 0700 and Unix socket 0600 ---
+	if stDir, err := os.Stat(dirA); err == nil {
+		if stDir.Mode().Perm() != 0o700 {
+			t.Fatalf("expected StateDir mode 0700, got %o", stDir.Mode().Perm())
+		}
+	}
+	if stSock, err := os.Stat(dirA + "/wg-mesh.sock"); err == nil {
+		if stSock.Mode().Perm() != 0o600 {
+			t.Fatalf("expected socket mode 0600, got %o", stSock.Mode().Perm())
+		}
+	}
+
+	// --- P0 #2: Hostname & Endpoint INI injection rejected at ingress ---
+	_, evilPub, _ := crypto.GenerateKeyPair()
+	evilPQID, _ := crypto.GeneratePSK()
+	nodeA.handleControlMsg(evilPub, evilPQID, &net.UDPAddr{IP: net.ParseIP("198.51.100.44"), Port: 51821}, crypto.Key{}, &ControlMsg{
+		Type:     MsgRegister,
+		IP:       "192.168.38.44",
+		Hostname: "bad\n[Peer]\nAllowedIPs = 0.0.0.0/0",
+		WGPort:   51820,
+	})
+	if _, ok := nodeA.Registry().GetByIP("192.168.38.44"); ok {
+		t.Fatalf("P0 #2 regression: newline-injected Hostname must be rejected from registration")
+	}
+	// Endpoint with port-trailing newline must fail isPublicWANEndpoint
+	if nodeA.isPublicWANEndpoint("198.51.100.44:51820\nAllowedIPs = 0.0.0.0/0") {
+		t.Fatalf("P0 #2 regression: isPublicWANEndpoint accepted trailing newline")
+	}
+
+	// --- P1 #3: Spoofed 0x0A / 0x0B / 0x0C EVEN FROM EXACT AUTHENTICATED PEER src IP:Port MUST BE DROPPED ---
+	nodeA.mu.Lock()
+	psB := nodeA.peers[nodeB.PublicKey()]
+	realSrcB := psB.directSession.remoteAddr
+	realLocalIdxB := psB.directSession.sess.LocalIndex
+	psB.linkMode = "direct"
+	psB.directWGFailedUntil = time.Time{}
+	psB.activeRelay = crypto.Key{}
+	nodeA.mu.Unlock()
+
+	wgDummy := make([]byte, 48)
+	wgDummy[0] = 4 // WG transport
+	copy(wgDummy[16:], []byte("SPOOFED-WG-DATA-PACKET-BAD-MAC!"))
+
+	beforeDroppedMAC := nodeA.Status().DroppedInvalidMAC
+	beforeRx := nodeA.Status().RelayRxPackets
+	beforeFwd := nodeA.Status().RelayForwardedPkts
+
+	// Forged 0x0A with valid ReceiverIndex AND exact victim src IP:Port, but wrong 8B MAC!
+	forged0A := make([]byte, crypto.RawDirectWGHdrSize+len(wgDummy))
+	forged0A[0] = crypto.PacketRawDirectWG
+	binary.LittleEndian.PutUint32(forged0A[1:5], realLocalIdxB)
+	copy(forged0A[crypto.RawDirectWGHdrSize:], wgDummy)
+	nodeA.handleRawDirectWG(realSrcB, forged0A)
+
+	// Forged 0x0B relay forward with valid ReceiverIndex AND exact victim src IP:Port, but wrong 8B MAC!
+	forged0B := make([]byte, crypto.RawRelayWGHdrSize+len(wgDummy))
+	forged0B[0] = crypto.PacketRawRelayFwd
+	binary.LittleEndian.PutUint32(forged0B[1:5], realLocalIdxB)
+	binary.LittleEndian.PutUint64(forged0B[5:13], crypto.ComputeShortID(nodeB.PublicKey()))
+	copy(forged0B[crypto.RawRelayWGHdrSize:], wgDummy)
+	nodeA.handleRawRelayFwd(realSrcB, forged0B)
+
+	// Forged 0x0C relay deliver with valid ReceiverIndex AND exact victim src IP:Port, but wrong 8B MAC!
+	forged0C := make([]byte, crypto.RawRelayWGHdrSize+len(wgDummy))
+	forged0C[0] = crypto.PacketRawRelayDlv
+	binary.LittleEndian.PutUint32(forged0C[1:5], realLocalIdxB)
+	binary.LittleEndian.PutUint64(forged0C[5:13], crypto.ComputeShortID(nodeB.PublicKey()))
+	copy(forged0C[crypto.RawRelayWGHdrSize:], wgDummy)
+	nodeA.handleRawRelayDlv(realSrcB, forged0C)
+
+	nodeA.mu.Lock()
+	modeAfterSpoof := nodeA.peers[nodeB.PublicKey()].linkMode
+	backoffAfterSpoof := nodeA.peers[nodeB.PublicKey()].directWGFailedUntil
+	relayAfterSpoof := nodeA.peers[nodeB.PublicKey()].activeRelay
+	nodeA.mu.Unlock()
+
+	if nodeA.Status().DroppedInvalidMAC < beforeDroppedMAC+3 {
+		t.Fatalf("P1 #3 regression: forged 0x0A/0x0B/0x0C must increment DroppedInvalidMAC (before=%d after=%d)",
+			beforeDroppedMAC, nodeA.Status().DroppedInvalidMAC)
+	}
+	if nodeA.Status().RelayRxPackets != beforeRx || nodeA.Status().RelayForwardedPkts != beforeFwd {
+		t.Fatalf("P1 #3 regression: forged raw WG packets must NEVER inject or forward")
+	}
+	if modeAfterSpoof != "direct" || !backoffAfterSpoof.IsZero() || !relayAfterSpoof.IsZero() {
+		t.Fatalf("P1 #3 regression: forged raw WG mutated link state: mode=%s backoff=%v relay=%s",
+			modeAfterSpoof, backoffAfterSpoof, relayAfterSpoof.Short())
+	}
+
+	// --- P1 #4: External discovery rejects loopback & private IPs when AllowPrivateDiscovery=false ---
+	prodNode, err := NewEngine(Config{
+		PSK:                   psk,
+		Hostname:              "prod-strict",
+		StateDir:              t.TempDir(),
+		ControlPort:           0,
+		WGPort:                59829,
+		PinnedIP:              "192.168.38.9",
+		DryRunWG:              true,
+		AllowPrivateDiscovery: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prodNode.onCandidateDiscovered(netip.MustParseAddrPort("127.0.0.1:51821"), "dht")
+	prodNode.onCandidateDiscovered(netip.MustParseAddrPort("192.168.1.50:51821"), "dht")
+	prodNode.onCandidateDiscovered(netip.MustParseAddrPort("10.0.0.5:51821"), "tracker:test")
+	prodNode.mu.Lock()
+	candLen := len(prodNode.candidates)
+	prodNode.mu.Unlock()
+	if candLen != 0 {
+		t.Fatalf("P1 #4 regression: production discovery must filter loopback/private IPs, got %d candidates", candLen)
+	}
+
+	// --- P1 #5: Phase 0 isolation (must NOT overwrite Engine.peers[victim].pqKeyID) & PacketPQNeedBootstrap check ---
+	origBPQID := nodeB.PQKeyID()
+	fakeSpoofPQID, _ := crypto.GeneratePSK()
+	fakeBootSess := &crypto.TransportSession{
+		LocalIndex:    919191,
+		RemoteIndex:   919192,
+		RemotePub:     nodeB.PublicKey(), // claiming victim B's WGPub!
+		RemotePQKeyID: fakeSpoofPQID,     // bogus PQKeyID!
+		IsBootstrap:   true,
+		CreatedAt:     time.Now(),
+	}
+	nodeA.installBootstrapSession(fakeBootSess, &net.UDPAddr{IP: net.ParseIP("198.51.100.77"), Port: 51821}, crypto.Key{})
+	nodeA.mu.Lock()
+	afterBootPQID := nodeA.peers[nodeB.PublicKey()].pqKeyID
+	afterBootCtrl := nodeA.peers[nodeB.PublicKey()].controlEndpoint
+	_, hasIsolatedBoot := nodeA.bootSessions[919191]
+	nodeA.mu.Unlock()
+	if afterBootPQID != origBPQID {
+		t.Fatalf("P1 #5 regression: Phase 0 bootstrap overwrote peer pqKeyID! got=%s want=%s", afterBootPQID.Short(), origBPQID.Short())
+	}
+	if afterBootCtrl == "198.51.100.77:51821" {
+		t.Fatalf("P1 #5 regression: Phase 0 bootstrap overwrote peer controlEndpoint!")
+	}
+	if !hasIsolatedBoot {
+		t.Fatalf("expected Phase 0 bootstrap session to live in isolated bootSessions map")
+	}
+
+	// Verify CheckIPPin rejects zero PQKeyID when IP pin is set
+	pinKey, _ := crypto.GeneratePSK()
+	nodeA.PQKeyStore().PinIP("192.168.38.77", pinKey)
+	_, pinAttackerPub, _ := crypto.GenerateKeyPair()
+	nodeA.handleControlMsg(pinAttackerPub, crypto.Key{}, &net.UDPAddr{IP: net.ParseIP("198.51.100.78"), Port: 51821}, crypto.Key{}, &ControlMsg{
+		Type:     MsgRegister,
+		IP:       "192.168.38.77",
+		Hostname: "pin-bypass",
+		WGPort:   51820,
+	})
+	if _, ok := nodeA.Registry().GetByIP("192.168.38.77"); ok {
+		t.Fatalf("P1 #5 regression: zero PQKeyID bypassed --peer-pq-key IP pin!")
+	}
+
+	// Verify PacketPQNeedBootstrap with wrong responderPQID is rejected and keeps pendingPQFull intact!
+	cachedB, _ := nodeA.PQKeyStore().GetByWGPub(nodeB.PublicKey())
+	hsTest, _, err := crypto.NewPQInitiatorHandshake(nodeA.pqID, cachedB, nodeA.netKeys, 777123)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeA.mu.Lock()
+	nodeA.pendingPQFull[777123] = &pendingPQHandshake{
+		hs:         hsTest,
+		remoteAddr: realSrcB,
+		targetPub:  nodeB.PublicKey(),
+		createdAt:  time.Now(),
+	}
+	nodeA.mu.Unlock()
+	wrongResponderID, _ := crypto.GeneratePSK()
+	spoofNeedBoot := crypto.BuildPQNeedBootstrap(777123, wrongResponderID, nodeA.netKeys.MAC1Key)
+	nodeA.handleNoisePacket(realSrcB, crypto.Key{}, crypto.Key{}, spoofNeedBoot)
+	nodeA.mu.Lock()
+	_, stillPending := nodeA.pendingPQFull[777123]
+	delete(nodeA.pendingPQFull, 777123)
+	nodeA.mu.Unlock()
+	if !stillPending {
+		t.Fatalf("P1 #5 regression: PacketPQNeedBootstrap with mismatched responderPQID aborted pending Phase 1 handshake!")
+	}
+
+	// --- P2 #6: RelayProxyManager strictly enforces src.Port == localWGPort ---
+	proxyEP, err := nodeA.relays.GetOrCreate(nodeB.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyAddr, _ := net.ResolveUDPAddr("udp4", proxyEP)
+	unprivConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unprivConn.Close()
+	beforeDropSrc := nodeA.relays.DroppedInvalidSource.Load()
+	beforeTx := nodeA.relays.TxPackets.Load()
+	_, _ = unprivConn.WriteToUDP(wgDummy, proxyAddr)
+	waitUntil(t, 2*time.Second, "RelayProxyManager drops non-WG local port packet", func() bool {
+		return nodeA.relays.DroppedInvalidSource.Load() > beforeDropSrc
+	})
+	if nodeA.relays.TxPackets.Load() != beforeTx {
+		t.Fatalf("P2 #6 regression: unprivileged local port hijacked RelayProxyManager outbound traffic!")
+	}
+
+	// --- P2 #7: seenEph retained at 4m (inside 4m TAI64N window) and cleaned at >5m ---
+	ephKey, _ := crypto.GeneratePSK()
+	nodeA.mu.Lock()
+	nodeA.seenEph[ephKey] = time.Now().Add(-4 * time.Minute)
+	nodeA.mu.Unlock()
+	nodeA.cleanupExpired()
+	nodeA.mu.Lock()
+	_, stillSeenAt4m := nodeA.seenEph[ephKey]
+	nodeA.seenEph[ephKey] = time.Now().Add(-6 * time.Minute)
+	nodeA.mu.Unlock()
+	if !stillSeenAt4m {
+		t.Fatalf("P2 #7 regression: seenEph expired before 5 minutes (replay window gap!)")
+	}
+	nodeA.cleanupExpired()
+	nodeA.mu.Lock()
+	_, seenAt6m := nodeA.seenEph[ephKey]
+	nodeA.mu.Unlock()
+	if seenAt6m {
+		t.Fatalf("expected seenEph older than 5m to be cleaned up")
+	}
+
+	// --- P2 #8: LANEndpoints validation (private IPv4 only, max 8) & OccupiedIPs single-peer flood defense ---
+	nodeA.mu.Lock()
+	psTest := &peerState{}
+	badAndMany := []string{
+		"evil.example.com:51821",
+		"127.0.0.1:51821",
+		"203.0.113.10:51821",
+		"192.168.38.5:51821", // overlay subnet excluded
+		"192.168.1.10:51821", "192.168.1.11:51821", "192.168.1.12:51821", "192.168.1.13:51821",
+		"192.168.1.14:51821", "192.168.1.15:51821", "192.168.1.16:51821", "192.168.1.17:51821",
+		"192.168.1.18:51821", "192.168.1.19:51821",
+	}
+	nodeA.mergeLANEndpointsLocked(psTest, badAndMany)
+	lanCount := len(psTest.lanEndpoints)
+	lanCopy := append([]string(nil), psTest.lanEndpoints...)
+	nodeA.mu.Unlock()
+	if lanCount != maxLANEndpointsPerPeer {
+		t.Fatalf("P2 #8 regression: expected exactly %d valid private LAN endpoints, got %d (%v)", maxLANEndpointsPerPeer, lanCount, lanCopy)
+	}
+	for _, ep := range lanCopy {
+		if !strings.HasPrefix(ep, "192.168.1.") {
+			t.Fatalf("P2 #8 regression: invalid LAN endpoint accepted: %q", ep)
+		}
+	}
+
+	// Single-peer OccupiedIPs flood must NOT starve assignSmallestFreeLocalIP!
+	floodNode, err := NewEngine(Config{
+		PSK:         psk,
+		Hostname:    "flood-victim",
+		StateDir:    t.TempDir(),
+		ControlPort: 0,
+		WGPort:      59830,
+		DryRunWG:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	allHostIPs := make([]string, 0, 254)
+	for i := 1; i <= 254; i++ {
+		allHostIPs = append(allHostIPs, fmt.Sprintf("192.168.38.%d", i))
+	}
+	floodNode.mu.Lock()
+	floodNode.recordOccupiedIPsLocked(evilPub, allHostIPs)
+	floodNode.mu.Unlock()
+	if err := floodNode.assignSmallestFreeLocalIP(); err != nil {
+		t.Fatalf("P2 #8 regression: single malicious peer OccupiedIPs flood starved IP assignment: %v", err)
 	}
 }

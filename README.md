@@ -8,18 +8,18 @@ Deploy on any number of Linux servers, routers, edge devices, or NAT-ed hosts us
 
 - **Single-PSK Zero-Config Joining**: Generate one 256-bit random PSK (`wg-mesh gen-psk`). Every node generates its own local WireGuard and post-quantum keys (`0600`, never leaving the host), discovers peers automatically, picks the smallest free IP in the subnet (with immutable First-Come, First-Served anti-hijack locking), and syncs kernel WireGuard live via `wg syncconf <iface> /dev/stdin`.
 - **1-RTT, Single-MTU Post-Quantum Control Plane (Pure Go, DFR = 0)**:
-  - Hybrid pure-djb + `SHA-512` suite: **Classic McEliece-348864f** (static identity) + **Streamlined NTRU Prime (`sntrup761`)** + **X25519** + **ChaCha20-Poly1305** + **SHA-512**.
-  - **32-byte Static Key Config**: Static peer identities stay compact (`PQKeyID = SHA-512(...)[:32]`, 44-char Base64, supports `--peer-pq-key <ip>=<32B>`). Full `261 KB` Classic McEliece public keys are exchanged once over an isolated PSK + ephemeral PQ bootstrap channel, verified against the 32-byte fingerprint, and cached locally.
-  - **Per-Pair Periodic PQ Rekey**: Steady-state 1-RTT handshakes (`1367 B` init / `1220 B` resp) rotate a dedicated post-quantum WireGuard `PresharedKey` for every peer pair every 120s.
-  - **Stealth & Hardening**: Constant-time `MAC1` gate before KEM/DH (silent drop on invalid packets), `TAI64N` replay defense, RFC 6479 2048-packet transport replay window, two-phase responder confirmation, and bounded async handshake worker pool.
-- **Serverless Multi-Layer Discovery**:
-  - Global **BitTorrent Mainline DHT (BEP 5)** + public **UDP/HTTP Trackers (BEP 15 / BEP 3)** using a one-way `info_hash` derived from the PSK (never exposing the PSK).
-  - Authenticated **Gossip Peer Exchange** (auto-batched below MTU) and optional `--bootstrap` seed endpoints.
+  - Hybrid pure-djb + `SHA-512` suite: **Classic McEliece-348864f** (static PQ identity) + **static & ephemeral X25519** (hybrid classical+PQ ownership proof) + **Streamlined NTRU Prime (`sntrup761`)** + **ChaCha20-Poly1305** + **SHA-512**.
+  - **32-byte Static Key Config**: Static peer identities stay compact (`PQKeyID = SHA-512(...)[:32]`, 44-char Base64, supports `--peer-pq-key <ip>=<32B>`). Full `261 KB` Classic McEliece public keys are exchanged once over a strictly isolated Phase 0 PSK + ephemeral PQ + static X25519 bootstrap channel (never mutating live peer state), verified against the 32-byte fingerprint (and any `--peer-pq-key` pin), and cached locally (`0600`).
+  - **Per-Pair Periodic PQ Rekey (Memory-Only Forward Secrecy)**: Steady-state 1-RTT handshakes (`1367 B` init / `1220 B` resp) rotate a dedicated post-quantum WireGuard `PresharedKey` for every peer pair every 120s and apply it directly to kernel WireGuard via `wg syncconf /dev/stdin` without persisting ephemeral keys to `wireguard.conf`.
+  - **Stealth & Hardening**: Constant-time `MAC1` gate before KEM/DH (silent drop on invalid packets), `TAI64N` ±120s + per-peer monotonic timestamp replay defense, session index transcript binding, 10m hard session lifetime & nonce ceiling, RFC 6479 2048-packet transport replay window, two-phase responder confirmation, and bounded async handshake/DHT/discovery worker pools.
+- **Serverless Multi-Layer Discovery (Privacy-Hardened)**:
+  - Global **BitTorrent Mainline DHT (BEP 5)** + public **UDP/HTTPS Trackers (BEP 15 / BEP 3)** (no default plaintext HTTP trackers, generic client headers) using a **daily rotating** one-way `info_hash` derived from the PSK with UTC boundary overlap (`--static-infohash` available if needed).
+  - Authenticated **Gossip Peer Exchange** (auto-batched below MTU, strict IPv4 endpoint validation) and optional `--bootstrap` seed endpoints.
   - **LAN-First Peering**: Automatically detects same-LAN peers on physical RFC1918 interfaces and upgrades to direct LAN WireGuard without WAN hairpins.
-- **Strictly Single-Layer Data Plane (Zero Double Encryption) & NAT Traversal**:
+- **Strictly Single-Layer Data Plane (Zero Double Encryption, MAC-Authenticated) & NAT Traversal**:
   - **Native Kernel WireGuard (`direct`)**: LAN-to-LAN, public-to-public, public-to-NAT passive roaming, and automatic Cone-NAT `:51820` hole punching.
-  - **Raw Control-Port Multiplex (`direct-nat`, `+1 B`)**: When `:51820` is blocked by NAT, bridges raw WireGuard packets over authenticated `:51821` with zero double encryption.
-  - **Zero-Crypto Auto-Relay (`relay`, `+5 B`)**: Transparently relays end-to-end encrypted WireGuard datagrams across symmetric NATs with in-place 4-byte `ShortID` forwarding and automatic RTT-based link switching (MTU `1380`).
+  - **Authenticated Raw Control-Port Multiplex (`direct-nat`, `+13 B`)**: When `:51820` is blocked by NAT, bridges raw WireGuard packets over `:51821` with a 4-byte `ReceiverIndex` + 8-byte per-session keyed `BLAKE2s-64` MAC (zero double encryption, zero data-plane control state mutation, strict loopback source-port binding).
+  - **Authenticated Zero-Double-Crypto Auto-Relay (`relay`, `+21 B`)**: Transparently relays end-to-end encrypted WireGuard datagrams across symmetric NATs with 64-bit `ShortID` routing and per-hop 8-byte session `BLAKE2s-64` MAC authentication (MTU `1360`, single-MTU `<= 1441 B`).
 
 ## Architecture Overview
 
@@ -97,7 +97,8 @@ On public/relay nodes with restrictive inbound firewalls, allow inbound UDP `518
 | `--wg-port` | `51820` | UDP ListenPort for WireGuard |
 | `--control-port` | `51821` | UDP port for PQ control plane + BEP 5 DHT |
 | `--dht` / `--dht-bootstrap` | `true` | Enable BitTorrent Mainline DHT and optional custom bootstrap routers |
-| `--tracker` / `--trackers` | `true` | Enable public BT Trackers and optional custom tracker URLs |
+| `--tracker` / `--trackers` | `true` | Enable public UDP/HTTPS BT Trackers and optional custom tracker URLs |
+| `--static-infohash` | `false` | Disable 24h rotating discovery `info_hash` (use legacy static `info_hash`) |
 | `--bootstrap` | *(empty)* | Optional comma-separated seed control endpoints (`host:port`) |
 | `--allow-relay` | `true` | Allow relaying encrypted WireGuard packets for authenticated peers |
 | `--peer-pq-key` | *(empty)* | Optional static 32-byte `PQKeyID` pins (`ip=base64_or_hex,...`) |
