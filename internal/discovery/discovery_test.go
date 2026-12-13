@@ -296,6 +296,145 @@ func TestTrackerSecurity_NoDefaultPlaintextHTTPAndGenericHeaders(t *testing.T) {
 	}
 }
 
+func TestInfoHashRotation_SeamlessPreWarmAndGraceDiscovery(t *testing.T) {
+	var ihDay1, ihDay2 [20]byte
+	copy(ihDay1[:], "epoch-day-1-infohash")
+	copy(ihDay2[:], "epoch-day-2-infohash")
+
+	// 1. Tracker dual-announce across rollover:
+	//    Node A (pre-warm 23:30 UTC) announces (Day1, Day2);
+	//    Node B (grace 00:30 UTC, 1h clock skew across midnight) announces (Day2, Day1).
+	var mu sync.Mutex
+	swarm := make(map[string]map[netip.AddrPort]bool)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ih := r.URL.Query().Get("info_hash")
+		portStr := r.URL.Query().Get("port")
+		var p uint16 = 51821
+		if portStr == "51822" {
+			p = 51822
+		}
+		ap := netip.AddrPortFrom(netip.AddrFrom4([4]byte{198, 51, 100, byte(p % 250)}), p)
+
+		mu.Lock()
+		if swarm[ih] == nil {
+			swarm[ih] = make(map[netip.AddrPort]bool)
+		}
+		swarm[ih][ap] = true
+		var compact []byte
+		for peer := range swarm[ih] {
+			ip4 := peer.Addr().As4()
+			compact = append(compact, ip4[:]...)
+			compact = append(compact, byte(peer.Port()>>8), byte(peer.Port()))
+		}
+		mu.Unlock()
+
+		resp, _ := BencodeEncode(map[string]any{"interval": 60, "peers": compact})
+		_, _ = w.Write(resp)
+	}))
+	defer srv.Close()
+
+	var foundOnA, foundOnB atomic.Int32
+	tcA := NewTrackerClient(ihDay1, 51821, []string{srv.URL + "/announce"}, func(ap netip.AddrPort, _ string) {
+		if ap.Port() == 51822 {
+			foundOnA.Add(1)
+		}
+	})
+	tcA.SetInfoHashProvider(func() InfoHashWindow {
+		return InfoHashWindow{Primary: ihDay1, Secondary: ihDay2, HasSecondary: true, Accepted: [][20]byte{ihDay1, ihDay2}}
+	})
+
+	tcB := NewTrackerClient(ihDay2, 51822, []string{srv.URL + "/announce"}, func(ap netip.AddrPort, _ string) {
+		if ap.Port() == 51821 {
+			foundOnB.Add(1)
+		}
+	})
+	tcB.SetInfoHashProvider(func() InfoHashWindow {
+		return InfoHashWindow{Primary: ihDay2, Secondary: ihDay1, HasSecondary: true, Accepted: [][20]byte{ihDay1, ihDay2}}
+	})
+
+	tcA.AnnounceAll(context.Background())
+	tcB.AnnounceAll(context.Background())
+	tcA.AnnounceAll(context.Background())
+
+	if foundOnA.Load() == 0 || foundOnB.Load() == 0 {
+		t.Fatalf("clock-skewed nodes across rollover failed seamless Tracker discovery: A=%d B=%d", foundOnA.Load(), foundOnB.Load())
+	}
+	mu.Lock()
+	day1Count := len(swarm[string(ihDay1[:])])
+	day2Count := len(swarm[string(ihDay2[:])])
+	mu.Unlock()
+	if day1Count < 2 || day2Count < 2 {
+		t.Fatalf("expected BOTH Day1 and Day2 swarms pre-warmed/populated during overlap, got day1=%d day2=%d", day1Count, day2Count)
+	}
+
+	// 2. DHT inbound matchesInfoHash accepts prev/cur/next and dual-announces both hashes during overlap
+	connBoot, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connBoot.Close()
+	connPeer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connPeer.Close()
+
+	var dhtDiscovered atomic.Int32
+	dhtBoot := NewDHTClient(ihDay2, uint16(connBoot.LocalAddr().(*net.UDPAddr).Port), false, nil, func(a *net.UDPAddr, d []byte) error {
+		_, err := connBoot.WriteToUDP(d, a)
+		return err
+	}, func(netip.AddrPort, string) {
+		dhtDiscovered.Add(1)
+	})
+	dhtBoot.SetInfoHashProvider(func() InfoHashWindow {
+		return InfoHashWindow{Primary: ihDay2, Secondary: ihDay1, HasSecondary: true, Accepted: [][20]byte{ihDay1, ihDay2}}
+	})
+
+	dhtPeer := NewDHTClient(ihDay1, uint16(connPeer.LocalAddr().(*net.UDPAddr).Port), false, []string{connBoot.LocalAddr().String()}, func(a *net.UDPAddr, d []byte) error {
+		_, err := connPeer.WriteToUDP(d, a)
+		return err
+	}, nil)
+	dhtPeer.SetInfoHashProvider(func() InfoHashWindow {
+		return InfoHashWindow{Primary: ihDay1, Secondary: ihDay2, HasSecondary: true, Accepted: [][20]byte{ihDay1, ihDay2}}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			_ = connBoot.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+			n, src, err := connBoot.ReadFromUDP(buf)
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				continue
+			}
+			dhtBoot.HandlePacket(src, append([]byte(nil), buf[:n]...))
+		}
+	}()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			_ = connPeer.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+			n, src, err := connPeer.ReadFromUDP(buf)
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				continue
+			}
+			dhtPeer.HandlePacket(src, append([]byte(nil), buf[:n]...))
+		}
+	}()
+
+	dhtPeer.AnnounceOnce(ctx)
+	if dhtDiscovered.Load() < 2 {
+		t.Fatalf("expected DHT dual-announce during overlap to populate BOTH primary and secondary hashes (>=2), got %d", dhtDiscovered.Load())
+	}
+}
+
 func TestBEP15UDPTracker(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

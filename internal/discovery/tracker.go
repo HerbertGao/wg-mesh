@@ -79,16 +79,18 @@ func (c *TrackerClient) SetInfoHashProvider(fn InfoHashProvider) {
 	c.mu.Unlock()
 }
 
-func (c *TrackerClient) currentInfoHashes() (cur [20]byte, prev [20]byte, hasPrev bool) {
+func (c *TrackerClient) currentInfoHashWindow() InfoHashWindow {
 	c.mu.Lock()
 	fn := c.infoHashFn
 	staticIH := c.infoHash
 	c.mu.Unlock()
 	if fn != nil {
-		cur, prev = fn()
-		return cur, prev, prev != cur
+		return fn()
 	}
-	return staticIH, [20]byte{}, false
+	return InfoHashWindow{
+		Primary:  staticIH,
+		Accepted: [][20]byte{staticIH},
+	}
 }
 
 func (c *TrackerClient) Stats() (healthy int, total int, discovered int, lastAnnounce time.Time) {
@@ -113,10 +115,12 @@ func (c *TrackerClient) Run(ctx context.Context) {
 }
 
 func (c *TrackerClient) AnnounceAll(ctx context.Context) {
-	curIH, prevIH, hasPrev := c.currentInfoHashes()
-	c.announceAllForHash(ctx, curIH, true)
-	if hasPrev && time.Now().UTC().Hour() < 2 {
-		c.announceAllForHash(ctx, prevIH, false)
+	w := c.currentInfoHashWindow()
+	c.announceAllForHash(ctx, w.Primary, true)
+	// During symmetric pre-warm (before boundary) and grace (after boundary) overlap windows,
+	// dual-announce BOTH Primary and Secondary InfoHashes for zero-gap rollover across clock skew.
+	if w.HasSecondary && w.Secondary != w.Primary {
+		c.announceAllForHash(ctx, w.Secondary, false)
 	}
 }
 

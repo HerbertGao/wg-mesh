@@ -20,6 +20,11 @@ const (
 	// DefaultInfoHashRotationWindow is the time window for rotating BitTorrent DHT/Tracker InfoHash
 	// to reduce long-term passive correlation on public discovery infrastructure.
 	DefaultInfoHashRotationWindow = 24 * time.Hour
+
+	// DefaultInfoHashOverlapWindow is the symmetric pre-warm + grace overlap duration around every
+	// rotation boundary (e.g. 22:00-24:00 UTC pre-warm next epoch, 00:00-02:00 UTC grace previous epoch),
+	// giving a 4-hour dual-announce transition window with zero discovery gap and tolerance for clock skew.
+	DefaultInfoHashOverlapWindow = 2 * time.Hour
 )
 
 // Key represents a 32-byte cryptographic key (Curve25519 private/public or symmetric PSK).
@@ -172,8 +177,7 @@ func DeriveNetworkKeys(psk Key, subnetCIDR string) DerivedNetworkKeys {
 }
 
 // RotatingInfoHash derives the current and previous time-windowed 20-byte discovery InfoHashes
-// from the domain-separated InfoHashKey so public DHT/Tracker traffic rotates periodically
-// while maintaining seamless overlap across window boundaries.
+// from the domain-separated InfoHashKey.
 func (d DerivedNetworkKeys) RotatingInfoHash(now time.Time, window time.Duration) (cur [20]byte, prev [20]byte) {
 	if window <= 0 {
 		window = DefaultInfoHashRotationWindow
@@ -186,6 +190,65 @@ func (d DerivedNetworkKeys) RotatingInfoHash(now time.Time, window time.Duration
 	cur = deriveEpochInfoHash(d.InfoHashKey, epoch)
 	prev = deriveEpochInfoHash(d.InfoHashKey, epoch-1)
 	return cur, prev
+}
+
+// ActiveInfoHashes returns the primary (current epoch) InfoHash and, during the symmetric
+// pre-warm / grace overlap window around each rotation boundary, the secondary InfoHash
+// (next epoch before rollover to pre-warm DHT/Tracker, or previous epoch after rollover for
+// graceful drain and clock-skew tolerance).
+func (d DerivedNetworkKeys) ActiveInfoHashes(now time.Time, window time.Duration, overlap time.Duration) (primary [20]byte, secondary [20]byte, hasSecondary bool) {
+	if window <= 0 {
+		window = DefaultInfoHashRotationWindow
+	}
+	winSec := int64(window / time.Second)
+	if winSec <= 0 {
+		winSec = 1
+	}
+	if overlap < 0 {
+		overlap = 0
+	}
+	overlapSec := int64(overlap / time.Second)
+	if overlapSec > winSec/2 {
+		overlapSec = winSec / 2
+	}
+	unix := now.UTC().Unix()
+	epoch := unix / winSec
+	offset := unix % winSec
+	if offset < 0 {
+		offset += winSec
+		epoch--
+	}
+	primary = deriveEpochInfoHash(d.InfoHashKey, epoch)
+	if overlapSec > 0 {
+		if offset >= winSec-overlapSec {
+			// Pre-warm phase: announce & query next epoch before boundary rollover.
+			secondary = deriveEpochInfoHash(d.InfoHashKey, epoch+1)
+			hasSecondary = true
+		} else if offset < overlapSec {
+			// Grace/drain phase: keep announcing & querying previous epoch after boundary rollover.
+			secondary = deriveEpochInfoHash(d.InfoHashKey, epoch-1)
+			hasSecondary = true
+		}
+	}
+	return primary, secondary, hasSecondary
+}
+
+// AcceptedInfoHashes returns [prev, cur, next] epoch InfoHashes so inbound DHT queries/announces
+// remain seamlessly matched across clock skew and boundary transitions.
+func (d DerivedNetworkKeys) AcceptedInfoHashes(now time.Time, window time.Duration) [3][20]byte {
+	if window <= 0 {
+		window = DefaultInfoHashRotationWindow
+	}
+	winSec := int64(window / time.Second)
+	if winSec <= 0 {
+		winSec = 1
+	}
+	epoch := now.UTC().Unix() / winSec
+	return [3][20]byte{
+		deriveEpochInfoHash(d.InfoHashKey, epoch-1),
+		deriveEpochInfoHash(d.InfoHashKey, epoch),
+		deriveEpochInfoHash(d.InfoHashKey, epoch+1),
+	}
 }
 
 func deriveEpochInfoHash(key Key, epoch int64) [20]byte {

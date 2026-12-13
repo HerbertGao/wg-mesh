@@ -1449,7 +1449,8 @@ func TestSecurityHardening_AllAuditFixes(t *testing.T) {
 		t.Fatalf("P0 #2 regression: isPublicWANEndpoint accepted trailing newline")
 	}
 
-	// --- P1 #3: Spoofed 0x0A / 0x0B / 0x0C EVEN FROM EXACT AUTHENTICATED PEER src IP:Port MUST BE DROPPED ---
+	// --- P1 #3: Forged 0x0B relay-ingress MUST fail MAC even from exact authenticated peer src IP:Port,
+	//     and spoofed 0x0A (+1B) / 0x0C (+5B) MUST NEVER mutate link state or forward traffic! ---
 	nodeA.mu.Lock()
 	psB := nodeA.peers[nodeB.PublicKey()]
 	realSrcB := psB.directSession.remoteAddr
@@ -1457,6 +1458,7 @@ func TestSecurityHardening_AllAuditFixes(t *testing.T) {
 	psB.linkMode = "direct"
 	psB.directWGFailedUntil = time.Time{}
 	psB.activeRelay = crypto.Key{}
+	oldLastSeenB := psB.lastSeen
 	nodeA.mu.Unlock()
 
 	wgDummy := make([]byte, 48)
@@ -1466,46 +1468,55 @@ func TestSecurityHardening_AllAuditFixes(t *testing.T) {
 	beforeDroppedMAC := nodeA.Status().DroppedInvalidMAC
 	beforeRx := nodeA.Status().RelayRxPackets
 	beforeFwd := nodeA.Status().RelayForwardedPkts
+	unknownSrc := &net.UDPAddr{IP: net.ParseIP("198.51.100.88"), Port: 44444}
 
-	// Forged 0x0A with valid ReceiverIndex AND exact victim src IP:Port, but wrong 8B MAC!
-	forged0A := make([]byte, crypto.RawDirectWGHdrSize+len(wgDummy))
-	forged0A[0] = crypto.PacketRawDirectWG
-	binary.LittleEndian.PutUint32(forged0A[1:5], realLocalIdxB)
-	copy(forged0A[crypto.RawDirectWGHdrSize:], wgDummy)
-	nodeA.handleRawDirectWG(realSrcB, forged0A)
+	// Spoofed 0x0A (+1B) from unknown source must be dropped; from realSrcB must NEVER mutate linkMode/backoff/lastSeen!
+	spoof0A := make([]byte, crypto.RawDirectWGHdrSize+len(wgDummy))
+	spoof0A[0] = crypto.PacketRawDirectWG
+	copy(spoof0A[crypto.RawDirectWGHdrSize:], wgDummy)
+	nodeA.handleRawDirectWG(unknownSrc, spoof0A)
+	if nodeA.Status().RelayRxPackets != beforeRx {
+		t.Fatalf("P1 #3 regression: 0x0A from unknown source must be dropped")
+	}
+	nodeA.handleRawDirectWG(realSrcB, spoof0A)
 
-	// Forged 0x0B relay forward with valid ReceiverIndex AND exact victim src IP:Port, but wrong 8B MAC!
-	forged0B := make([]byte, crypto.RawRelayWGHdrSize+len(wgDummy))
+	// Forged 0x0B (+17B) relay forward with valid ReceiverIndex AND exact victim src IP:Port, but wrong 8B MAC!
+	forged0B := make([]byte, crypto.RawRelayFwdHdrSize+len(wgDummy))
 	forged0B[0] = crypto.PacketRawRelayFwd
 	binary.LittleEndian.PutUint32(forged0B[1:5], realLocalIdxB)
-	binary.LittleEndian.PutUint64(forged0B[5:13], crypto.ComputeShortID(nodeB.PublicKey()))
-	copy(forged0B[crypto.RawRelayWGHdrSize:], wgDummy)
+	binary.LittleEndian.PutUint32(forged0B[5:9], crypto.ComputeShortID(nodeB.PublicKey()))
+	copy(forged0B[crypto.RawRelayFwdHdrSize:], wgDummy)
 	nodeA.handleRawRelayFwd(realSrcB, forged0B)
 
-	// Forged 0x0C relay deliver with valid ReceiverIndex AND exact victim src IP:Port, but wrong 8B MAC!
-	forged0C := make([]byte, crypto.RawRelayWGHdrSize+len(wgDummy))
-	forged0C[0] = crypto.PacketRawRelayDlv
-	binary.LittleEndian.PutUint32(forged0C[1:5], realLocalIdxB)
-	binary.LittleEndian.PutUint64(forged0C[5:13], crypto.ComputeShortID(nodeB.PublicKey()))
-	copy(forged0C[crypto.RawRelayWGHdrSize:], wgDummy)
-	nodeA.handleRawRelayDlv(realSrcB, forged0C)
+	// Spoofed 0x0C (+5B) from unknown source must be dropped; from realSrcB must NEVER mutate relay state!
+	spoof0C := make([]byte, crypto.RawRelayDlvHdrSize+len(wgDummy))
+	spoof0C[0] = crypto.PacketRawRelayDlv
+	binary.LittleEndian.PutUint32(spoof0C[1:5], crypto.ComputeShortID(nodeB.PublicKey()))
+	copy(spoof0C[crypto.RawRelayDlvHdrSize:], wgDummy)
+	rxBeforeUnknown0C := nodeA.Status().RelayRxPackets
+	nodeA.handleRawRelayDlv(unknownSrc, spoof0C)
+	if nodeA.Status().RelayRxPackets != rxBeforeUnknown0C {
+		t.Fatalf("P1 #3 regression: 0x0C from unknown source must be dropped")
+	}
+	nodeA.handleRawRelayDlv(realSrcB, spoof0C)
 
 	nodeA.mu.Lock()
 	modeAfterSpoof := nodeA.peers[nodeB.PublicKey()].linkMode
 	backoffAfterSpoof := nodeA.peers[nodeB.PublicKey()].directWGFailedUntil
 	relayAfterSpoof := nodeA.peers[nodeB.PublicKey()].activeRelay
+	lastSeenAfterSpoof := nodeA.peers[nodeB.PublicKey()].lastSeen
 	nodeA.mu.Unlock()
 
-	if nodeA.Status().DroppedInvalidMAC < beforeDroppedMAC+3 {
-		t.Fatalf("P1 #3 regression: forged 0x0A/0x0B/0x0C must increment DroppedInvalidMAC (before=%d after=%d)",
+	if nodeA.Status().DroppedInvalidMAC < beforeDroppedMAC+1 {
+		t.Fatalf("P1 #3 regression: forged 0x0B must increment DroppedInvalidMAC (before=%d after=%d)",
 			beforeDroppedMAC, nodeA.Status().DroppedInvalidMAC)
 	}
-	if nodeA.Status().RelayRxPackets != beforeRx || nodeA.Status().RelayForwardedPkts != beforeFwd {
-		t.Fatalf("P1 #3 regression: forged raw WG packets must NEVER inject or forward")
+	if nodeA.Status().RelayForwardedPkts != beforeFwd {
+		t.Fatalf("P1 #3 regression: forged 0x0B relay packet must NEVER be forwarded")
 	}
-	if modeAfterSpoof != "direct" || !backoffAfterSpoof.IsZero() || !relayAfterSpoof.IsZero() {
-		t.Fatalf("P1 #3 regression: forged raw WG mutated link state: mode=%s backoff=%v relay=%s",
-			modeAfterSpoof, backoffAfterSpoof, relayAfterSpoof.Short())
+	if modeAfterSpoof != "direct" || !backoffAfterSpoof.IsZero() || !relayAfterSpoof.IsZero() || !lastSeenAfterSpoof.Equal(oldLastSeenB) {
+		t.Fatalf("P1 #3 regression: spoofed raw WG mutated peer state: mode=%s backoff=%v relay=%s lastSeenChanged=%v",
+			modeAfterSpoof, backoffAfterSpoof, relayAfterSpoof.Short(), !lastSeenAfterSpoof.Equal(oldLastSeenB))
 	}
 
 	// --- P1 #4: External discovery rejects loopback & private IPs when AllowPrivateDiscovery=false ---

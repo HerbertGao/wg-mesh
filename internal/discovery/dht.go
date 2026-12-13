@@ -40,9 +40,21 @@ var DefaultDHTBootstrap = []string{
 // PeerCallback is invoked whenever a discovery mechanism finds a candidate peer endpoint.
 type PeerCallback func(addr netip.AddrPort, source string)
 
-// InfoHashProvider returns the current primary 20-byte InfoHash and optional previous-window InfoHash
-// (for seamless overlap across time-window rotations).
-type InfoHashProvider func() (cur [20]byte, prev [20]byte)
+// InfoHashWindow describes the active rotating discovery InfoHashes for seamless rollover:
+//   - Primary is always queried and announced.
+//   - Secondary (when HasSecondary is true) is BOTH queried and announced during the symmetric
+//     pre-warm (before boundary) and grace (after boundary) overlap window so the next swarm is
+//     already warm before rollover and clock-skewed nodes never lose discovery.
+//   - Accepted lists all InfoHashes accepted on inbound DHT queries/announces (e.g. prev/cur/next).
+type InfoHashWindow struct {
+	Primary      [20]byte
+	Secondary    [20]byte
+	HasSecondary bool
+	Accepted     [][20]byte
+}
+
+// InfoHashProvider returns the current active InfoHashWindow for rotating discovery.
+type InfoHashProvider func() InfoHashWindow
 
 type dhtNode struct {
 	id   [20]byte
@@ -111,35 +123,42 @@ func NewDHTClient(infoHash [20]byte, announcePort uint16, impliedPort bool, boot
 	return c
 }
 
-// SetInfoHashProvider configures dynamic time-window InfoHash rotation (current + previous window).
+// SetInfoHashProvider configures dynamic time-window InfoHash rotation with pre-warm/grace overlap.
 func (c *DHTClient) SetInfoHashProvider(fn InfoHashProvider) {
 	c.mu.Lock()
 	c.infoHashFn = fn
 	c.mu.Unlock()
 }
 
-func (c *DHTClient) currentInfoHashes() (cur [20]byte, prev [20]byte, hasPrev bool) {
+func (c *DHTClient) currentInfoHashWindow() InfoHashWindow {
 	c.mu.Lock()
 	fn := c.infoHashFn
 	staticIH := c.infoHash
 	c.mu.Unlock()
 	if fn != nil {
-		cur, prev = fn()
-		return cur, prev, prev != cur
+		return fn()
 	}
-	return staticIH, [20]byte{}, false
+	return InfoHashWindow{
+		Primary:  staticIH,
+		Accepted: [][20]byte{staticIH},
+	}
 }
 
 func (c *DHTClient) matchesInfoHash(ih []byte) bool {
 	if len(ih) != 20 {
 		return false
 	}
-	cur, prev, hasPrev := c.currentInfoHashes()
-	if bytes.Equal(ih, cur[:]) {
+	w := c.currentInfoHashWindow()
+	if bytes.Equal(ih, w.Primary[:]) {
 		return true
 	}
-	if hasPrev && bytes.Equal(ih, prev[:]) {
+	if w.HasSecondary && bytes.Equal(ih, w.Secondary[:]) {
 		return true
+	}
+	for _, acc := range w.Accepted {
+		if bytes.Equal(ih, acc[:]) {
+			return true
+		}
 	}
 	return false
 }
@@ -365,7 +384,7 @@ func (c *DHTClient) handleQuery(src *net.UDPAddr, dict map[string]any) {
 		c.mu.Unlock()
 	}
 
-	curIH, _, _ := c.currentInfoHashes()
+	curIH := c.currentInfoHashWindow().Primary
 	q := string(qBytes)
 	switch q {
 	case "ping":
@@ -581,16 +600,17 @@ func (c *DHTClient) sendQuery(ctx context.Context, addr *net.UDPAddr, q string, 
 }
 
 // AnnounceOnce runs an iterative Kademlia get_peers walk toward infoHash and announces to the closest K nodes.
+// During symmetric pre-warm/grace rotation overlap windows, it dual-announces BOTH Primary and Secondary
+// InfoHashes so the upcoming DHT neighborhood is pre-warmed before rollover and lagging peers stay reachable.
 func (c *DHTClient) AnnounceOnce(ctx context.Context) {
-	curIH, prevIH, hasPrev := c.currentInfoHashes()
-	c.announceForHash(ctx, curIH, true)
-	// During window boundary overlap, also query previous window InfoHash (without spamming extra announces)
-	if hasPrev && time.Now().UTC().Hour() < 2 {
-		c.announceForHash(ctx, prevIH, false)
+	w := c.currentInfoHashWindow()
+	c.announceForHash(ctx, w.Primary, true, true)
+	if w.HasSecondary && w.Secondary != w.Primary {
+		c.announceForHash(ctx, w.Secondary, true, false)
 	}
 }
 
-func (c *DHTClient) announceForHash(ctx context.Context, targetIH [20]byte, doAnnounce bool) {
+func (c *DHTClient) announceForHash(ctx context.Context, targetIH [20]byte, doAnnounce bool, updateStats bool) {
 	// 1. Resolve bootstrap addresses if knownNodes is small
 	queried := make(map[netip.AddrPort]bool)
 	candidates := make([]dhtNode, 0, 64)
@@ -715,13 +735,15 @@ func (c *DHTClient) announceForHash(ctx context.Context, targetIH [20]byte, doAn
 	}
 	wg.Wait()
 
-	c.mu.Lock()
-	c.statsAnn = announced
-	c.lastAnnounce = time.Now()
-	knownCnt := len(c.knownNodes)
-	c.mu.Unlock()
-	if announced > 0 || knownCnt > 0 {
-		log.Printf("[dht] info_hash=%x announced=%d/%d known_nodes=%d", targetIH[:6], announced, len(tokenList), knownCnt)
+	if updateStats {
+		c.mu.Lock()
+		c.statsAnn = announced
+		c.lastAnnounce = time.Now()
+		knownCnt := len(c.knownNodes)
+		c.mu.Unlock()
+		if announced > 0 || knownCnt > 0 {
+			log.Printf("[dht] info_hash=%x announced=%d/%d known_nodes=%d", targetIH[:6], announced, len(tokenList), knownCnt)
+		}
 	}
 }
 

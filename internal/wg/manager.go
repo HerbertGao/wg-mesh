@@ -413,7 +413,7 @@ func (m *Manager) ensureInterfaceLocked() error {
 			}
 		}
 	}
-	// Set MTU 1360 (leaves safe headroom for 1-layer WG 32B + 21B authenticated raw relay header + 28B outer IP/UDP = 1441B <= 1450B!)
+	// Set MTU 1360 (16B WG-aligned; leaves safe headroom for 1-layer WG 32B + 17B authenticated 0x0B relay header + 28B outer IP/UDP = 1437B <= 1450B!)
 	_ = exec.Command("ip", "link", "set", "dev", m.iface, "mtu", "1360").Run()
 	if out, err := exec.Command("ip", "link", "set", "up", "dev", m.iface).CombinedOutput(); err != nil {
 		return fmt.Errorf("ip link set up %s: %w (%s)", m.iface, err, strings.TrimSpace(string(out)))

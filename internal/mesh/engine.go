@@ -161,7 +161,7 @@ type peerState struct {
 	lastPQRekeyAttempt time.Time
 	ip                 string
 	hostname           string
-	shortID            uint64
+	shortID            uint32
 	rawWGCap           bool
 	wgPort             uint16
 	remoteCtrlPort     uint16 // peer's self-reported local control UDP port (to detect port-translating NAT)
@@ -239,10 +239,10 @@ type Engine struct {
 	bootSessions       map[uint32]*bootstrapPeerState // strictly isolated Phase 0 state (never touches e.peers)
 	sessionsByIdx      map[uint32]*activeSession
 	peers              map[crypto.Key]*peerState
-	selfShortID        uint64
+	selfShortID        uint32
 	addrToPub          map[string]crypto.Key // active direct ip:ctrl_port -> peer pubkey (cleaned in cleanupExpired)
-	shortIDToPub       map[uint64]crypto.Key // deterministic 64-bit ShortID -> active authenticated peer pubkey
-	shortIDCollided    map[uint64]bool
+	shortIDToPub       map[uint32]crypto.Key // deterministic 32-bit ShortID -> active registered peer pubkey
+	shortIDCollided    map[uint32]bool
 	selfObservedWGEPs  map[crypto.Key]observedWGEPEntry // observerPub -> our own public ip:wg_port with TTL
 	selfObservedWGEP   string
 	selfWGSymmetricNAT bool
@@ -343,8 +343,8 @@ func NewEngine(cfg Config) (*Engine, error) {
 		peers:              make(map[crypto.Key]*peerState),
 		selfShortID:        crypto.ComputeShortID(wgMgr.PublicKey()),
 		addrToPub:          make(map[string]crypto.Key),
-		shortIDToPub:       make(map[uint64]crypto.Key),
-		shortIDCollided:    make(map[uint64]bool),
+		shortIDToPub:       make(map[uint32]crypto.Key),
+		shortIDCollided:    make(map[uint32]bool),
 		selfObservedWGEPs:  make(map[crypto.Key]observedWGEPEntry),
 		wgStatsCache:       make(map[string]wg.PeerRuntimeStats),
 		candidates:         make(map[string]time.Time),
@@ -425,10 +425,23 @@ func (e *Engine) InfoHash() [20]byte {
 func (e *Engine) activeInfoHashProvider() discovery.InfoHashProvider {
 	if e.cfg.StaticInfoHash {
 		ih := e.netKeys.InfoHash
-		return func() ([20]byte, [20]byte) { return ih, ih }
+		return func() discovery.InfoHashWindow {
+			return discovery.InfoHashWindow{
+				Primary:  ih,
+				Accepted: [][20]byte{ih},
+			}
+		}
 	}
-	return func() ([20]byte, [20]byte) {
-		return e.netKeys.RotatingInfoHash(time.Now(), crypto.DefaultInfoHashRotationWindow)
+	return func() discovery.InfoHashWindow {
+		now := time.Now()
+		pri, sec, hasSec := e.netKeys.ActiveInfoHashes(now, crypto.DefaultInfoHashRotationWindow, crypto.DefaultInfoHashOverlapWindow)
+		acc := e.netKeys.AcceptedInfoHashes(now, crypto.DefaultInfoHashRotationWindow)
+		return discovery.InfoHashWindow{
+			Primary:      pri,
+			Secondary:    sec,
+			HasSecondary: hasSec,
+			Accepted:     acc[:],
+		}
 	}
 }
 func (e *Engine) LocalIP() netip.Addr {
@@ -1118,9 +1131,10 @@ func isValidWireGuardPacket(wgPkt []byte) bool {
 	}
 }
 
-// handleRawDirectWG processes an authenticated single-layer WireGuard packet multiplexed on :51821:
-//   [1B 0x0A][4B recvIdx LE][8B BLAKE2s-64 MAC][raw WG packet] (+13B, ZERO double encryption).
-// Security invariant: NEVER mutates ps.linkMode, directWGFailedUntil, activeRelay, or wgMgr endpoints!
+// handleRawDirectWG processes a single-layer WireGuard packet multiplexed on :51821:
+//   [1B 0x0A][raw WG packet] (+1B, ZERO double encryption).
+// Inner WireGuard performs full ChaCha20-Poly1305 AEAD verification in kernel.
+// Security invariant: NEVER mutates ps.linkMode, directWGFailedUntil, activeRelay, lastSeen, or wgMgr endpoints!
 func (e *Engine) handleRawDirectWG(src *net.UDPAddr, pkt []byte) {
 	if src == nil || len(pkt) < crypto.RawDirectWGHdrSize+32 {
 		return
@@ -1129,53 +1143,41 @@ func (e *Engine) handleRawDirectWG(src *net.UDPAddr, pkt []byte) {
 	if !isValidWireGuardPacket(wgPkt) {
 		return
 	}
-	recvIdx := binary.LittleEndian.Uint32(pkt[1:5])
 
 	e.mu.Lock()
-	as, ok := e.sessionsByIdx[recvIdx]
-	var sess *crypto.TransportSession
-	var isDirect bool
-	if ok && as != nil && as.sess != nil {
-		sess = as.sess
-		isDirect = as.isDirect
+	fromPub, ok := e.addrToPub[src.String()]
+	var directActive bool
+	if ok {
+		if ps, exists := e.peers[fromPub]; exists && ps.directSession != nil &&
+			ps.directSession.sess != nil && !ps.directSession.sess.IsExpired() {
+			directActive = true
+		}
 	}
 	e.mu.Unlock()
-	if !ok || sess == nil || sess.IsBootstrap || !isDirect {
-		e.droppedInvalidMAC.Add(1)
+	if !ok || !directActive {
 		return
 	}
-	if !sess.VerifyRawWGMAC(pkt[:5], wgPkt, pkt[5:crypto.RawDirectWGHdrSize]) {
-		e.droppedInvalidMAC.Add(1)
-		return
-	}
-	fromPub := sess.RemotePub
 	if _, regOK := e.reg.GetByPubKey(fromPub.Base64()); !regOK {
 		return
 	}
-	e.mu.Lock()
-	as.lastUsed = time.Now()
-	if ps, ok := e.peers[fromPub]; ok {
-		ps.lastSeen = time.Now()
-	}
-	e.mu.Unlock()
 
 	_ = e.relays.InjectFromRelay(fromPub, wgPkt)
 }
 
-// handleRawRelayFwd forwards an authenticated single-layer WireGuard datagram (0x0B -> 0x0C, +21B header,
+// handleRawRelayFwd forwards an authenticated single-layer WireGuard datagram (0x0B -> 0x0C,
 // ZERO payload decryption/re-encryption) strictly between two PQ-authenticated direct peers!
-// Inbound wire format:  [1B 0x0B][4B relayRecvIdx LE][8B destShortID LE][8B MAC][raw WG packet]
-// Outbound wire format: [1B 0x0C][4B destRecvIdx LE][8B srcShortID LE][8B MAC][raw WG packet]
+// Inbound wire format:  [1B 0x0B][4B relayRecvIdx LE][4B destShortID LE][8B MAC][raw WG packet] (+17B, authenticated!)
+// Outbound wire format: [1B 0x0C][4B srcShortID LE][raw WG packet] (+5B, zero-copy slice from pkt[12:]!)
 func (e *Engine) handleRawRelayFwd(src *net.UDPAddr, pkt []byte) {
-	if !e.cfg.AllowRelay || src == nil || len(pkt) < crypto.RawRelayWGHdrSize+32 {
+	if !e.cfg.AllowRelay || src == nil || len(pkt) < crypto.RawRelayFwdHdrSize+32 {
 		return
 	}
-	wgPkt := pkt[crypto.RawRelayWGHdrSize:]
+	wgPkt := pkt[crypto.RawRelayFwdHdrSize:]
 	if !isValidWireGuardPacket(wgPkt) {
 		return
 	}
 	recvIdx := binary.LittleEndian.Uint32(pkt[1:5])
-	destShortID := binary.LittleEndian.Uint64(pkt[5:13])
+	destShortID := binary.LittleEndian.Uint32(pkt[5:9])
 
 	e.mu.Lock()
 	fromAS, okAS := e.sessionsByIdx[recvIdx]
@@ -1187,8 +1189,9 @@ func (e *Engine) handleRawRelayFwd(src *net.UDPAddr, pkt []byte) {
 	fromSess := fromAS.sess
 	e.mu.Unlock()
 
-	// Strictly verify hop-1 per-session keyed BLAKE2s MAC BEFORE any relay lookup or forwarding!
-	if !fromSess.VerifyRawWGMAC(pkt[:13], wgPkt, pkt[13:crypto.RawRelayWGHdrSize]) {
+	// Strictly verify hop-1 per-session keyed BLAKE2s MAC BEFORE any relay lookup or forwarding
+	// so unauthenticated spoofed UDP packets can NEVER abuse the relay as a reflector/forwarder!
+	if !fromSess.VerifyRawWGMAC(pkt[:9], wgPkt, pkt[9:crypto.RawRelayFwdHdrSize]) {
 		e.droppedInvalidMAC.Add(1)
 		return
 	}
@@ -1216,7 +1219,6 @@ func (e *Engine) handleRawRelayFwd(src *net.UDPAddr, pkt []byte) {
 		e.mu.Unlock()
 		return
 	}
-	destSess := destPS.directSession.sess
 	destAddr := destPS.directSession.remoteAddr
 	fromShortID := fromPS.shortID
 	e.mu.Unlock()
@@ -1224,66 +1226,51 @@ func (e *Engine) handleRawRelayFwd(src *net.UDPAddr, pkt []byte) {
 	if fromShortID == 0 || e.udpConn == nil {
 		return
 	}
-	// Rewrite 21B header in-place: 0x0B(destShortID) -> 0x0C(srcShortID) with hop-2 per-session MAC (zero payload crypto!).
-	pkt[0] = crypto.PacketRawRelayDlv
-	binary.LittleEndian.PutUint32(pkt[1:5], destSess.RemoteIndex)
-	binary.LittleEndian.PutUint64(pkt[5:13], fromShortID)
-	mac, okMAC := destSess.SignRawWGMAC(pkt[:13], wgPkt)
-	if !okMAC {
-		return
-	}
-	copy(pkt[13:crypto.RawRelayWGHdrSize], mac[:])
-	if _, err := e.udpConn.WriteToUDP(pkt, destAddr); err == nil {
+	// Zero-copy, zero-allocation in-place rewrite of the 5 bytes directly preceding wgPkt (pkt[12:17]):
+	//   pkt[12:] = [1B 0x0C][4B fromShortID LE][raw WG packet] (+5B, ZERO hop-2 crypto!).
+	const outOff = crypto.RawRelayFwdHdrSize - crypto.RawRelayDlvHdrSize // 17 - 5 = 12
+	pkt[outOff] = crypto.PacketRawRelayDlv
+	binary.LittleEndian.PutUint32(pkt[outOff+1:crypto.RawRelayFwdHdrSize], fromShortID)
+	if _, err := e.udpConn.WriteToUDP(pkt[outOff:], destAddr); err == nil {
 		e.relayForwarded.Add(1)
 	}
 }
 
-// handleRawRelayDlv delivers an authenticated single-layer relayed WireGuard datagram (0x0C, +21B header)
-// received from a PQ-authenticated relay peer directly into local kernel WireGuard.
-// Security invariant: NEVER mutates ps.relayCandidates or ps.activeRelay!
+// handleRawRelayDlv delivers a single-layer relayed WireGuard datagram (0x0C, +5B header)
+// received from a PQ-authenticated relay peer directly into local kernel WireGuard (which verifies WG AEAD).
+// Security invariant: NEVER mutates ps.relayCandidates, ps.activeRelay, or ps.lastSeen!
 func (e *Engine) handleRawRelayDlv(src *net.UDPAddr, pkt []byte) {
-	if src == nil || len(pkt) < crypto.RawRelayWGHdrSize+32 {
+	if src == nil || len(pkt) < crypto.RawRelayDlvHdrSize+32 {
 		return
 	}
-	wgPkt := pkt[crypto.RawRelayWGHdrSize:]
+	wgPkt := pkt[crypto.RawRelayDlvHdrSize:]
 	if !isValidWireGuardPacket(wgPkt) {
 		return
 	}
-	recvIdx := binary.LittleEndian.Uint32(pkt[1:5])
-	srcShortID := binary.LittleEndian.Uint64(pkt[5:13])
+	srcShortID := binary.LittleEndian.Uint32(pkt[1:crypto.RawRelayDlvHdrSize])
 
 	e.mu.Lock()
-	relayAS, okRelay := e.sessionsByIdx[recvIdx]
-	if !okRelay || relayAS == nil || relayAS.sess == nil || relayAS.sess.IsBootstrap || !relayAS.isDirect {
-		e.mu.Unlock()
-		e.droppedInvalidMAC.Add(1)
-		return
+	relayPub, okRelay := e.addrToPub[src.String()]
+	var relayActive bool
+	if okRelay {
+		if rps, exists := e.peers[relayPub]; exists && rps.directSession != nil &&
+			rps.directSession.sess != nil && !rps.directSession.sess.IsExpired() {
+			relayActive = true
+		}
 	}
-	relaySess := relayAS.sess
-	if e.shortIDCollided[srcShortID] {
+	if !okRelay || !relayActive || e.shortIDCollided[srcShortID] {
 		e.mu.Unlock()
 		return
 	}
 	origSrcPub, okOrig := e.shortIDToPub[srcShortID]
 	e.mu.Unlock()
 
-	if !relaySess.VerifyRawWGMAC(pkt[:13], wgPkt, pkt[13:crypto.RawRelayWGHdrSize]) {
-		e.droppedInvalidMAC.Add(1)
-		return
-	}
 	if !okOrig || origSrcPub == e.wgMgr.PublicKey() {
 		return
 	}
 	if _, ok := e.reg.GetByPubKey(origSrcPub.Base64()); !ok {
 		return
 	}
-
-	e.mu.Lock()
-	relayAS.lastUsed = time.Now()
-	if ps, ok := e.peers[origSrcPub]; ok {
-		ps.lastSeen = time.Now()
-	}
-	e.mu.Unlock()
 
 	_ = e.relays.InjectFromRelay(origSrcPub, wgPkt)
 }
@@ -2704,17 +2691,16 @@ func (e *Engine) sendRawFrameToPeer(peerPub crypto.Key, frame []byte, directOnly
 }
 
 // onLocalWGToRelay is called by RelayProxyManager whenever local kernel WireGuard sends a packet
-// to 127.0.0.1:<proxyPortForPeer>. Depending on linkMode, it sends authenticated single-layer
-// (zero double encryption!) raw WireGuard packets over :51821 ("direct-nat": 0x0A +13B) or via
-// the selected relay ("relay": 0x0B +21B with 64-bit ShortID + 8B keyed BLAKE2s MAC).
+// to 127.0.0.1:<proxyPortForPeer>. Depending on linkMode, it sends single-layer (zero double encryption!)
+// raw WireGuard packets over :51821 ("direct-nat": 0x0A +1B) or via the selected relay ("relay":
+// 0x0B +17B with 32-bit ShortID + 8B keyed BLAKE2s-64 MAC preventing unauthenticated relay reflection).
 func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 	e.mu.Lock()
 	ps, ok := e.peers[destPub]
 	var mode string
 	var relayPub crypto.Key
 	var destRawCap bool
-	var destShortID uint64
-	var destDirectSess *crypto.TransportSession
+	var destShortID uint32
 	var destDirectAddr *net.UDPAddr
 	var destShortCollided bool
 	if ok {
@@ -2724,7 +2710,6 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 		destShortID = ps.shortID
 		destShortCollided = e.shortIDCollided[destShortID]
 		if ps.directSession != nil {
-			destDirectSess = ps.directSession.sess
 			destDirectAddr = ps.directSession.remoteAddr
 		}
 	}
@@ -2737,17 +2722,13 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 	}
 
 	if mode == "direct-nat" {
-		if destRawCap && destDirectSess != nil && destDirectAddr != nil && udpConn != nil && isValidWireGuardPacket(wgPacket) {
-			// Authenticated single-layer direct-nat: [0x0A][4B recvIdx][8B MAC][raw WG packet] (+13B, ZERO double encryption!)
+		if destRawCap && destDirectAddr != nil && udpConn != nil && isValidWireGuardPacket(wgPacket) {
+			// Single-layer direct-nat: [1B 0x0A][raw WG packet] (+1B, ZERO double encryption!)
 			raw := make([]byte, crypto.RawDirectWGHdrSize+len(wgPacket))
 			raw[0] = crypto.PacketRawDirectWG
-			binary.LittleEndian.PutUint32(raw[1:5], destDirectSess.RemoteIndex)
-			if mac, okMAC := destDirectSess.SignRawWGMAC(raw[:5], wgPacket); okMAC {
-				copy(raw[5:crypto.RawDirectWGHdrSize], mac[:])
-				copy(raw[crypto.RawDirectWGHdrSize:], wgPacket)
-				if _, err := udpConn.WriteToUDP(raw, destDirectAddr); err == nil {
-					return
-				}
+			copy(raw[crypto.RawDirectWGHdrSize:], wgPacket)
+			if _, err := udpConn.WriteToUDP(raw, destDirectAddr); err == nil {
+				return
 			}
 		}
 		frame := make([]byte, 1+len(wgPacket))
@@ -2765,7 +2746,7 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 		return
 	}
 
-	// Authenticated single-layer relay fast path: [0x0B][4B relayRecvIdx][8B destShortID][8B MAC][raw WG packet] (+21B)
+	// Authenticated single-layer relay fast path: [0x0B][4B relayRecvIdx][4B destShortID][8B MAC][raw WG packet] (+17B)
 	if destRawCap && destShortID != 0 && !destShortCollided && udpConn != nil && isValidWireGuardPacket(wgPacket) {
 		e.mu.Lock()
 		rps := e.peers[relayPub]
@@ -2779,13 +2760,13 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 		}
 		e.mu.Unlock()
 		if relayRawCap && relaySess != nil && relayAddr != nil {
-			raw := make([]byte, crypto.RawRelayWGHdrSize+len(wgPacket))
+			raw := make([]byte, crypto.RawRelayFwdHdrSize+len(wgPacket))
 			raw[0] = crypto.PacketRawRelayFwd
 			binary.LittleEndian.PutUint32(raw[1:5], relaySess.RemoteIndex)
-			binary.LittleEndian.PutUint64(raw[5:13], destShortID)
-			if mac, okMAC := relaySess.SignRawWGMAC(raw[:13], wgPacket); okMAC {
-				copy(raw[13:crypto.RawRelayWGHdrSize], mac[:])
-				copy(raw[crypto.RawRelayWGHdrSize:], wgPacket)
+			binary.LittleEndian.PutUint32(raw[5:9], destShortID)
+			if mac, okMAC := relaySess.SignRawWGMAC(raw[:9], wgPacket); okMAC {
+				copy(raw[9:crypto.RawRelayFwdHdrSize], mac[:])
+				copy(raw[crypto.RawRelayFwdHdrSize:], wgPacket)
 				if _, err := udpConn.WriteToUDP(raw, relayAddr); err == nil {
 					return
 				}

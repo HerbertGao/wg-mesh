@@ -10,7 +10,7 @@ Every node joins the mesh with only one shared 256-bit pre-shared key (`PSK`):
 2. Discovers peers without any central coordinator via **BitTorrent Mainline DHT (BEP 5)**, **BitTorrent Trackers (UDP BEP 15 + HTTPS BEP 3)** with a daily rotating `info_hash`, **authenticated Gossip Peer Exchange**, and **LAN-first local discovery**.
 3. Automatically selects the smallest free IPv4 address in the subnet (or uses `--ip`) and enforces a **First-Come, First-Served (FCFS)** immutable IP-to-public-key registry (`ip-registry.json`).
 4. Authenticates every peer using a **1-RTT, single-MTU hybrid post-quantum handshake** (Classic McEliece-348864f + `sntrup761` + static & ephemeral X25519) and periodically rotates per-pair post-quantum WireGuard `PresharedKey` values directly into kernel WireGuard via `wg syncconf <iface> /dev/stdin` (never writing ephemeral keys to disk).
-5. Maintains **strictly single-layer data-plane encryption** with per-session keyed `BLAKE2s-64` packet authentication across all fallback transport paths: native kernel WireGuard (`direct` LAN/WAN/Public-to-NAT Roaming/Cone-NAT hole punching), authenticated raw `direct-nat` (`0x0A`, `+13 B`), and authenticated single-layer raw `relay` (`0x0B -> 0x0C`, `+21 B`).
+5. Maintains **strictly single-layer data-plane encryption** with minimal overhead and authenticated relay ingress across all fallback transport paths: native kernel WireGuard (`direct` `+0 B`), raw `direct-nat` (`0x0A`, `+1 B`), and zero-double-crypto raw `relay` (`0x0B` `+17 B` MAC-authenticated ingress -> `0x0C` `+5 B` zero-copy egress).
 
 ---
 
@@ -22,7 +22,7 @@ The master PSK is a 256-bit `crypto/rand` secret. Using keyed `BLAKE2s-256(key=P
 
 | Derived Material | Domain Tag | Size | Purpose |
 |---|---|---|---|
-| `InfoHashKey` / `RotatingInfoHash` | `wg-mesh-v2:bt-infohash-rot:<subnet>` + UTC day epoch (`24h`) | 20 B | Daily rotating 160-bit hash announced/queried on DHT & Trackers with previous-epoch boundary overlap (opt-out via `--static-infohash`) |
+| `InfoHashKey` / `ActiveInfoHashes` | `wg-mesh-v2:bt-infohash-rot:<subnet>` + UTC day epoch (`24h`, ±`2h` overlap) | 20 B | Daily rotating 160-bit hash with symmetric 2h pre-warm (`22:00-24:00 UTC`) + 2h grace (`00:00-02:00 UTC`) dual-announce overlap and `[prev, cur, next]` inbound matching (opt-out via `--static-infohash`) |
 | `MAC1Key` | `wg-mesh-v1:mac1-key:<subnet>` | 32 B | Constant-time 16-byte `MAC1` packet authentication before expensive KEM/DH work |
 | `NoisePSK` | `wg-mesh-v1:noise-psk:<subnet>` | 32 B | Mixed into control-plane handshake chaining key and transcript hash |
 | `WGPresharedKey` | `wg-mesh-v1:wg-data-psk:<subnet>` | 32 B | Baseline fallback WireGuard PSK before per-pair PQ PSK is rotated in |
@@ -71,8 +71,8 @@ All control, discovery, and fallback data-plane framing shares a single UDP port
 | `0x04` | Encrypted control-plane transport frames (register, ping/pong, gossip, hole-punch, link-hint, PK sync) |
 | `0x05` – `0x06` | PQ Phase 0 isolated bootstrap handshake (PSK + ephemeral `sntrup761` + ephemeral & static `X25519`) |
 | `0x07` – `0x09` | PQ Phase 1 1-RTT single-MTU hybrid handshake & cache-miss hint |
-| `0x0A` | **Authenticated single-layer raw `direct-nat` WireGuard** (`+13 B`: `[1B][4B RecvIdx][8B BLAKE2s-64 MAC]`, zero double encryption) |
-| `0x0B` / `0x0C` | **Authenticated single-layer raw `relay` WireGuard** (`+21 B`: `[1B][4B RecvIdx][8B ShortID][8B BLAKE2s-64 MAC]`, zero double encryption) |
+| `0x0A` | **Single-layer raw `direct-nat` WireGuard** (`+1 B` header, zero double encryption, zero control-plane state mutation) |
+| `0x0B` / `0x0C` | **Single-layer raw `relay` WireGuard** (`0x0B` `+17 B`: `[1B][4B RecvIdx][4B ShortID][8B BLAKE2s-64 MAC]` -> zero-copy `0x0C` `+5 B`: `[1B][4B ShortID]`) |
 
 ---
 
@@ -93,15 +93,16 @@ All control, discovery, and fallback data-plane framing shares a single UDP port
 
 ## 5. Single-Layer Data Plane, NAT Traversal & Auto Link Switching
 
-`wg-mesh` avoids double encryption on every path while authenticating every fallback datagram with per-session keyed `BLAKE2s-64` MACs:
+`wg-mesh` avoids double encryption on every path while keeping overhead minimal and authenticating relay ingress against UDP reflection:
 
 1. **Native Kernel WireGuard (`direct`, 0 B overhead)**:
    - Used for LAN-to-LAN, public-to-public, **public-to-NAT passive roaming** (public node omits unreachable `<nat_ip>:51820` in `wireguard.conf` and lets kernel WireGuard roam to the NAT's real source port), and **Cone-NAT-to-Cone-NAT `:51820` hole punching** (public peers report each peer's observed `:51820` external mapping with TTL decay; multiple observers classify Cone vs Symmetric NAT automatically).
-2. **Authenticated Raw Control-Port Multiplexed WireGuard (`direct-nat`, +13 B overhead, 0 double crypto)**:
-   - When `:51820` cannot traverse a strict/symmetric NAT directly but `:51821` is already punched, kernel WireGuard traffic is bridged via a per-peer loopback socket (`127.0.0.1:<port>`, strictly enforcing `src.IP.IsLoopback() && src.Port == localWGPort`) as `0x0A || recvIdx[4] || mac[8] || <raw WG datagram>`.
-   - `0x0A` reception strictly validates session `ReceiverIndex` and `BLAKE2s-64` MAC and **never mutates** link-switching control state; peer mode transitions are signaled exclusively via authenticated `MsgLinkHint` inside encrypted `0x04` control frames.
-3. **Authenticated Raw Zero-Double-Crypto Relay (`relay`, +21 B overhead, 0 double crypto)**:
-   - When two peers behind symmetric NATs cannot connect directly, they forward opaque end-to-end encrypted WireGuard datagrams through the lowest-RTT healthy relay peer via `0x0B || relayRecvIdx[4] || dstShortID[8] || mac_A_R[8] || <raw WG>` -> relay verifies `mac_A_R` under `session(A, R)`, looks up registered peer `B` by 64-bit `ShortID`, re-authenticates with `mac_R_B` under `session(R, B)`, and forwards `0x0C || peerRecvIdx[4] || srcShortID[8] || mac_R_B[8] || <raw WG>` with zero payload decryption/re-encryption.
-   - MTU `1360`: `1360 + 32 (WG payload overhead) + 21 (authenticated raw relay) + 28 (outer IP/UDP) = 1441 B <= 1450/1492 B` (PPPoE/cellular safe, zero fragmentation).
+2. **Raw Control-Port Multiplexed WireGuard (`direct-nat`, +1 B overhead, 0 double crypto)**:
+   - When `:51820` cannot traverse a strict/symmetric NAT directly but `:51821` is already punched, kernel WireGuard traffic is bridged via a per-peer loopback socket (`127.0.0.1:<port>`, strictly enforcing `src.IP.IsLoopback() && src.Port == localWGPort`) as `0x0A || <raw WG datagram>`.
+   - `0x0A` reception requires an active direct peer session in `addrToPub` and **never mutates** link-switching control state or `lastSeen` (inner kernel WireGuard performs full AEAD authentication); peer mode transitions are signaled exclusively via authenticated `MsgLinkHint` inside encrypted `0x04` control frames.
+3. **Authenticated-Ingress Raw Relay (`relay`, +17 B ingress / +5 B egress, 0 double crypto)**:
+   - When two peers behind symmetric NATs cannot connect directly, they forward opaque end-to-end encrypted WireGuard datagrams through the lowest-RTT healthy relay peer via `0x0B || relayRecvIdx[4] || dstShortID[4] || mac_A_R[8] || <raw WG>`.
+   - The relay verifies `mac_A_R` under `session(A, R)` (preventing unauthenticated UDP reflection/forwarding), looks up registered peer `B` by 32-bit `ShortID`, rewrites `pkt[12:17]` in-place (`zero-copy`, `zero hop-2 crypto`) to `0x0C || srcShortID[4] || <raw WG>`, and sends `pkt[12:]` (`+5 B`) to `B`. On receipt, `B` verifies the relay's active session in `addrToPub`, never mutates control state, and injects the payload into kernel WireGuard for full AEAD verification.
+   - MTU `1360` (16B WG-aligned): `1360 + 32 (WG) + 17 (0x0B) + 28 (outer IP/UDP) = 1437 B <= 1450/1492 B` (PPPoE/cellular safe, zero fragmentation).
 4. **Adaptive Hysteresis Link Switching**:
    - Periodic encrypted control probes (`--probe-interval`, default `4s`) measure direct EWMA RTT, verify kernel `wg show <iface> dump` handshake freshness, prefer public non-NAT relays over NAT relays, immediately fail over from dead relays, and use strict 1-hop rate-limited hole-punch signaling (`HolePunchRelayReq` / `HolePunchForwarded`) to recover back to direct paths without packet storms or flapping.

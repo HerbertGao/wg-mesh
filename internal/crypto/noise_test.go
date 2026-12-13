@@ -29,16 +29,40 @@ func TestDeriveNetworkKeysDomainSeparationAndRotatingInfoHash(t *testing.T) {
 		t.Fatalf("different subnets should produce different info_hash")
 	}
 
-	// Rotating InfoHash changes cleanly across epochs and overlaps prev/cur smoothly
-	tDay1 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
-	tDay2 := tDay1.Add(24 * time.Hour)
-	cur1, prev1 := d1.RotatingInfoHash(tDay1, DefaultInfoHashRotationWindow)
-	cur2, prev2 := d1.RotatingInfoHash(tDay2, DefaultInfoHashRotationWindow)
+	// Rotating InfoHash changes cleanly across epochs and overlaps pre-warm/grace smoothly
+	tDay1Mid := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	tDay1PreWarm := time.Date(2026, 12, 13, 23, 30, 0, 0, time.UTC)
+	tDay2Grace := time.Date(2026, 12, 14, 0, 30, 0, 0, time.UTC)
+	tDay2Mid := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+	cur1, prev1 := d1.RotatingInfoHash(tDay1Mid, DefaultInfoHashRotationWindow)
+	cur2, prev2 := d1.RotatingInfoHash(tDay2Mid, DefaultInfoHashRotationWindow)
 	if cur1 == prev1 || cur1 == cur2 || cur1 == d1.InfoHash {
 		t.Fatalf("rotating info_hash must differ across epochs and from static info_hash")
 	}
 	if prev2 != cur1 {
 		t.Fatalf("next epoch prev must match current epoch for seamless boundary transition")
+	}
+
+	// Steady mid-day: single hash only (no secondary)
+	pMid, _, hasMid := d1.ActiveInfoHashes(tDay1Mid, DefaultInfoHashRotationWindow, DefaultInfoHashOverlapWindow)
+	if pMid != cur1 || hasMid {
+		t.Fatalf("expected steady mid-day to announce single InfoHash only, got hasSecondary=%v", hasMid)
+	}
+	// Pre-warm phase (23:30 UTC): primary=Day1, secondary=Day2 (pre-warms next day 2h early!)
+	pPre, sPre, hasPre := d1.ActiveInfoHashes(tDay1PreWarm, DefaultInfoHashRotationWindow, DefaultInfoHashOverlapWindow)
+	if pPre != cur1 || sPre != cur2 || !hasPre {
+		t.Fatalf("expected pre-warm (23:30 UTC) to dual-announce (Day1, Day2), got has=%v", hasPre)
+	}
+	// Grace phase (00:30 UTC): primary=Day2, secondary=Day1 (keeps Day1 reachable for lagging nodes!)
+	pGrace, sGrace, hasGrace := d1.ActiveInfoHashes(tDay2Grace, DefaultInfoHashRotationWindow, DefaultInfoHashOverlapWindow)
+	if pGrace != cur2 || sGrace != cur1 || !hasGrace {
+		t.Fatalf("expected grace (00:30 UTC) to dual-announce (Day2, Day1), got has=%v", hasGrace)
+	}
+	// AcceptedInfoHashes always covers [prev, cur, next]
+	acc := d1.AcceptedInfoHashes(tDay1Mid, DefaultInfoHashRotationWindow)
+	if acc[0] != prev1 || acc[1] != cur1 || acc[2] != cur2 {
+		t.Fatalf("AcceptedInfoHashes must cover [prev, cur, next]")
 	}
 }
 
