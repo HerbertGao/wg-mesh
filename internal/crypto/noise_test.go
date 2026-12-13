@@ -117,7 +117,7 @@ func TestReplayWindow2048_OutOfOrderHighThroughput(t *testing.T) {
 	}
 }
 
-func TestSessionHardExpiryNonceCeilingRawMACAndMonotonicTAI64N(t *testing.T) {
+func TestSessionHardExpiryNonceCeilingAndMonotonicTAI64N(t *testing.T) {
 	k1, _ := GeneratePSK()
 	k2, _ := GeneratePSK()
 	var remotePub Key
@@ -130,30 +130,7 @@ func TestSessionHardExpiryNonceCeilingRawMACAndMonotonicTAI64N(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. RawWGMAC authenticates outer header + WG payload and rejects any tampering
-	hdr := []byte{PacketRawDirectWG, 20, 0, 0, 0}
-	wgPayload := make([]byte, 48)
-	wgPayload[0] = 4
-	copy(wgPayload[16:], []byte("test-wg-payload-for-raw-mac-ok!"))
-	mac, ok := sessA.SignRawWGMAC(hdr, wgPayload)
-	if !ok {
-		t.Fatalf("expected SignRawWGMAC to succeed on live session")
-	}
-	if !sessB.VerifyRawWGMAC(hdr, wgPayload, mac[:]) {
-		t.Fatalf("expected VerifyRawWGMAC to succeed with matching session key")
-	}
-	badPayload := append([]byte(nil), wgPayload...)
-	badPayload[20] ^= 0xFF
-	if sessB.VerifyRawWGMAC(hdr, badPayload, mac[:]) {
-		t.Fatalf("expected tampered WG payload to fail RawWGMAC")
-	}
-	badMAC := mac
-	badMAC[0] ^= 0x01
-	if sessB.VerifyRawWGMAC(hdr, wgPayload, badMAC[:]) {
-		t.Fatalf("expected tampered MAC to fail RawWGMAC")
-	}
-
-	// 2. Hard session lifetime (REJECT_AFTER_TIME)
+	// 1. Hard session lifetime (REJECT_AFTER_TIME)
 	validPkt := sessA.Encrypt([]byte("before-expiry"))
 	sessA.CreatedAt = time.Now().Add(-20 * time.Minute)
 	sessB.CreatedAt = time.Now().Add(-20 * time.Minute)
@@ -166,18 +143,15 @@ func TestSessionHardExpiryNonceCeilingRawMACAndMonotonicTAI64N(t *testing.T) {
 	if _, err := sessB.Decrypt(validPkt); err != ErrSessionExpired {
 		t.Fatalf("expected ErrSessionExpired on aged session Decrypt, got %v", err)
 	}
-	if sessB.VerifyRawWGMAC(hdr, wgPayload, mac[:]) {
-		t.Fatalf("expired session must reject RawWGMAC")
-	}
 
-	// 3. Nonce ceiling (RejectAfterMessages = 2^60)
+	// 2. Nonce ceiling (RejectAfterMessages = 2^60)
 	sessC, _ := newTransportSession(30, 40, remotePub, k1, k2)
 	sessC.sendNonce = RejectAfterMessages
 	if !sessC.IsExpired() || sessC.Encrypt([]byte("overflow")) != nil {
 		t.Fatalf("session at RejectAfterMessages must refuse Encrypt")
 	}
 
-	// 4. TAI64N skew validation and strict local monotonicity
+	// 3. TAI64N skew validation and strict local monotonicity
 	oldTS := TAI64N(time.Now().Add(-5 * time.Minute))
 	if err := ValidateTimestamp(oldTS, time.Now()); err == nil {
 		t.Fatalf("expected old TAI64N timestamp to fail validation")

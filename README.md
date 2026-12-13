@@ -16,10 +16,10 @@ Deploy on any number of Linux servers, routers, edge devices, or NAT-ed hosts us
   - Global **BitTorrent Mainline DHT (BEP 5)** + public **UDP/HTTPS Trackers (BEP 15 / BEP 3)** (no default plaintext HTTP trackers, generic client headers) using a **daily rotating** one-way `info_hash` derived from the PSK with a **symmetric ±2h Pre-Warm + Grace dual-announce overlap** (pre-warms the next day's DHT/Tracker 2 hours before `00:00 UTC` and drains the previous day for 2 hours after, tolerating clock skew with zero disconnect; `--static-infohash` available if needed).
   - Authenticated **Gossip Peer Exchange** (auto-batched below MTU, strict IPv4 endpoint validation) and optional `--bootstrap` seed endpoints.
   - **LAN-First Peering**: Automatically detects same-LAN peers on physical RFC1918 interfaces and upgrades to direct LAN WireGuard without WAN hairpins.
-- **Strictly Single-Layer Data Plane (Zero Double Encryption, Minimal Overhead) & NAT Traversal**:
+- **Strictly Single-Layer Data Plane (Zero Double Encryption, Zero Extra Data-Plane MAC Overhead) & NAT Traversal**:
   - **Native Kernel WireGuard (`direct`, `+0 B`)**: LAN-to-LAN, public-to-public, public-to-NAT passive roaming, and automatic Cone-NAT `:51820` hole punching.
   - **Raw Control-Port Multiplex (`direct-nat`, `+1 B`)**: When `:51820` is blocked by NAT, bridges raw WireGuard packets over `:51821` with `+1 B` framing (inner WG AEAD authenticates payload; zero data-plane control state mutation — mode switches occur strictly via encrypted `MsgLinkHint`; strict loopback source-port binding).
-  - **Authenticated Zero-Double-Crypto Auto-Relay (`relay`, `+17 B` ingress / `+5 B` egress)**: Client-to-relay `0x0B` carries `4B ReceiverIndex + 4B 32-bit ShortID + 8B keyed BLAKE2s-64 MAC` to block unauthenticated UDP reflection/forwarding; relay slices in-place to `+5 B` `0x0C` (`[0x0C][4B ShortID]`) with zero hop-2 crypto (MTU `1360`, single-MTU `<= 1437 B`).
+  - **Zero-Crypto Circuit-Authenticated Auto-Relay (`relay`, `+5 B` ingress & egress)**: Uses an explicit encrypted relay circuit state machine (`MsgRelayCircuitOpen`/`Ack`/`Bind`) assigning secret, 120s-rotated random 32-bit `CircuitID`s + strict source `IP:Port` binding + burst-miss auto-rotation (eliminates off-path UDP reflection and static ShortID collisions with zero per-packet MAC overhead and in-place 5-byte rewrite; MTU `1376`, single-MTU `<= 1441 B`).
 
 ## Architecture Overview
 

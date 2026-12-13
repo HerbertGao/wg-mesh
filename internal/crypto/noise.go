@@ -10,7 +10,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/crypto/blake2s"
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
@@ -18,10 +17,9 @@ const (
 	// Wire packet type for authenticated control-plane transport frames (0x04; disjoint from 'd'=0x64 DHT).
 	PacketTransportData byte = 0x04
 
-	MAC1Size     = 16
-	TAI64NSize   = 12
-	AEADTagSize  = 16
-	RawWGMACSize = 8
+	MAC1Size    = 16
+	TAI64NSize  = 12
+	AEADTagSize = 16
 
 	// MaxHandshakeSkew is the maximum acceptable clock drift for TAI64N timestamps (±120s = 4m window).
 	MaxHandshakeSkew = 120 * time.Second
@@ -130,25 +128,14 @@ func makeNonce(n uint64) [chacha20poly1305.NonceSize]byte {
 	return nonce
 }
 
-func deriveRawMACKey(transportKey Key) Key {
-	h, _ := blake2s.New256(transportKey[:])
-	h.Write([]byte("wg-mesh-raw-wg-mac-v1"))
-	var out Key
-	copy(out[:], h.Sum(nil))
-	return out
-}
-
 // TransportSession provides authenticated ChaCha20-Poly1305 encryption with a 2048-packet
-// RFC 6479 sliding replay window, hard lifetime expiry, nonce ceiling, and per-session
-// keyed BLAKE2s MAC keys for authenticating single-layer raw WireGuard mux/relay frames.
+// RFC 6479 sliding replay window, hard lifetime expiry, and nonce ceiling.
 type TransportSession struct {
 	LocalIndex    uint32
 	RemoteIndex   uint32
 	RemotePub     Key
 	RemotePQKeyID Key  // 32-byte SHA-512 commitment to peer's (WGPub || ClassicMcEliecePK)
 	WGPairPSK     Key  // Per-peer 32-byte PQ-derived WireGuard PresharedKey (set on full PQ handshakes)
-	RawSendKey    Key  // Per-session BLAKE2s key for outbound 0x0A/0x0B/0x0C authentication
-	RawRecvKey    Key  // Per-session BLAKE2s key for inbound 0x0A/0x0B/0x0C authentication
 	IsBootstrap   bool // True for Phase 0 PSK+ephemeral-PQ sessions (restricted strictly to PK sync)
 	IsPQFull      bool // True for Phase 1 1-RTT sntrup761+mceliece348864f+x25519 sessions
 	CreatedAt     time.Time
@@ -176,14 +163,10 @@ func newTransportSession(localIdx, remoteIdx uint32, remotePub, kSend, kRecv Key
 	if err != nil {
 		return nil, err
 	}
-	rawSend := deriveRawMACKey(kSend)
-	rawRecv := deriveRawMACKey(kRecv)
 	return &TransportSession{
 		LocalIndex:  localIdx,
 		RemoteIndex: remoteIdx,
 		RemotePub:   remotePub,
-		RawSendKey:  rawSend,
-		RawRecvKey:  rawRecv,
 		CreatedAt:   time.Now(),
 		sendAEAD:    sendAEAD,
 		recvAEAD:    recvAEAD,
@@ -313,22 +296,4 @@ func (s *TransportSession) Decrypt(pkt []byte) ([]byte, error) {
 		s.recvWindow[(counter>>6)&31] |= uint64(1) << (counter & 63)
 	}
 	return pt, nil
-}
-
-// VerifyRawWGMAC verifies an 8-byte keyed BLAKE2s-64 MAC on an inbound 0x0A/0x0B/0x0C packet.
-func (s *TransportSession) VerifyRawWGMAC(header []byte, wgPayload []byte, gotMAC []byte) bool {
-	if s == nil || len(gotMAC) != RawWGMACSize || s.IsExpired() {
-		return false
-	}
-	expected := ComputeRawWGMAC(s.RawRecvKey, header, wgPayload)
-	return subtle.ConstantTimeCompare(gotMAC, expected[:]) == 1
-}
-
-// SignRawWGMAC computes the 8-byte keyed BLAKE2s-64 MAC for an outbound 0x0A/0x0B/0x0C packet.
-func (s *TransportSession) SignRawWGMAC(header []byte, wgPayload []byte) ([RawWGMACSize]byte, bool) {
-	var zero [RawWGMACSize]byte
-	if s == nil || s.IsExpired() {
-		return zero, false
-	}
-	return ComputeRawWGMAC(s.RawSendKey, header, wgPayload), true
 }

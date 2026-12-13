@@ -2,7 +2,7 @@
 
 ## 1. Goals & Zero-Config Mesh Model
 
-`wg-mesh` is a zero-configuration, self-organizing, post-quantum-authenticated WireGuard mesh daemon distributed as a single static Go binary (`CGO_ENABLED=0`, default overlay subnet `192.168.38.0/24`, WireGuard MTU `1360`).
+`wg-mesh` is a zero-configuration, self-organizing, post-quantum-authenticated WireGuard mesh daemon distributed as a single static Go binary (`CGO_ENABLED=0`, default overlay subnet `192.168.38.0/24`, WireGuard MTU `1376`).
 
 Every node joins the mesh with only one shared 256-bit pre-shared key (`PSK`):
 
@@ -10,7 +10,7 @@ Every node joins the mesh with only one shared 256-bit pre-shared key (`PSK`):
 2. Discovers peers without any central coordinator via **BitTorrent Mainline DHT (BEP 5)**, **BitTorrent Trackers (UDP BEP 15 + HTTPS BEP 3)** with a daily rotating `info_hash`, **authenticated Gossip Peer Exchange**, and **LAN-first local discovery**.
 3. Automatically selects the smallest free IPv4 address in the subnet (or uses `--ip`) and enforces a **First-Come, First-Served (FCFS)** immutable IP-to-public-key registry (`ip-registry.json`).
 4. Authenticates every peer using a **1-RTT, single-MTU hybrid post-quantum handshake** (Classic McEliece-348864f + `sntrup761` + static & ephemeral X25519) and periodically rotates per-pair post-quantum WireGuard `PresharedKey` values directly into kernel WireGuard via `wg syncconf <iface> /dev/stdin` (never writing ephemeral keys to disk).
-5. Maintains **strictly single-layer data-plane encryption** with minimal overhead and authenticated relay ingress across all fallback transport paths: native kernel WireGuard (`direct` `+0 B`), raw `direct-nat` (`0x0A`, `+1 B`), and zero-double-crypto raw `relay` (`0x0B` `+17 B` MAC-authenticated ingress -> `0x0C` `+5 B` zero-copy egress).
+5. Maintains **strictly single-layer data-plane encryption** with zero extra data-plane MAC overhead across all transport paths: native kernel WireGuard (`direct` `+0 B`), raw `direct-nat` (`0x0A`, `+1 B`), and circuit-gated zero-crypto raw `relay` (`0x0B -> 0x0C`, `+5 B` in-place rewrite with secret 120s-rotated 32-bit `CircuitID`s).
 
 ---
 
@@ -72,7 +72,7 @@ All control, discovery, and fallback data-plane framing shares a single UDP port
 | `0x05` – `0x06` | PQ Phase 0 isolated bootstrap handshake (PSK + ephemeral `sntrup761` + ephemeral & static `X25519`) |
 | `0x07` – `0x09` | PQ Phase 1 1-RTT single-MTU hybrid handshake & cache-miss hint |
 | `0x0A` | **Single-layer raw `direct-nat` WireGuard** (`+1 B` header, zero double encryption, zero control-plane state mutation) |
-| `0x0B` / `0x0C` | **Single-layer raw `relay` WireGuard** (`0x0B` `+17 B`: `[1B][4B RecvIdx][4B ShortID][8B BLAKE2s-64 MAC]` -> zero-copy `0x0C` `+5 B`: `[1B][4B ShortID]`) |
+| `0x0B` / `0x0C` | **Single-layer raw `relay` WireGuard** (`+5 B`: `[1B][4B secret rotating CircuitID]`, explicit encrypted circuit state machine + strict `src IP:Port` binding, in-place rewrite) |
 
 ---
 
@@ -93,16 +93,16 @@ All control, discovery, and fallback data-plane framing shares a single UDP port
 
 ## 5. Single-Layer Data Plane, NAT Traversal & Auto Link Switching
 
-`wg-mesh` avoids double encryption on every path while keeping overhead minimal and authenticating relay ingress against UDP reflection:
+`wg-mesh` avoids double encryption and per-packet data-plane MAC overhead on every path while gating relay forwarding with an explicit encrypted circuit state machine:
 
 1. **Native Kernel WireGuard (`direct`, 0 B overhead)**:
    - Used for LAN-to-LAN, public-to-public, **public-to-NAT passive roaming** (public node omits unreachable `<nat_ip>:51820` in `wireguard.conf` and lets kernel WireGuard roam to the NAT's real source port), and **Cone-NAT-to-Cone-NAT `:51820` hole punching** (public peers report each peer's observed `:51820` external mapping with TTL decay; multiple observers classify Cone vs Symmetric NAT automatically).
 2. **Raw Control-Port Multiplexed WireGuard (`direct-nat`, +1 B overhead, 0 double crypto)**:
    - When `:51820` cannot traverse a strict/symmetric NAT directly but `:51821` is already punched, kernel WireGuard traffic is bridged via a per-peer loopback socket (`127.0.0.1:<port>`, strictly enforcing `src.IP.IsLoopback() && src.Port == localWGPort`) as `0x0A || <raw WG datagram>`.
    - `0x0A` reception requires an active direct peer session in `addrToPub` and **never mutates** link-switching control state or `lastSeen` (inner kernel WireGuard performs full AEAD authentication); peer mode transitions are signaled exclusively via authenticated `MsgLinkHint` inside encrypted `0x04` control frames.
-3. **Authenticated-Ingress Raw Relay (`relay`, +17 B ingress / +5 B egress, 0 double crypto)**:
-   - When two peers behind symmetric NATs cannot connect directly, they forward opaque end-to-end encrypted WireGuard datagrams through the lowest-RTT healthy relay peer via `0x0B || relayRecvIdx[4] || dstShortID[4] || mac_A_R[8] || <raw WG>`.
-   - The relay verifies `mac_A_R` under `session(A, R)` (preventing unauthenticated UDP reflection/forwarding), looks up registered peer `B` by 32-bit `ShortID`, rewrites `pkt[12:17]` in-place (`zero-copy`, `zero hop-2 crypto`) to `0x0C || srcShortID[4] || <raw WG>`, and sends `pkt[12:]` (`+5 B`) to `B`. On receipt, `B` verifies the relay's active session in `addrToPub`, never mutates control state, and injects the payload into kernel WireGuard for full AEAD verification.
-   - MTU `1360` (16B WG-aligned): `1360 + 32 (WG) + 17 (0x0B) + 28 (outer IP/UDP) = 1437 B <= 1450/1492 B` (PPPoE/cellular safe, zero fragmentation).
+3. **Circuit-Gated Zero-Crypto Raw Relay (`relay`, +5 B overhead, 0 data-plane crypto/MAC)**:
+   - Relays deny all `0x0B` forwarding by default. To relay `A -> R -> B`, peer `A` explicitly requests/refreshes a relay circuit via encrypted `MsgRelayCircuitOpen`; relay `R` allocates cryptographically random, non-colliding, 120s-rotated 32-bit `fwdCircuitID` and `dlvCircuitID` values, sends `MsgRelayCircuitBind` over encrypted control to `B`, and returns `MsgRelayCircuitAck` over encrypted control to `A` (with a 20s dual-ID rotation grace window so in-flight packets never drop).
+   - On `0x0B || fwdCircuitID[4] || <raw WG>`, relay `R` verifies BOTH that `fwdCircuitID` matches an active circuit AND that `src IP:Port` equals `A`'s live authenticated direct session address (rotating circuits immediately on burst invalid guesses), then rewrites the 5-byte header in-place (`0x0C || dlvCircuitID[4]`, zero allocation, zero crypto) and forwards to `B`. On receipt, `B` verifies both `R`'s exact `src IP:Port` and bound `dlvCircuitID`, never mutates control state, and injects the payload into kernel WireGuard for full AEAD verification.
+   - MTU `1376` (16B WG-aligned): `1376 + 32 (WG) + 5 (0x0B/0x0C) + 28 (outer IP/UDP) = 1441 B <= 1450/1492 B` (PPPoE/cellular safe, zero fragmentation).
 4. **Adaptive Hysteresis Link Switching**:
    - Periodic encrypted control probes (`--probe-interval`, default `4s`) measure direct EWMA RTT, verify kernel `wg show <iface> dump` handshake freshness, prefer public non-NAT relays over NAT relays, immediately fail over from dead relays, and use strict 1-hop rate-limited hole-punch signaling (`HolePunchRelayReq` / `HolePunchForwarded`) to recover back to direct paths without packet storms or flapping.

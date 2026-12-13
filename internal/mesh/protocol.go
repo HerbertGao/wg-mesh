@@ -29,8 +29,11 @@ const (
 	MsgPeerExchange   = "peer_exchange"
 	MsgPing           = "ping"
 	MsgPong           = "pong"
-	MsgHolePunch      = "hole_punch"
-	MsgLinkHint       = "link_hint"
+	MsgHolePunch        = "hole_punch"
+	MsgLinkHint         = "link_hint"
+	MsgRelayCircuitOpen = "relay_circuit_open" // A -> R: request/refresh secret 32-bit fwdCircuitID for target B
+	MsgRelayCircuitAck  = "relay_circuit_ack"  // R -> A: secret 32-bit fwdCircuitID for 0x0B toward B
+	MsgRelayCircuitBind = "relay_circuit_bind" // R -> B: secret 32-bit dlvCircuitID for 0x0C from A
 )
 
 // ControlMsg is exchanged over authenticated PQ-1RTT transport sessions.
@@ -54,6 +57,10 @@ type ControlMsg struct {
 
 	// Authenticated LinkHint (e.g. "direct-nat") so link mode transitions NEVER rely on unauthenticated raw WG packets
 	LinkMode string `json:"link_mode,omitempty"`
+
+	// Explicit single-layer relay circuit negotiation (secret rotating 32-bit CircuitIDs, +5B zero-MAC relay)
+	CircuitID uint32 `json:"circuit_id,omitempty"`
+	PeerPub   string `json:"peer_pub,omitempty"` // destination peer B (in Open/Ack) or origin peer A (in Bind)
 
 	// PeerExchange (Gossip)
 	Peers []GossipPeer `json:"peers,omitempty"`

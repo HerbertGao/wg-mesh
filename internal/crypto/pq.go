@@ -29,17 +29,16 @@ const (
 	PacketPQResp          byte = 0x08 // Phase 1: 1-RTT Single-MTU Full PQ + Hybrid X25519 Resp (1220 B)
 	PacketPQNeedBootstrap byte = 0x09 // Stateless hint: responder lacks initiator's cached McEliece PK (53 B)
 
-	// Single-layer WireGuard data-plane mux/relay packets (zero double encryption!
+	// Single-layer WireGuard data-plane mux/relay packets (zero double encryption, zero data-plane MAC!
 	// Inner WireGuard carries ChaCha20-Poly1305 + 120s-rotated post-quantum WGPairPSK.
-	// Relay ingress (0x0B) carries ReceiverIndex + 8-byte keyed BLAKE2s-64 MAC to block unauthenticated
-	// UDP reflection/forwarding; 0x0A (+1B) and 0x0C (+5B) keep minimal headers and NEVER mutate control state).
+	// Relay 0x0B/0x0C use secret, relay-allocated, 120s-rotated 32-bit CircuitIDs negotiated over the
+	// encrypted PQ control channel + strict source IP:Port binding + explicit relay circuit whitelist).
 	PacketRawDirectWG byte = 0x0A // [1B 0x0A][raw WG packet] (+1B, 0 double crypto)
-	PacketRawRelayFwd byte = 0x0B // [1B 0x0B][4B recvIdx LE][4B destShortID LE][8B MAC][raw WG packet] (+17B)
-	PacketRawRelayDlv byte = 0x0C // [1B 0x0C][4B srcShortID LE][raw WG packet] (+5B, zero-copy slice from 0x0B)
+	PacketRawRelayFwd byte = 0x0B // [1B 0x0B][4B fwdCircuitID LE][raw WG packet] (+5B, 0 data-plane crypto)
+	PacketRawRelayDlv byte = 0x0C // [1B 0x0C][4B dlvCircuitID LE][raw WG packet] (+5B, in-place rewrite)
 
-	RawDirectWGHdrSize   = 1                    // 1 B
-	RawRelayFwdHdrSize   = 1 + 4 + 4 + RawWGMACSize // 17 B
-	RawRelayDlvHdrSize   = 1 + 4                // 5 B
+	RawDirectWGHdrSize = 1     // 1 B
+	RawRelayWGHdrSize  = 1 + 4 // 5 B
 
 	PQSuiteName = "sntrup761+mceliece348864f+x25519+chacha20poly1305+sha512"
 
@@ -142,16 +141,6 @@ func appendPQMAC1(mac1Key Key, pkt []byte) []byte {
 // Configuration files and CLI flags only ever need this 32-byte fingerprint (44-char base64).
 func ComputePQKeyID(wgPub Key, mcPKBytes []byte) Key {
 	return sha512Hash32([]byte("wg-mesh-pq-static-v1:mceliece348864f:"), wgPub[:], mcPKBytes)
-}
-
-// ComputeShortID returns a deterministic non-zero 32-bit peer identifier for compact single-layer relay forwarding.
-func ComputeShortID(wgPub Key) uint32 {
-	h := sha512Hash32([]byte("wg-mesh-short-id-v1:"), wgPub[:])
-	id := binary.LittleEndian.Uint32(h[:4])
-	if id == 0 {
-		id = 1
-	}
-	return id
 }
 
 type pqSymmetricState struct {

@@ -272,15 +272,3 @@ func ComputeMAC1(mac1Key Key, data []byte) [16]byte {
 	copy(mac[:], sum[:16])
 	return mac
 }
-
-// ComputeRawWGMAC computes an 8-byte keyed BLAKE2s-64 MAC authenticating single-layer raw WG mux/relay
-// packets (0x0A/0x0B/0x0C) without double-encrypting the WireGuard payload.
-func ComputeRawWGMAC(key Key, header []byte, wgPayload []byte) [8]byte {
-	h, _ := blake2s.New256(key[:])
-	h.Write(header)
-	h.Write(wgPayload)
-	sum := h.Sum(nil)
-	var out [8]byte
-	copy(out[:], sum[:8])
-	return out
-}
