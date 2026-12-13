@@ -1,0 +1,18 @@
+BINARY := wg-mesh
+LDFLAGS := -s -w
+
+.PHONY: build build-all test clean
+
+build:
+	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o $(BINARY) ./cmd/wg-mesh
+
+build-all:
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64   go build -trimpath -ldflags "$(LDFLAGS)" -o dist/$(BINARY)-linux-amd64   ./cmd/wg-mesh
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64   go build -trimpath -ldflags "$(LDFLAGS)" -o dist/$(BINARY)-linux-arm64   ./cmd/wg-mesh
+	CGO_ENABLED=0 GOOS=linux GOARCH=riscv64 go build -trimpath -ldflags "$(LDFLAGS)" -o dist/$(BINARY)-linux-riscv64 ./cmd/wg-mesh
+
+test:
+	go test -race -v ./...
+
+clean:
+	rm -rf $(BINARY) $(BINARY)-* dist/

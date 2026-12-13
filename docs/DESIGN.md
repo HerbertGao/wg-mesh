@@ -1,0 +1,105 @@
+# `wg-mesh` Protocol & Architecture Design
+
+## 1. Goals & Zero-Config Mesh Model
+
+`wg-mesh` is a zero-configuration, self-organizing, post-quantum-authenticated WireGuard mesh daemon distributed as a single static Go binary (`CGO_ENABLED=0`, default overlay subnet `192.168.38.0/24`, WireGuard MTU `1380`).
+
+Every node joins the mesh with only one shared 256-bit pre-shared key (`PSK`):
+
+1. Generates a local Curve25519 WireGuard private key (`wireguard.conf`, `0600`) and a persistent Classic McEliece-348864f post-quantum static identity (`pq-static.key`, `0600`). Private keys never leave the host.
+2. Discovers peers without any central coordinator via **BitTorrent Mainline DHT (BEP 5)**, **BitTorrent Trackers (UDP BEP 15 + HTTP/HTTPS BEP 3)**, **authenticated Gossip Peer Exchange**, and **LAN-first local discovery**.
+3. Automatically selects the smallest free IPv4 address in the subnet (or uses `--ip`) and enforces a **First-Come, First-Served (FCFS)** immutable IP-to-public-key registry (`ip-registry.json`).
+4. Authenticates every peer using a **1-RTT, single-MTU post-quantum handshake** and periodically rotates per-pair post-quantum WireGuard `PresharedKey` values into kernel WireGuard via `wg syncconf <iface> /dev/stdin`.
+5. Maintains **strictly single-layer data-plane encryption** across all transport paths: native kernel WireGuard (`direct` LAN/WAN/Public-to-NAT Roaming/Cone-NAT hole punching), raw 1-byte multiplexed `direct-nat` (`0x0A`), and zero-double-crypto raw `relay` (`0x0B -> 0x0C`).
+
+---
+
+## 2. Cryptography & Key Isolation
+
+### 2.1 PSK Domain-Separated Key Derivation
+
+The master PSK is a 256-bit `crypto/rand` secret. Using keyed `BLAKE2s-256(key=PSK, msg=domain)` and `SHA-512` domain labels, `wg-mesh` derives isolated keys:
+
+| Derived Material | Domain Tag | Size | Purpose |
+|---|---|---|---|
+| `InfoHash` | `wg-mesh-v1:bt-infohash:<subnet>` | 20 B | 160-bit hash announced/queried on BitTorrent DHT & Trackers (one-way; does not reveal PSK) |
+| `MAC1Key` | `wg-mesh-v1:mac1-key:<subnet>` | 32 B | Constant-time 16-byte `MAC1` packet authentication before expensive KEM/DH work |
+| `NoisePSK` | `wg-mesh-v1:noise-psk:<subnet>` | 32 B | Mixed into control-plane handshake chaining key and transcript hash |
+| `WGPresharedKey` | `wg-mesh-v1:wg-data-psk:<subnet>` | 32 B | Baseline fallback WireGuard PSK before per-pair PQ PSK is rotated in |
+
+### 2.2 Control-Plane 1-RTT Single-MTU Post-Quantum Handshake
+
+Suite: `PQWG_IKpsk2_sntrup761_mceliece348864f_25519_ChaChaPoly_SHA512` (pure Go, zero CGO, DFR = 0):
+
+- **32-byte Static Public Key Fingerprint (`PQKeyID`)**:
+  ```text
+  PQKeyID = SHA-512("wg-mesh-pq-static-v1:mceliece348864f:" || WGPub[32] || PK_mceliece[261120])[:32]
+  ```
+  All configuration (`--peer-pq-key <ip>=<32B>`) and the immutable registry (`ip-registry.json`) stay within **32 bytes** (44-char Base64). Verified peer McEliece public keys (`261,120 B`) are atomically cached under `<StateDir>/pq-pk-cache/<hex(PQKeyID)>.pk` (`0600`).
+
+- **Phase 0 — Cold-Start Public Key Bootstrap (first contact only when peer PK is not cached)**:
+  1. `PacketPQBootstrapInit (0x05, 1303 B)` / `PacketPQBootstrapResp (0x06, 1188 B)`: 1-RTT PSK + ephemeral `sntrup761` + ephemeral `X25519` authenticated bootstrap channel (strictly isolated; never carries WireGuard or mesh control frames).
+  2. Upper-layer reliable chunked transfer (`FramePQPubKeyReq 0x16`, `FramePQPubKeyChunk 0x17` <= 1100 B/chunk, `FramePQPubKeyAck 0x18`) transmits the `261,120 B` Classic McEliece public key, verifies its 32-byte `PQKeyID` in constant time (and checks any `--peer-pq-key` pin), persists it atomically, and upgrades immediately to Phase 1.
+
+- **Phase 1 — Steady-State 1-RTT Single-MTU Handshake & Periodic Rekey (default every 120s)**:
+  ```text
+  Msg 1 (Type 0x07, I -> R, 1367 B / 1429 B relayed <= 1444 B):
+    [1B Type][4B SenderIdx][1158B sntrup761_epk][32B X25519_epk][96B McEliece_ct_R][60B AEAD(InitPQID||TAI64N)][16B MAC1]
+  Msg 2 (Type 0x08, R -> I, 1220 B <= 1232 B IPv6 min MTU):
+    [1B Type][4B SenderIdx][4B RecvIdx][1039B sntrup761_ect][32B X25519_epk][124B AEAD(McEliece_ct_I||TAI64N)][16B MAC1]
+  Hint  (Type 0x09, R -> I, 53 B): notifies initiator if responder lacks cached PK to trigger Phase 0
+  Data  (Type 0x04, I <-> R): [4B ReceiverIdx][8B Counter][ChaCha20-Poly1305 AEAD(Frame)]
+  ```
+  - **Two-phase responder activation (WireGuard §6.1)**: the responder stages the new session (`pendingConfirm=true`) and atomically switches its send session and `WGPairPSK` only after receiving the initiator's first authenticated transport packet, preventing split-brain if Msg 2 is lost.
+  - **Per-pair Post-Quantum `WGPairPSK`**: derived via `SHA-512` HKDF from `PSK + Classic McEliece (both directions) + ephemeral sntrup761 + ephemeral X25519` and rotated live every ~120s (with deterministic per-peer stagger) by the lexicographically smaller `PQKeyID`.
+
+- **Security Properties**:
+  - **Stealth / Zero Oracle**: constant-time `MAC1` check runs before any KEM/DH work; invalid or unauthenticated packets are silently dropped.
+  - **Replay Protection**: `TAI64N` ±120s handshake window, ephemeral key deduplication, and an RFC 6479 **2048-packet** sliding replay window (`[32]uint64`) on transport data.
+  - **Bounded Async Handshake Pool**: KEM/DH handshakes run on a bounded worker pool so the UDP read loop and control ping/pong path stay non-blocking under burst load.
+
+---
+
+## 3. Packet Multiplexing on Control Port (`UDP 51821`)
+
+All control, discovery, and fallback data-plane framing shares a single UDP port (`51821`) with disjoint first-byte dispatch:
+
+| First Byte | Protocol / Purpose |
+|---|---|
+| `'d'` (`0x64`) | BitTorrent Mainline DHT (BEP 5, `implied_port=1` for NAT traversal) |
+| `0x01` – `0x03` | Legacy `Noise_XXpsk0_25519_ChaChaPoly_BLAKE2s` control handshake |
+| `0x04` | Encrypted control-plane transport frames (register, ping/pong, gossip, hole-punch, PK sync) |
+| `0x05` – `0x06` | PQ Phase 0 bootstrap handshake (PSK + ephemeral `sntrup761` + `X25519`) |
+| `0x07` – `0x09` | PQ Phase 1 1-RTT single-MTU handshake & cache-miss hint |
+| `0x0A` | **Single-layer raw `direct-nat` WireGuard** (`+1 B` header, zero double encryption, authenticated by `addrToPub`) |
+| `0x0B` / `0x0C` | **Single-layer raw `relay` WireGuard** (`+5 B` header with 32-bit `ShortID`, zero relay crypto, in-place rewrite) |
+
+---
+
+## 4. Discovery & FCFS Immutable IP Registry
+
+1. **Multi-layer Decentralized Discovery**:
+   - **BitTorrent Mainline DHT (BEP 5)** + **Public UDP/HTTP Trackers (BEP 15 / BEP 3)** (bypassing `HTTP_PROXY` so discovery always reflects real WAN routing).
+   - **Batched Gossip Peer Exchange** (chunked to <= 3 peers per frame so encrypted payloads remain <= 1184 B with zero IP fragmentation).
+   - **LAN-First Discovery**: nodes advertise physical RFC1918 interface addresses (excluding virtual/tunnel interfaces, the mesh subnet, and any `--exclude-lan-subnet` CIDRs) and automatically upgrade same-LAN peers to direct LAN peering while preventing WAN endpoints from downgrading a healthy LAN link.
+
+2. **Immutable FCFS IP Registry (`ip-registry.json`)**:
+   - Each IP in the subnet can only be claimed once by the first authenticated `(PublicKey, PQKeyID)`.
+   - The owner may dynamically update endpoints when roaming, while any hijack attempt by another key is rejected (`register_reject`) and logged without overwriting `wireguard.conf`.
+   - New nodes wait `--discovery-wait` (default `5s`, converging early on first peer ack), pick the smallest free IP, and automatically re-select on concurrent collision unless `--strict-ip` is set.
+
+---
+
+## 5. Single-Layer Data Plane, NAT Traversal & Auto Link Switching
+
+`wg-mesh` avoids double encryption on every path:
+
+1. **Native Kernel WireGuard (`direct`, 0 B overhead)**:
+   - Used for LAN-to-LAN, public-to-public, **public-to-NAT passive roaming** (public node omits unreachable `<nat_ip>:51820` in `wireguard.conf` and lets kernel WireGuard roam to the NAT's real source port), and **Cone-NAT-to-Cone-NAT `:51820` hole punching** (public peers report each peer's observed `:51820` external mapping; multiple observers classify Cone vs Symmetric NAT automatically).
+2. **Raw Control-Port Multiplexed WireGuard (`direct-nat`, +1 B overhead, 0 double crypto)**:
+   - When `:51820` cannot traverse a strict/symmetric NAT directly but `:51821` is already punched, kernel WireGuard traffic is bridged via a per-peer loopback socket (`127.0.0.1:<port>`) as `0x0A || <raw WG datagram>` (valid WireGuard packet framing + authenticated `addrToPub` source check).
+3. **Raw Zero-Crypto Relay (`relay`, +5 B overhead, 0 double crypto)**:
+   - When two peers behind symmetric NATs cannot connect directly, they forward opaque end-to-end encrypted WireGuard datagrams through the lowest-RTT healthy relay peer via `0x0B || dstShortID[4] || <raw WG>` -> relay rewrites 4-byte `ShortID` in-place to `0x0C || srcShortID[4] || <raw WG>` with zero relay decryption/re-encryption.
+   - MTU `1380`: `1380 + 60 (WG) + 5 (raw relay) = 1445 B <= 1450/1492 B` (PPPoE/cellular safe, zero fragmentation).
+4. **Adaptive Hysteresis Link Switching**:
+   - Periodic encrypted control probes (`--probe-interval`, default `4s`) measure direct EWMA RTT, verify kernel `wg show <iface> dump` handshake freshness, prefer public non-NAT relays over NAT relays, immediately fail over from dead relays, and use strict 1-hop rate-limited hole-punch signaling (`HolePunchRelayReq` / `HolePunchForwarded`) to recover back to direct paths without packet storms or flapping.

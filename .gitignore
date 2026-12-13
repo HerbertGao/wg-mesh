@@ -1,0 +1,23 @@
+# Compiled binaries
+/wg-mesh
+/wg-mesh-*
+/dist/
+*.exe
+*.out
+*.test
+
+# Runtime secrets and state files (NEVER commit)
+psk.key
+*.key
+*.pk
+wireguard.conf
+ip-registry.json
+pq-pk-cache/
+*.sock
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~

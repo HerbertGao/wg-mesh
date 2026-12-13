@@ -1,0 +1,312 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/vincent-163/wg-mesh/internal/crypto"
+	"github.com/vincent-163/wg-mesh/internal/discovery"
+	"github.com/vincent-163/wg-mesh/internal/mesh"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(1)
+	}
+
+	switch os.Args[1] {
+	case "gen-psk":
+		cmdGenPSK(os.Args[2:])
+	case "info-hash":
+		cmdInfoHash(os.Args[2:])
+	case "run":
+		cmdRun(os.Args[2:])
+	case "status":
+		cmdStatus(os.Args[2:])
+	case "registry":
+		cmdRegistry(os.Args[2:])
+	default:
+		fmt.Fprintf(os.Stderr, "Unknown command: %s\n", os.Args[1])
+		usage()
+		os.Exit(1)
+	}
+}
+
+func usage() {
+	fmt.Fprintf(os.Stderr, `wg-mesh - Zero-config automatic WireGuard mesh with BitTorrent DHT, BT Tracker, Gossip Peer Discovery, Noise_XXpsk0 Auth & Auto-Relay
+
+Usage:
+  wg-mesh gen-psk [--out /etc/wg-mesh/psk.key]
+      Generate a high-entropy 256-bit random PSK (mode 0600 if --out is given).
+
+  wg-mesh run --psk <PSK> | --psk-file <path> [options]
+      Join/start the mesh with ONLY a single PSK!
+      Automatically generates local WireGuard private key, discovers peers via DHT/Tracker/Gossip,
+      selects the smallest free IP in 192.168.38.0/24, registers to all peers, syncs wireguard.conf,
+      and enables automatic relay & direct/relay link switching.
+
+  wg-mesh status [--socket /etc/wg-mesh/wg-mesh.sock] [--json]
+      Show live node, discovery, peer, and link-switching status.
+
+  wg-mesh registry [--socket /etc/wg-mesh/wg-mesh.sock]
+      Show immutable FCFS IP->PublicKey registry and conflict log.
+
+  wg-mesh info-hash --psk <PSK> | --psk-file <path> [--subnet 192.168.38.0/24]
+      Display the derived 20-byte BitTorrent info_hash (without revealing the PSK).
+`)
+}
+
+func loadPSK(pskStr, pskFile string) (crypto.Key, error) {
+	if pskStr == "" {
+		pskStr = os.Getenv("WG_MESH_PSK")
+	}
+	if pskStr == "" && pskFile != "" {
+		b, err := os.ReadFile(pskFile)
+		if err != nil {
+			return crypto.Key{}, fmt.Errorf("read psk file %s: %w", pskFile, err)
+		}
+		pskStr = strings.TrimSpace(string(b))
+	}
+	if pskStr == "" {
+		return crypto.Key{}, fmt.Errorf("PSK is required: pass --psk, --psk-file, or WG_MESH_PSK env")
+	}
+	return crypto.ParseKey(pskStr)
+}
+
+func cmdGenPSK(args []string) {
+	fs := flag.NewFlagSet("gen-psk", flag.ExitOnError)
+	outPath := fs.String("out", "", "Write PSK to file with mode 0600 instead of stdout")
+	_ = fs.Parse(args)
+
+	psk, err := crypto.GeneratePSK()
+	if err != nil {
+		log.Fatalf("gen-psk: %v", err)
+	}
+	if *outPath != "" {
+		if err := os.MkdirAll(filepath.Dir(*outPath), 0o700); err != nil {
+			log.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(*outPath, []byte(psk.Base64()+"\n"), 0o600); err != nil {
+			log.Fatalf("write %s: %v", *outPath, err)
+		}
+		d := crypto.DeriveNetworkKeys(psk, "192.168.38.0/24")
+		fmt.Printf("Generated PSK saved to %s (mode 0600)\nDerived DHT/Tracker info_hash (192.168.38.0/24): %s\n",
+			*outPath, discovery.FormatInfoHash(d.InfoHash))
+		return
+	}
+	fmt.Println(psk.Base64())
+}
+
+func cmdInfoHash(args []string) {
+	fs := flag.NewFlagSet("info-hash", flag.ExitOnError)
+	pskStr := fs.String("psk", "", "Master PSK (base64 or hex)")
+	pskFile := fs.String("psk-file", "", "File containing master PSK")
+	subnet := fs.String("subnet", "192.168.38.0/24", "Mesh subnet CIDR")
+	_ = fs.Parse(args)
+
+	psk, err := loadPSK(*pskStr, *pskFile)
+	if err != nil {
+		log.Fatal(err)
+	}
+	d := crypto.DeriveNetworkKeys(psk, *subnet)
+	fmt.Println(discovery.FormatInfoHash(d.InfoHash))
+}
+
+func cmdRun(args []string) {
+	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	pskStr := fs.String("psk", "", "Master PSK (base64 or hex; or set WG_MESH_PSK)")
+	pskFile := fs.String("psk-file", "", "Path to file containing master PSK (e.g. /etc/wg-mesh/psk.key)")
+	subnet := fs.String("subnet", "192.168.38.0/24", "Mesh IPv4 CIDR subnet")
+	iface := fs.String("iface", "wg-mesh0", "WireGuard network interface name")
+	stateDir := fs.String("state-dir", "/etc/wg-mesh", "State directory for wireguard.conf, ip-registry.json, socket")
+	hostname := fs.String("hostname", "", "Node hostname (default: system hostname)")
+	ctrlPort := fs.Int("control-port", 51821, "UDP port for Noise control plane + BEP 5 DHT")
+	wgPort := fs.Int("wg-port", 51820, "UDP ListenPort for WireGuard data plane")
+	pinnedIP := fs.String("ip", "", "Optional pinned IP (default: auto-select smallest free IP)")
+	strictIP := fs.Bool("strict-ip", false, "Never auto-reselect IP on conflict")
+	discoveryWait := fs.Duration("discovery-wait", 5*time.Second, "Initial peer discovery wait before picking smallest free IP")
+	enableDHT := fs.Bool("dht", true, "Enable global BitTorrent Mainline DHT (BEP 5)")
+	dhtBootstrap := fs.String("dht-bootstrap", "", "Comma-separated custom DHT bootstrap routers")
+	enableTracker := fs.Bool("tracker", true, "Enable public BitTorrent Trackers (BEP 3/15)")
+	trackers := fs.String("trackers", "", "Comma-separated custom BT tracker URLs")
+	bootstrap := fs.String("bootstrap", "", "Comma-separated optional seed peer control endpoints (host:port)")
+	dryRunWG := fs.Bool("no-wg", false, "Write wireguard.conf without configuring kernel WireGuard interface")
+	disableDirect := fs.Bool("disable-direct", false, "Force relay mode (testing/NAT simulation)")
+	allowRelay := fs.Bool("allow-relay", true, "Allow acting as an encrypted relay for other authenticated peers")
+	probeIntv := fs.Duration("probe-interval", 4*time.Second, "Link health probe & auto-switch interval")
+	pqRekeyIntv := fs.Duration("pq-rekey-interval", 120*time.Second, "Periodic 1-RTT post-quantum rekey interval")
+	peerPQKeys := fs.String("peer-pq-key", "", "Optional comma-separated 32-byte PQKeyID pins (<ip>=<base64_or_hex>)")
+	excludeLANSubnets := fs.String("exclude-lan-subnet", "", "Optional comma-separated private CIDRs to exclude from LAN-first discovery (e.g. other overlay VPN subnets)")
+	_ = fs.Parse(args)
+
+	psk, err := loadPSK(*pskStr, *pskFile)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	pinnedPQ := make(map[string]string)
+	for _, entry := range splitCSV(*peerPQKeys) {
+		parts := strings.SplitN(entry, "=", 2)
+		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+			log.Fatalf("invalid --peer-pq-key entry %q (want ip=base64_or_hex)", entry)
+		}
+		pinnedPQ[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
+	}
+
+	cfg := mesh.Config{
+		PSK:            psk,
+		Subnet:         *subnet,
+		Interface:      *iface,
+		StateDir:       *stateDir,
+		PinnedPQKeys:   pinnedPQ,
+		Hostname:       *hostname,
+		ControlPort:    uint16(*ctrlPort),
+		WGPort:         uint16(*wgPort),
+		PinnedIP:       *pinnedIP,
+		StrictIP:       *strictIP,
+		DiscoveryWait:  *discoveryWait,
+		EnableDHT:      *enableDHT,
+		DHTBootstrap:   splitCSV(*dhtBootstrap),
+		EnableTracker:  *enableTracker,
+		Trackers:       splitCSV(*trackers),
+		BootstrapPeers: splitCSV(*bootstrap),
+		DryRunWG:       *dryRunWG,
+		DisableDirect:  *disableDirect,
+		AllowRelay:     *allowRelay,
+		LinkProbeIntv:     *probeIntv,
+		PQRekeyIntv:       *pqRekeyIntv,
+		ExcludeLANSubnets: splitCSV(*excludeLANSubnets),
+	}
+
+	eng, err := mesh.NewEngine(cfg)
+	if err != nil {
+		log.Fatalf("init engine: %v", err)
+	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+
+	if err := eng.Run(ctx); err != nil && err != context.Canceled {
+		log.Fatalf("engine error: %v", err)
+	}
+}
+
+func splitCSV(s string) []string {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func unixHTTPGet(socketPath, endpoint string) ([]byte, error) {
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return net.DialTimeout("unix", socketPath, 3*time.Second)
+			},
+		},
+	}
+	resp, err := client.Get("http://unix" + endpoint)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	return io.ReadAll(resp.Body)
+}
+
+func cmdStatus(args []string) {
+	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	sock := fs.String("socket", "/etc/wg-mesh/wg-mesh.sock", "Unix socket path")
+	asJSON := fs.Bool("json", false, "Output raw JSON")
+	_ = fs.Parse(args)
+
+	body, err := unixHTTPGet(*sock, "/status")
+	if err != nil {
+		log.Fatalf("query status (%s): %v", *sock, err)
+	}
+	if *asJSON {
+		fmt.Println(string(body))
+		return
+	}
+	var st mesh.StatusSnapshot
+	if err := json.Unmarshal(body, &st); err != nil {
+		log.Fatalf("decode status: %v", err)
+	}
+	fmt.Printf("Node:       %s (%s on %s, subnet %s)\n", st.Hostname, st.LocalIP, st.Interface, st.Subnet)
+	fmt.Printf("PublicKey:  %s\n", st.PublicKey)
+	fmt.Printf("PQKeyID:    %s (32B SHA-512 fingerprint)\n", st.PQKeyID)
+	fmt.Printf("PQSuite:    %s | 1-RTT=%dB/%dB | Handshakes=%d Bootstraps=%d CachedPKs=%d\n",
+		st.PQSuite, crypto.PQInitSize, crypto.PQRespSize, st.PQHandshakes, st.PQBootstraps, st.PQCachedPeers)
+	fmt.Printf("InfoHash:   %s\n", st.InfoHash)
+	fmt.Printf("Ports:      Control/DHT UDP :%d | WireGuard UDP :%d | Observed: %s\n", st.ControlPort, st.WGPort, st.ObservedEndpoint)
+	fmt.Printf("Config:     %s\n", st.WireGuardConfPath)
+	fmt.Printf("Discovery:  DHT(nodes=%d announced=%d found=%d) | Trackers(%d/%d healthy)\n",
+		st.DHTKnownNodes, st.DHTAnnouncedNodes, st.DHTDiscoveredPeers, st.TrackersHealthy, st.TrackersTotal)
+	fmt.Printf("Security:   DroppedInvalidMAC=%d | DroppedReplay=%d | IPConflicts=%d\n",
+		st.DroppedInvalidMAC, st.DroppedReplay, st.Conflicts)
+	fmt.Printf("Relay:      Tx=%d pkts | Rx=%d pkts | Forwarded=%d pkts\n",
+		st.RelayTxPackets, st.RelayRxPackets, st.RelayForwardedPkts)
+	fmt.Printf("\nPeers (%d):\n", len(st.Peers))
+	if len(st.Peers) == 0 {
+		fmt.Println("  (none yet)")
+		return
+	}
+	fmt.Printf("  %-15s %-22s %-18s %-22s %-8s %-9s %-10s %s\n",
+		"IP", "HOST", "MODE", "ENDPOINT", "RTT(ms)", "PQ", "WG_HS", "PQ_ID")
+	for _, p := range st.Peers {
+		hs := p.WGHandshakeAgo
+		if hs == "" {
+			hs = "-"
+		}
+		rtt := fmt.Sprintf("%d", p.DirectRTTMs)
+		if strings.HasPrefix(p.LinkMode, "relay:") && p.RelayRTTMs > 0 {
+			rtt = fmt.Sprintf("%d(r)", p.RelayRTTMs)
+		}
+		pqState := p.PQState
+		if pqState == "" {
+			pqState = "-"
+		}
+		idShort := p.PQKeyID
+		if idShort == "" {
+			idShort = p.PublicKey
+		}
+		if len(idShort) > 12 {
+			idShort = idShort[:12] + "..."
+		}
+		fmt.Printf("  %-15s %-22s %-18s %-22s %-8s %-9s %-10s %s\n",
+			p.IP, p.Hostname, p.LinkMode, p.ActiveEndpoint, rtt, pqState, hs, idShort)
+	}
+}
+
+func cmdRegistry(args []string) {
+	fs := flag.NewFlagSet("registry", flag.ExitOnError)
+	sock := fs.String("socket", "/etc/wg-mesh/wg-mesh.sock", "Unix socket path")
+	_ = fs.Parse(args)
+
+	body, err := unixHTTPGet(*sock, "/registry")
+	if err != nil {
+		log.Fatalf("query registry (%s): %v", *sock, err)
+	}
+	fmt.Println(string(body))
+}
