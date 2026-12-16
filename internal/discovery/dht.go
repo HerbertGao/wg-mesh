@@ -87,6 +87,7 @@ type DHTClient struct {
 	onPeer      PeerCallback
 
 	mu              sync.Mutex
+	healthyFn       func() bool
 	knownNodes      map[netip.AddrPort]dhtNode
 	tokens          map[netip.AddrPort]dhtTokenEntry
 	localPeers      map[netip.AddrPort]time.Time // peers announced to us for infoHash
@@ -169,9 +170,24 @@ func (c *DHTClient) Stats() (knownNodes int, announcedNodes int, discoveredPeers
 	return len(c.knownNodes), c.statsAnn, c.statsDiscov, c.lastAnnounce
 }
 
+// SetHealthyCheck registers an optional callback indicating all known mesh peers are healthy.
+// When true (and outside InfoHash rotation overlap), DHT announce relaxes from 90s to 5m.
+func (c *DHTClient) SetHealthyCheck(fn func() bool) {
+	c.mu.Lock()
+	c.healthyFn = fn
+	c.mu.Unlock()
+}
+
+func (c *DHTClient) isMeshHealthy() bool {
+	c.mu.Lock()
+	fn := c.healthyFn
+	c.mu.Unlock()
+	return fn != nil && fn()
+}
+
 // Run periodically performs iterative BEP 5 get_peers lookups and announce_peer broadcasts.
 func (c *DHTClient) Run(ctx context.Context) {
-	// Fast initial bootstrap burst, then steady 90s periodic announce
+	// Fast initial bootstrap burst, then adaptive 90s (degraded/rollover) or 5m (healthy mesh).
 	delays := []time.Duration{500 * time.Millisecond, 10 * time.Second, 30 * time.Second}
 	for _, d := range delays {
 		select {
@@ -182,14 +198,23 @@ func (c *DHTClient) Run(ctx context.Context) {
 		}
 	}
 
-	ticker := time.NewTicker(90 * time.Second)
+	lastRun := time.Now()
+	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			c.AnnounceOnce(ctx)
+			w := c.currentInfoHashWindow()
+			intv := 90 * time.Second
+			if !w.HasSecondary && c.isMeshHealthy() {
+				intv = 5 * time.Minute
+			}
+			if time.Since(lastRun) >= intv {
+				c.AnnounceOnce(ctx)
+				lastRun = time.Now()
+			}
 		}
 	}
 }

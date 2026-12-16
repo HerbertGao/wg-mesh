@@ -19,7 +19,7 @@ type RelayProxyManager struct {
 	localWGAddr *net.UDPAddr
 	onOutbound  func(destPub crypto.Key, wgPacket []byte)
 
-	mu      sync.Mutex
+	mu      sync.RWMutex
 	proxies map[crypto.Key]*peerRelayProxy
 	closed  bool
 
@@ -88,12 +88,11 @@ func (m *RelayProxyManager) readLoop(p *peerRelayProxy) {
 			m.DroppedInvalidSource.Add(1)
 			continue
 		}
-		pkt := make([]byte, n)
-		copy(pkt, buf[:n])
 		m.TxPackets.Add(1)
 		m.TxBytes.Add(uint64(n))
 		if m.onOutbound != nil {
-			m.onOutbound(p.peerPub, pkt)
+			// Pass buf[:n] directly without per-packet heap allocation; onOutbound writes synchronously.
+			m.onOutbound(p.peerPub, buf[:n])
 		}
 	}
 }
@@ -101,12 +100,21 @@ func (m *RelayProxyManager) readLoop(p *peerRelayProxy) {
 // InjectFromRelay delivers a raw WireGuard UDP datagram from srcPub into the fixed local kernel WireGuard port,
 // originating from srcPub's dedicated loopback proxy socket so kernel WireGuard learns the return address.
 func (m *RelayProxyManager) InjectFromRelay(srcPub crypto.Key, wgPacket []byte) error {
-	if _, err := m.GetOrCreate(srcPub); err != nil {
-		return err
-	}
-	m.mu.Lock()
+	m.mu.RLock()
 	p := m.proxies[srcPub]
-	m.mu.Unlock()
+	closed := m.closed
+	m.mu.RUnlock()
+	if closed {
+		return fmt.Errorf("relay proxy manager closed")
+	}
+	if p == nil {
+		if _, err := m.GetOrCreate(srcPub); err != nil {
+			return err
+		}
+		m.mu.RLock()
+		p = m.proxies[srcPub]
+		m.mu.RUnlock()
+	}
 	if p == nil || p.closed.Load() {
 		return fmt.Errorf("proxy closed")
 	}

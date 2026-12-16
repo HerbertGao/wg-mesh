@@ -40,6 +40,7 @@ type TrackerClient struct {
 	httpClient   *http.Client
 
 	mu             sync.Mutex
+	healthyFn      func() bool
 	okCount        int
 	discoveredCnt  int
 	lastAnnounce   time.Time
@@ -99,17 +100,41 @@ func (c *TrackerClient) Stats() (healthy int, total int, discovered int, lastAnn
 	return c.okCount, len(c.trackers), c.discoveredCnt, c.lastAnnounce
 }
 
+// SetHealthyCheck registers an optional callback indicating all known mesh peers are healthy.
+// When true (and outside InfoHash rotation overlap), tracker polling relaxes from 60s to 5m.
+func (c *TrackerClient) SetHealthyCheck(fn func() bool) {
+	c.mu.Lock()
+	c.healthyFn = fn
+	c.mu.Unlock()
+}
+
+func (c *TrackerClient) isMeshHealthy() bool {
+	c.mu.Lock()
+	fn := c.healthyFn
+	c.mu.Unlock()
+	return fn != nil && fn()
+}
+
 func (c *TrackerClient) Run(ctx context.Context) {
-	// Immediate announce on startup, then periodic every 60s
+	// Immediate announce on startup, then adaptive 60s (degraded/rollover) or 5m (healthy mesh).
 	c.AnnounceAll(ctx)
-	ticker := time.NewTicker(60 * time.Second)
+	lastRun := time.Now()
+	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			c.AnnounceAll(ctx)
+			w := c.currentInfoHashWindow()
+			intv := 60 * time.Second
+			if !w.HasSecondary && c.isMeshHealthy() {
+				intv = 5 * time.Minute
+			}
+			if time.Since(lastRun) >= intv {
+				c.AnnounceAll(ctx)
+				lastRun = time.Now()
+			}
 		}
 	}
 }

@@ -146,9 +146,12 @@ type Manager struct {
 	wgPSK         crypto.Key
 	dryRun        bool
 	ifaceCreated  bool
+	syncedOnce    bool
 	lastAppliedIP netip.Addr
 	lastDiskConf  string
 	lastLiveConf  string
+	appliedPeers  map[string]PeerSpec
+	execWG        func(args []string, stdin string) ([]byte, error)
 }
 
 // NewManager initializes a WireGuard Manager. If wireguard.conf already contains a valid PrivateKey
@@ -158,12 +161,13 @@ func NewManager(iface string, confPath string, listenPort uint16, prefixBits int
 		return nil, err
 	}
 	m := &Manager{
-		iface:      iface,
-		confPath:   confPath,
-		listenPort: listenPort,
-		prefixBits: prefixBits,
-		wgPSK:      wgPSK,
-		dryRun:     dryRun,
+		iface:        iface,
+		confPath:     confPath,
+		listenPort:   listenPort,
+		prefixBits:   prefixBits,
+		wgPSK:        wgPSK,
+		dryRun:       dryRun,
+		appliedPeers: make(map[string]PeerSpec),
 	}
 
 	if err := os.MkdirAll(filepath.Dir(confPath), 0o700); err != nil {
@@ -259,9 +263,63 @@ func (m *Manager) SetLocalIP(ip netip.Addr) {
 	m.localIP = ip
 }
 
-// Sync writes wireguard.conf (WITHOUT ephemeral 120s-rotated WGPairPSK, preserving forward secrecy on disk
-// and minimizing flash wear) atomically with chmod 0600, and applies the live configuration (INCLUDING
-// per-peer rotated WGPairPSK) directly to the kernel WireGuard interface via `wg syncconf /dev/stdin`.
+func (m *Manager) runWG(args []string, stdin string) ([]byte, error) {
+	if m.execWG != nil {
+		return m.execWG(args, stdin)
+	}
+	cmd := exec.Command("wg", args...)
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	return cmd.CombinedOutput()
+}
+
+func (m *Manager) normalizePeerSpec(p PeerSpec) (PeerSpec, bool) {
+	pubKey, err := crypto.ParseKey(p.PublicKey)
+	if err != nil || pubKey.IsZero() {
+		return PeerSpec{}, false
+	}
+	allowedAddr, err := netip.ParseAddr(strings.TrimSpace(p.AllowedIP))
+	if err != nil || !allowedAddr.Is4() {
+		return PeerSpec{}, false
+	}
+	var pskKey crypto.Key
+	if p.PresharedKey != "" {
+		if parsed, err := crypto.ParseKey(p.PresharedKey); err == nil && !parsed.IsZero() {
+			pskKey = parsed
+		}
+	}
+	if pskKey.IsZero() && !m.wgPSK.IsZero() {
+		pskKey = m.wgPSK
+	}
+	cleanEP := ""
+	if ep, ok := validateStrictEndpoint(p.Endpoint); ok {
+		cleanEP = ep
+	}
+	ka := p.PersistentKeepalive
+	if ka <= 0 {
+		ka = 25
+	}
+	pskStr := ""
+	if !pskKey.IsZero() {
+		pskStr = pskKey.Base64()
+	}
+	return PeerSpec{
+		PublicKey:           pubKey.Base64(),
+		PresharedKey:        pskStr,
+		AllowedIP:           allowedAddr.Unmap().String(),
+		Endpoint:            cleanEP,
+		DirectEndpoint:      p.DirectEndpoint,
+		LinkMode:            p.LinkMode,
+		Hostname:            p.Hostname,
+		PersistentKeepalive: ka,
+	}, true
+}
+
+// Sync writes wireguard.conf (WITHOUT ephemeral rotated WGPairPSK, preserving forward secrecy on disk
+// and minimizing flash wear) atomically with chmod 0600. On initial sync it applies full `wg syncconf /dev/stdin`;
+// on steady-state updates it applies incremental per-peer `wg set` so rotating one peer's WGPairPSK NEVER
+// clobbers another peer's (or its own) kernel-roamed NAT/WSL2 endpoint!
 func (m *Manager) Sync(peers []PeerSpec) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -273,7 +331,7 @@ func (m *Manager) Sync(peers []PeerSpec) error {
 	diskConf := m.renderConfig(peers, true, false)
 	liveConf := m.renderConfig(peers, false, true)
 
-	if m.ifaceCreated && diskConf == m.lastDiskConf && liveConf == m.lastLiveConf {
+	if m.ifaceCreated && m.syncedOnce && diskConf == m.lastDiskConf && liveConf == m.lastLiveConf {
 		return nil
 	}
 
@@ -284,8 +342,17 @@ func (m *Manager) Sync(peers []PeerSpec) error {
 		m.lastDiskConf = diskConf
 	}
 
+	desired := make(map[string]PeerSpec, len(peers))
+	for _, p := range peers {
+		if norm, ok := m.normalizePeerSpec(p); ok {
+			desired[norm.PublicKey] = norm
+		}
+	}
+
 	if m.dryRun {
 		m.lastLiveConf = liveConf
+		m.appliedPeers = desired
+		m.syncedOnce = true
 		return nil
 	}
 
@@ -293,17 +360,79 @@ func (m *Manager) Sync(peers []PeerSpec) error {
 		return err
 	}
 
-	if liveConf != m.lastLiveConf {
-		// Sync live peers using `wg syncconf <iface> /dev/stdin` (does NOT tear down existing handshakes,
-		// avoids temp files, never writes ephemeral WGPairPSK to disk, and works under Linux AppArmor!).
-		cmd := exec.Command("wg", "syncconf", m.iface, "/dev/stdin")
-		cmd.Stdin = strings.NewReader(liveConf)
-		out, err := cmd.CombinedOutput()
+	if !m.syncedOnce {
+		// Initial sync: configure Interface PrivateKey/ListenPort + initial peers atomically via stdin.
+		out, err := m.runWG([]string{"syncconf", m.iface, "/dev/stdin"}, liveConf)
 		if err != nil {
 			return fmt.Errorf("wg syncconf %s: %w (%s)", m.iface, err, strings.TrimSpace(string(out)))
 		}
+		m.syncedOnce = true
+		m.appliedPeers = desired
 		m.lastLiveConf = liveConf
+		return nil
 	}
+
+	if liveConf == m.lastLiveConf {
+		return nil
+	}
+
+	// Steady-state incremental sync: only touch peers whose fields actually changed,
+	// and NEVER pass `endpoint` unless the configured endpoint itself changed to a new non-empty address!
+	for pk := range m.appliedPeers {
+		if _, keep := desired[pk]; !keep {
+			out, err := m.runWG([]string{"set", m.iface, "peer", pk, "remove"}, "")
+			if err != nil {
+				return fmt.Errorf("wg set remove %s: %w (%s)", pk, err, strings.TrimSpace(string(out)))
+			}
+			delete(m.appliedPeers, pk)
+		}
+	}
+
+	// Deterministic order for testability and clean logs.
+	orderedKeys := make([]string, 0, len(desired))
+	for pk := range desired {
+		orderedKeys = append(orderedKeys, pk)
+	}
+	sort.Strings(orderedKeys)
+
+	for _, pk := range orderedKeys {
+		spec := desired[pk]
+		prev, existed := m.appliedPeers[pk]
+		args := []string{"set", m.iface, "peer", pk}
+		stdin := ""
+		changed := false
+
+		if !existed || spec.AllowedIP != prev.AllowedIP {
+			args = append(args, "allowed-ips", spec.AllowedIP+"/32")
+			changed = true
+		}
+		if !existed || spec.PersistentKeepalive != prev.PersistentKeepalive {
+			args = append(args, "persistent-keepalive", strconv.Itoa(spec.PersistentKeepalive))
+			changed = true
+		}
+		if spec.Endpoint != "" && (!existed || spec.Endpoint != prev.Endpoint) {
+			args = append(args, "endpoint", spec.Endpoint)
+			changed = true
+		}
+		if !existed || spec.PresharedKey != prev.PresharedKey {
+			if spec.PresharedKey != "" {
+				args = append(args, "preshared-key", "/dev/stdin")
+				stdin = spec.PresharedKey + "\n"
+			} else {
+				args = append(args, "preshared-key", "/dev/null")
+			}
+			changed = true
+		}
+
+		if changed {
+			out, err := m.runWG(args, stdin)
+			if err != nil {
+				return fmt.Errorf("wg set peer %s: %w (%s)", pk, err, strings.TrimSpace(string(out)))
+			}
+		}
+		m.appliedPeers[pk] = spec
+	}
+	m.lastLiveConf = liveConf
 	return nil
 }
 
@@ -323,9 +452,13 @@ func (m *Manager) SetPeerEndpoint(pubKeyB64 string, endpoint string) error {
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrInvalidEndpoint, endpoint)
 	}
-	out, err := exec.Command("wg", "set", m.iface, "peer", pk.Base64(), "endpoint", cleanEP).CombinedOutput()
+	out, err := m.runWG([]string{"set", m.iface, "peer", pk.Base64(), "endpoint", cleanEP}, "")
 	if err != nil {
 		return fmt.Errorf("wg set endpoint %s: %w (%s)", cleanEP, err, strings.TrimSpace(string(out)))
+	}
+	if prev, exists := m.appliedPeers[pk.Base64()]; exists {
+		prev.Endpoint = cleanEP
+		m.appliedPeers[pk.Base64()] = prev
 	}
 	return nil
 }

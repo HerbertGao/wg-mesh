@@ -491,3 +491,71 @@ func TestBEP15UDPTracker(t *testing.T) {
 		t.Fatalf("expected [10.20.30.40:51821], got %v", found)
 	}
 }
+
+func TestLANBeaconAuthAndInfoHashWindow(t *testing.T) {
+	var macKey, wrongKey [32]byte
+	for i := range macKey {
+		macKey[i] = byte(i + 1)
+		wrongKey[i] = byte(i + 99)
+	}
+	var ihCur, ihPrev, ihOther [20]byte
+	copy(ihCur[:], "cur-hash-lan-beacon1")
+	copy(ihPrev[:], "prv-hash-lan-beacon2")
+	copy(ihOther[:], "oth-hash-lan-beacon3")
+
+	var discovered []netip.AddrPort
+	receiver := NewLANBeacon(macKey, ihCur, 51831, 51899, nil, func(ap netip.AddrPort, source string) {
+		if source != "lan-beacon" {
+			t.Errorf("expected source lan-beacon, got %s", source)
+		}
+		discovered = append(discovered, ap)
+	})
+	receiver.SetInfoHashProvider(func() InfoHashWindow {
+		return InfoHashWindow{
+			Primary:      ihCur,
+			Secondary:    ihPrev,
+			HasSecondary: true,
+			Accepted:     [][20]byte{ihCur, ihPrev},
+		}
+	})
+
+	sender := NewLANBeacon(macKey, ihCur, 51831, 51899, nil, nil)
+	pktCur := sender.BuildPacket(ihCur)
+	pktPrev := sender.BuildPacket(ihPrev)
+	pktOther := sender.BuildPacket(ihOther)
+
+	wrongSender := NewLANBeacon(wrongKey, ihCur, 51831, 51899, nil, nil)
+	pktWrongKey := wrongSender.BuildPacket(ihCur)
+
+	lanSrc := &net.UDPAddr{IP: net.IPv4(192, 168, 125, 102), Port: 51899}
+	wanSrc := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 5), Port: 51899}
+
+	// 1. Wrong MAC key -> rejected
+	if receiver.HandlePacket(lanSrc, pktWrongKey[:]) {
+		t.Fatalf("expected wrong PSK MAC1 beacon to be rejected")
+	}
+	// 2. Tampered byte -> rejected
+	tampered := pktCur
+	tampered[13] ^= 0x01
+	if receiver.HandlePacket(lanSrc, tampered[:]) {
+		t.Fatalf("expected tampered beacon to be rejected")
+	}
+	// 3. Wrong InfoHash -> rejected
+	if receiver.HandlePacket(lanSrc, pktOther[:]) {
+		t.Fatalf("expected mismatched InfoHash beacon to be rejected")
+	}
+	// 4. Public WAN source IP -> rejected (LAN beacon only accepts private LAN sources)
+	if receiver.HandlePacket(wanSrc, pktCur[:]) {
+		t.Fatalf("expected public WAN source to be rejected by LAN beacon")
+	}
+	// 5. Valid LAN source with primary & secondary rotating InfoHashes -> accepted!
+	if !receiver.HandlePacket(lanSrc, pktCur[:]) {
+		t.Fatalf("expected valid primary LAN beacon to be accepted")
+	}
+	if !receiver.HandlePacket(lanSrc, pktPrev[:]) {
+		t.Fatalf("expected valid secondary (rollover overlap) LAN beacon to be accepted")
+	}
+	if len(discovered) != 2 || discovered[0].String() != "192.168.125.102:51831" || discovered[1].String() != "192.168.125.102:51831" {
+		t.Fatalf("unexpected discovered LAN endpoints: %v", discovered)
+	}
+}

@@ -154,9 +154,12 @@ func cmdRun(args []string) {
 	disableDirect := fs.Bool("disable-direct", false, "Force relay mode (testing/NAT simulation)")
 	allowRelay := fs.Bool("allow-relay", true, "Allow acting as an encrypted relay for other authenticated peers")
 	probeIntv := fs.Duration("probe-interval", 4*time.Second, "Link health probe & auto-switch interval")
-	pqRekeyIntv := fs.Duration("pq-rekey-interval", 120*time.Second, "Periodic 1-RTT post-quantum rekey interval")
+	pqRekeyIntv := fs.Duration("pq-rekey-interval", 10*time.Minute, "Periodic 1-RTT post-quantum rekey interval")
 	peerPQKeys := fs.String("peer-pq-key", "", "Optional comma-separated 32-byte PQKeyID pins (<ip>=<base64_or_hex>)")
 	excludeLANSubnets := fs.String("exclude-lan-subnet", "", "Optional comma-separated private CIDRs to exclude from LAN-first discovery (e.g. other overlay VPN subnets)")
+	extraLANIPs := fs.String("extra-lan-ip", "", "Optional comma-separated extra physical LAN IPv4s to advertise (e.g. host Wi-Fi IP for WSL2/containers)")
+	enableLANDisc := fs.Bool("lan-discovery", true, "Enable PSK-authenticated LAN multicast/broadcast beacon discovery")
+	lanDiscPort := fs.Int("lan-discovery-port", discovery.DefaultLANDiscoveryPort, "UDP port for LAN discovery multicast/broadcast beacon")
 	staticInfoHash := fs.Bool("static-infohash", false, "Use legacy static InfoHash instead of daily rotating InfoHash")
 	_ = fs.Parse(args)
 
@@ -198,10 +201,13 @@ func cmdRun(args []string) {
 		DryRunWG:       *dryRunWG,
 		DisableDirect:  *disableDirect,
 		AllowRelay:     *allowRelay,
-		LinkProbeIntv:     *probeIntv,
-		PQRekeyIntv:       *pqRekeyIntv,
-		ExcludeLANSubnets: splitCSV(*excludeLANSubnets),
-		StaticInfoHash:    *staticInfoHash,
+		LinkProbeIntv:      *probeIntv,
+		PQRekeyIntv:        *pqRekeyIntv,
+		ExcludeLANSubnets:  splitCSV(*excludeLANSubnets),
+		ExtraLANIPs:        splitCSV(*extraLANIPs),
+		EnableLANDiscovery: *enableLANDisc,
+		LANDiscoveryPort:   uint16(*lanDiscPort),
+		StaticInfoHash:     *staticInfoHash,
 	}
 
 	eng, err := mesh.NewEngine(cfg)
