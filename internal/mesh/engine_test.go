@@ -562,8 +562,25 @@ func TestLANPriority_NoRehandshakeStorm_And_DirectNatRecovery(t *testing.T) {
 	}
 
 	// 2. Verify dialCandidateAddress does NOT trigger a redundant re-handshake for an already-healthy peer
-	// Allow any initial LAN-upgrade handshake from MsgRegister to settle first.
-	time.Sleep(300 * time.Millisecond)
+	// Allow any initial LAN-upgrade handshake from MsgRegister to settle first (stable LocalIndex for 400ms).
+	settleDeadline := time.Now().Add(3 * time.Second)
+	stableStart := time.Now()
+	var prevSettleIdx uint32
+	for time.Now().Before(settleDeadline) {
+		nodeB.mu.Lock()
+		var curIdx uint32
+		if ps := nodeB.peers[nodeA.PublicKey()]; ps != nil && ps.directSession != nil {
+			curIdx = ps.directSession.sess.LocalIndex
+		}
+		nodeB.mu.Unlock()
+		if curIdx == 0 || curIdx != prevSettleIdx {
+			prevSettleIdx = curIdx
+			stableStart = time.Now()
+		} else if time.Since(stableStart) >= 400*time.Millisecond {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 	nodeB.mu.Lock()
 	psA := nodeB.peers[nodeA.PublicKey()]
 	beforeIdx := psA.directSession.sess.LocalIndex

@@ -40,6 +40,8 @@ type StatusSnapshot struct {
 	RelayTxPackets     uint64       `json:"relay_tx_packets"`
 	RelayRxPackets     uint64       `json:"relay_rx_packets"`
 	RelayForwardedPkts uint64       `json:"relay_forwarded_packets"`
+	UDPRebinds         uint64       `json:"udp_rebinds,omitempty"`
+	WGPortRotations    uint64       `json:"wg_port_rotations,omitempty"`
 	Peers              []PeerStatus `json:"peers"`
 	Conflicts          int          `json:"conflicts"`
 }

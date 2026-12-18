@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -247,8 +248,67 @@ func (m *Manager) LocalIP() netip.Addr {
 	return m.localIP
 }
 func (m *Manager) InterfaceName() string { return m.iface }
-func (m *Manager) ListenPort() uint16    { return m.listenPort }
-func (m *Manager) ConfPath() string      { return m.confPath }
+func (m *Manager) ListenPort() uint16 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.listenPort
+}
+func (m *Manager) ConfPath() string { return m.confPath }
+
+// RotateListenPort rebinds the WireGuard interface's UDP ListenPort to a fresh ephemeral port
+// (`wg set <iface> listen-port 0` followed by `wg show <iface> listen-port`) so that stale
+// [ASSURED] upstream NAT conntrack entries pinned to the old source port and old public egress IP
+// are immediately bypassed. Remote WireGuard peers natively follow the new source port via roaming.
+func (m *Manager) RotateListenPort() (uint16, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	oldPort := m.listenPort
+	if m.dryRun {
+		// Pick an actually available ephemeral UDP port distinct from oldPort for realistic dry-run/tests.
+		var picked uint16
+		for i := 0; i < 8; i++ {
+			c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+			if err != nil {
+				break
+			}
+			p := uint16(c.LocalAddr().(*net.UDPAddr).Port)
+			_ = c.Close()
+			if p != 0 && p != oldPort {
+				picked = p
+				break
+			}
+		}
+		if picked == 0 {
+			if oldPort == 65535 || oldPort == 0 {
+				picked = 40000
+			} else {
+				picked = oldPort + 1
+			}
+		}
+		m.listenPort = picked
+		return picked, nil
+	}
+
+	if !m.ifaceCreated {
+		return oldPort, nil
+	}
+
+	out, err := m.runWG([]string{"set", m.iface, "listen-port", "0"}, "")
+	if err != nil {
+		return oldPort, fmt.Errorf("wg set %s listen-port 0: %w (%s)", m.iface, err, strings.TrimSpace(string(out)))
+	}
+	portOut, err := m.runWG([]string{"show", m.iface, "listen-port"}, "")
+	if err != nil {
+		return oldPort, fmt.Errorf("wg show %s listen-port: %w (%s)", m.iface, err, strings.TrimSpace(string(portOut)))
+	}
+	parsed, err := strconv.ParseUint(strings.TrimSpace(string(portOut)), 10, 16)
+	if err != nil || parsed == 0 {
+		return oldPort, fmt.Errorf("wg show %s listen-port invalid output %q", m.iface, strings.TrimSpace(string(portOut)))
+	}
+	m.listenPort = uint16(parsed)
+	return m.listenPort, nil
+}
 
 // LastLiveConfig returns the most recently rendered live WireGuard config sent to `wg syncconf /dev/stdin`.
 func (m *Manager) LastLiveConfig() string {

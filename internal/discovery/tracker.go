@@ -80,6 +80,24 @@ func (c *TrackerClient) SetInfoHashProvider(fn InfoHashProvider) {
 	c.mu.Unlock()
 }
 
+// SetAnnouncePort updates the UDP control port announced to BitTorrent trackers
+// (e.g., after an automatic NAT conntrack blackhole socket rebind).
+func (c *TrackerClient) SetAnnouncePort(port uint16) {
+	if port == 0 {
+		return
+	}
+	c.mu.Lock()
+	c.announcePort = port
+	c.mu.Unlock()
+}
+
+func (c *TrackerClient) currentAnnouncePort() uint16 {
+	c.mu.Lock()
+	p := c.announcePort
+	c.mu.Unlock()
+	return p
+}
+
 func (c *TrackerClient) currentInfoHashWindow() InfoHashWindow {
 	c.mu.Lock()
 	fn := c.infoHashFn
@@ -260,7 +278,7 @@ func (c *TrackerClient) announceUDP(ctx context.Context, hostPort string, ih [20
 	// downloaded(56..64)=0, left(64..72)=0, uploaded(72..80)=0, event(80..84)=0, ip(84..88)=0
 	copy(annReq[88:92], keyBytes[:])
 	binary.BigEndian.PutUint32(annReq[92:96], 50) // num_want = 50
-	binary.BigEndian.PutUint16(annReq[96:98], c.announcePort)
+	binary.BigEndian.PutUint16(annReq[96:98], c.currentAnnouncePort())
 
 	if _, err := conn.Write(annReq[:]); err != nil {
 		return nil, err
@@ -287,7 +305,7 @@ func (c *TrackerClient) announceHTTP(ctx context.Context, rawURL string, ih [20]
 		rawURL, sep,
 		percentEncodeRaw(ih[:]),
 		percentEncodeRaw(c.peerID[:]),
-		c.announcePort,
+		c.currentAnnouncePort(),
 	)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
 	if err != nil {

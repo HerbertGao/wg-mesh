@@ -161,6 +161,7 @@ func cmdRun(args []string) {
 	enableLANDisc := fs.Bool("lan-discovery", true, "Enable PSK-authenticated LAN multicast/broadcast beacon discovery")
 	lanDiscPort := fs.Int("lan-discovery-port", discovery.DefaultLANDiscoveryPort, "UDP port for LAN discovery multicast/broadcast beacon")
 	staticInfoHash := fs.Bool("static-infohash", false, "Use legacy static InfoHash instead of daily rotating InfoHash")
+	staticPort := fs.Bool("static-port", false, "Never auto-rebind control UDP port or rotate WireGuard ListenPort (for fixed public / 1:1 EIP bootstrap nodes)")
 	_ = fs.Parse(args)
 
 	if err := wg.ValidateInterfaceName(*iface); err != nil {
@@ -208,6 +209,7 @@ func cmdRun(args []string) {
 		EnableLANDiscovery: *enableLANDisc,
 		LANDiscoveryPort:   uint16(*lanDiscPort),
 		StaticInfoHash:     *staticInfoHash,
+		StaticPort:         *staticPort,
 	}
 
 	eng, err := mesh.NewEngine(cfg)
@@ -279,6 +281,9 @@ func cmdStatus(args []string) {
 		st.PQSuite, crypto.PQInitSize, crypto.PQRespSize, st.PQHandshakes, st.PQBootstraps, st.PQCachedPeers)
 	fmt.Printf("InfoHash:   %s\n", st.InfoHash)
 	fmt.Printf("Ports:      Control/DHT UDP :%d | WireGuard UDP :%d | Observed: %s\n", st.ControlPort, st.WGPort, st.ObservedEndpoint)
+	if st.UDPRebinds > 0 || st.WGPortRotations > 0 {
+		fmt.Printf("NATHeal:    UDPRebinds=%d | WGPortRotations=%d\n", st.UDPRebinds, st.WGPortRotations)
+	}
 	fmt.Printf("Config:     %s\n", st.WireGuardConfPath)
 	fmt.Printf("Discovery:  DHT(nodes=%d announced=%d found=%d) | Trackers(%d/%d healthy)\n",
 		st.DHTKnownNodes, st.DHTAnnouncedNodes, st.DHTDiscoveredPeers, st.TrackersHealthy, st.TrackersTotal)

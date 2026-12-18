@@ -82,6 +82,24 @@ func (b *LANBeacon) SetInfoHashProvider(fn InfoHashProvider) {
 	b.mu.Unlock()
 }
 
+// SetControlPort updates the UDP control port advertised in WML1 LAN beacons
+// (e.g., after an automatic NAT conntrack blackhole socket rebind).
+func (b *LANBeacon) SetControlPort(port uint16) {
+	if port == 0 {
+		return
+	}
+	b.mu.Lock()
+	b.controlPort = port
+	b.mu.Unlock()
+}
+
+func (b *LANBeacon) currentControlPort() uint16 {
+	b.mu.Lock()
+	p := b.controlPort
+	b.mu.Unlock()
+	return p
+}
+
 // SetHealthyCheck registers an optional mesh-health callback used to relax beacon frequency
 // when all known peers are already connected and healthy.
 func (b *LANBeacon) SetHealthyCheck(fn func() bool) {
@@ -116,7 +134,7 @@ func (b *LANBeacon) BuildPacket(ih [20]byte) [lanBeaconSize]byte {
 	var pkt [lanBeaconSize]byte
 	copy(pkt[0:4], lanBeaconMagic[:])
 	copy(pkt[4:12], ih[:8])
-	binary.BigEndian.PutUint16(pkt[12:14], b.controlPort)
+	binary.BigEndian.PutUint16(pkt[12:14], b.currentControlPort())
 	mac := computeLANBeaconMAC(b.mac1Key, pkt[:14])
 	copy(pkt[14:30], mac[:])
 	return pkt

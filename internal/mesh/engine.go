@@ -60,6 +60,11 @@ type Config struct {
 	LANDiscoveryPort      uint16        // default 51899: UDP port for LAN discovery beacon
 	AllowPrivateDiscovery bool          // testing only: allow loopback/private endpoints from DHT/Tracker/Gossip/HolePunch
 	StaticInfoHash        bool          // if true, use legacy static InfoHash instead of daily rotating InfoHash
+	StaticPort            bool          // if true, never automatically rebind control UDP port or rotate WG ListenPort (for fixed public/1:1-EIP bootstrap nodes)
+	NATBlackholeTimeout   time.Duration // default 25s: silence duration before NAT conntrack blackhole A/B canary probe
+	NATRebindCooldown     time.Duration // default 45s: minimum interval between NAT blackhole canary probes
+	NATCanaryTimeout      time.Duration // default 2.5s: wait window for A/B canary probe replies
+	WGPortRotateCooldown  time.Duration // default 30s: minimum interval between WireGuard ListenPort rotations
 }
 
 const (
@@ -281,7 +286,8 @@ type Engine struct {
 	pqStore *crypto.PQKeyStore
 	wgMgr   *wg.Manager
 	reg     *registry.Registry
-	udpConn *net.UDPConn
+	udpConn atomic.Pointer[net.UDPConn]
+	ctrlPort atomic.Uint32
 	dht       *discovery.DHTClient
 	tracker   *discovery.TrackerClient
 	lanBeacon *discovery.LANBeacon
@@ -289,12 +295,21 @@ type Engine struct {
 	excludedLANPrefixes []netip.Prefix
 
 	startedAt time.Time
+	runCtx    context.Context
 
-	mu                sync.Mutex
-	localIP           netip.Addr
-	localIPLocked     bool // true once at least one peer accepted our IP or pinned/persisted
-	localPeerAckCount int
-	observedEndpoint  string
+	mu                   sync.Mutex
+	localIP              netip.Addr
+	localIPLocked        bool // true once at least one peer accepted our IP or pinned/persisted
+	localPeerAckCount    int
+	observedEndpoint     string
+	observedEndpointAt   time.Time
+	lastObservedPublicIP string
+	blackholeSince       time.Time
+	lastNATRebindAttempt time.Time
+	lastWGPortRotate     time.Time
+	hasPublicIPv4Fn      func() bool // test hook; nil uses live net.Interfaces()
+	lastDirectCtrlRx     atomic.Int64
+	natCanaryRunning     atomic.Bool
 	remoteOccupied    map[string]map[crypto.Key]time.Time // subnet IP -> reporting peer pubkey -> last seen
 	discoveredCh      chan struct{}
 	discoveredOnce    bool
@@ -338,6 +353,8 @@ type Engine struct {
 	relayForwarded    atomic.Uint64
 	pqHandshakes      atomic.Uint64
 	pqBootstraps      atomic.Uint64
+	udpRebinds        atomic.Uint64
+	wgPortRotations   atomic.Uint64
 
 	syncCh chan struct{}
 }
@@ -519,14 +536,9 @@ func (e *Engine) LocalIP() netip.Addr {
 }
 func (e *Engine) Registry() *registry.Registry { return e.reg }
 
-// ActualControlPort returns the bound UDP control port (useful when ControlPort was 0 in tests).
+// ActualControlPort returns the currently bound UDP control port (updated atomically on NAT rebind).
 func (e *Engine) ActualControlPort() uint16 {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.udpConn == nil {
-		return 0
-	}
-	return uint16(e.udpConn.LocalAddr().(*net.UDPAddr).Port)
+	return uint16(e.ctrlPort.Load())
 }
 
 // Run starts the mesh daemon and blocks until ctx is canceled.
@@ -541,13 +553,20 @@ func (e *Engine) Run(ctx context.Context) error {
 	_ = conn.SetWriteBuffer(4 * 1024 * 1024)
 	actualPort := uint16(conn.LocalAddr().(*net.UDPAddr).Port)
 
+	e.udpConn.Store(conn)
+	e.ctrlPort.Store(uint32(actualPort))
+
 	e.mu.Lock()
-	e.udpConn = conn
+	e.runCtx = ctx
 	e.cfg.ControlPort = actualPort
 	e.selfEndpoints[fmt.Sprintf("127.0.0.1:%d", actualPort)] = true
 	e.refreshSelfEndpointsLocked()
 	e.mu.Unlock()
-	defer conn.Close()
+	defer func() {
+		if c := e.udpConn.Swap(nil); c != nil {
+			_ = c.Close()
+		}
+	}()
 	defer e.relays.Close()
 
 	// Start bounded async PQ handshake worker pool so heavy McEliece/sntrup761 crypto NEVER stalls udpReadLoop!
@@ -636,7 +655,7 @@ func (e *Engine) Run(ctx context.Context) error {
 			true, // implied_port=1 works accurately through NAT!
 			e.cfg.DHTBootstrap,
 			func(addr *net.UDPAddr, data []byte) error {
-				_, err := e.udpConn.WriteToUDP(data, addr)
+				_, err := e.writeUDP(data, addr)
 				return err
 			},
 			e.onCandidateDiscovered,
@@ -807,7 +826,7 @@ func (e *Engine) bindLocalIP(ip netip.Addr) error {
 	e.mu.Unlock()
 
 	e.wgMgr.SetLocalIP(ip)
-	_, _, err := e.reg.Register(ip.String(), e.wgMgr.PublicKey(), e.cfg.Hostname, e.cfg.WGPort, "", "", true)
+	_, _, err := e.reg.Register(ip.String(), e.wgMgr.PublicKey(), e.cfg.Hostname, e.wgMgr.ListenPort(), "", "", true)
 	if err != nil && !errors.Is(err, registry.ErrPubKeyAlreadyBound) {
 		return err
 	}
@@ -1211,8 +1230,8 @@ func (e *Engine) initiatePQBootstrap(remoteAddr *net.UDPAddr, viaRelay crypto.Ke
 		}
 		return
 	}
-	if remoteAddr != nil && e.udpConn != nil {
-		_, _ = e.udpConn.WriteToUDP(msg1, remoteAddr)
+	if remoteAddr != nil {
+		_, _ = e.writeUDP(msg1, remoteAddr)
 	}
 }
 
@@ -1239,19 +1258,32 @@ func (e *Engine) initiatePQHandshake(remote *crypto.CachedPQPeer, remoteAddr *ne
 		e.sendRelayCtrl(viaRelay, remote.WGPub, msg1)
 		return
 	}
-	if remoteAddr != nil && e.udpConn != nil {
-		_, _ = e.udpConn.WriteToUDP(msg1, remoteAddr)
+	if remoteAddr != nil {
+		_, _ = e.writeUDP(msg1, remoteAddr)
 	}
 }
 
 func (e *Engine) udpReadLoop(ctx context.Context) {
 	buf := make([]byte, 65535)
 	for {
-		n, src, err := e.udpConn.ReadFromUDP(buf)
+		conn := e.udpConn.Load()
+		if conn == nil {
+			if ctx.Err() != nil {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		n, src, err := conn.ReadFromUDP(buf)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
+			// Socket was atomically swapped by promoteCanaryUDPConn; immediately read from the new socket.
+			if e.udpConn.Load() != conn {
+				continue
+			}
+			time.Sleep(5 * time.Millisecond)
 			continue
 		}
 		if n == 0 {
@@ -1542,13 +1574,14 @@ func (e *Engine) handleRawRelayFwd(src *net.UDPAddr, pkt []byte) {
 		return
 	}
 
-	if dlvID == 0 || e.udpConn == nil {
+	udpConn := e.currentUDPConn()
+	if dlvID == 0 || udpConn == nil {
 		return
 	}
 	// In-place 5-byte rewrite: [0x0B][fwdCircuitID] -> [0x0C][dlvCircuitID] (ZERO allocation, ZERO copy, ZERO crypto!).
 	pkt[0] = crypto.PacketRawRelayDlv
 	binary.LittleEndian.PutUint32(pkt[1:crypto.RawRelayWGHdrSize], dlvID)
-	if _, err := e.udpConn.WriteToUDP(pkt, destAddr); err == nil {
+	if _, err := udpConn.WriteToUDP(pkt, destAddr); err == nil {
 		e.relayForwarded.Add(1)
 	}
 }
@@ -1660,8 +1693,8 @@ func (e *Engine) handleNoisePacket(src *net.UDPAddr, viaRelay crypto.Key, relaye
 
 	replyFn := func(out []byte) {
 		if viaRelay.IsZero() {
-			if src != nil && e.udpConn != nil {
-				_, _ = e.udpConn.WriteToUDP(out, src)
+			if src != nil {
+				_, _ = e.writeUDP(out, src)
 			}
 		} else {
 			e.sendRelayCtrl(viaRelay, relayedSrcPub, out)
@@ -1706,6 +1739,9 @@ func (e *Engine) handleNoisePacket(src *net.UDPAddr, viaRelay crypto.Key, relaye
 			}
 			return
 		}
+		if viaRelay.IsZero() {
+			e.markDirectCtrlRx()
+		}
 		e.installBootstrapSession(bootSess, src, viaRelay)
 		replyFn(msg2)
 
@@ -1747,6 +1783,9 @@ func (e *Engine) handleNoisePacket(src *net.UDPAddr, viaRelay crypto.Key, relaye
 				e.mu.Unlock()
 			}
 			return
+		}
+		if viaRelay.IsZero() {
+			e.markDirectCtrlRx()
 		}
 		e.installBootstrapSession(bootSess, src, viaRelay)
 
@@ -1807,6 +1846,9 @@ func (e *Engine) handleNoisePacket(src *net.UDPAddr, viaRelay crypto.Key, relaye
 		// WireGuard §6.1 two-stage activation: stage responder session for RX without overwriting
 		// active TX session or kernel WGPairPSK until the Initiator proves receipt of PacketPQResp
 		// by sending its first authenticated PacketTransportData frame!
+		if viaRelay.IsZero() {
+			e.markDirectCtrlRx()
+		}
 		e.stageResponderSession(sess, src, viaRelay, initTS)
 		replyFn(msg2)
 
@@ -1844,6 +1886,9 @@ func (e *Engine) handleNoisePacket(src *net.UDPAddr, viaRelay crypto.Key, relaye
 				e.mu.Unlock()
 			}
 			return
+		}
+		if viaRelay.IsZero() {
+			e.markDirectCtrlRx()
 		}
 		installed := e.installSessionWithMode(sess, src, viaRelay, true)
 		if frame, err := encodeControlFrame(e.buildRegisterMsg(src)); err == nil {
@@ -1886,6 +1931,9 @@ func (e *Engine) handleNoisePacket(src *net.UDPAddr, viaRelay crypto.Key, relaye
 		e.needBootstrapRate[pf.targetPub] = now
 		delete(e.pendingPQFull, initIdx)
 		e.mu.Unlock()
+		if viaRelay.IsZero() {
+			e.markDirectCtrlRx()
+		}
 		e.initiatePQBootstrap(pf.remoteAddr, pf.viaRelay, pf.targetPub)
 
 	case crypto.PacketTransportData:
@@ -1902,6 +1950,9 @@ func (e *Engine) handleNoisePacket(src *net.UDPAddr, viaRelay crypto.Key, relaye
 				e.droppedReplay.Add(1)
 			}
 			return // silent drop
+		}
+		if as.isDirect && viaRelay.IsZero() {
+			e.markDirectCtrlRx()
 		}
 
 		promoted := false
@@ -2363,14 +2414,25 @@ func (e *Engine) handleTransportFrame(fromPub crypto.Key, fromPQID crypto.Key, s
 
 func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *net.UDPAddr, viaRelay crypto.Key, msg *ControlMsg) {
 	// Accept ObservedAddress ONLY from a direct non-LAN peer and strictly validated via netip.ParseAddrPort!
+	publicIPChanged := false
 	if msg.ObservedAddress != "" && viaRelay.IsZero() && src != nil && !e.isPrivateLANIP(src.IP) {
 		if cleanObs, ok := registry.ValidateEndpoint(msg.ObservedAddress); ok {
 			if ap, err := netip.ParseAddrPort(cleanObs); err == nil && (isPublicGlobalIPv4(ap.Addr()) || e.cfg.AllowPrivateDiscovery) {
+				newPubIP := ap.Addr().Unmap().String()
 				e.mu.Lock()
 				e.observedEndpoint = cleanObs
+				e.observedEndpointAt = time.Now()
+				if e.lastObservedPublicIP != "" && e.lastObservedPublicIP != newPubIP {
+					log.Printf("[nat] detected public egress IP change: %s -> %s (observed=%s)", e.lastObservedPublicIP, newPubIP, cleanObs)
+					publicIPChanged = true
+				}
+				e.lastObservedPublicIP = newPubIP
 				e.mu.Unlock()
 			}
 		}
+	}
+	if publicIPChanged {
+		go e.maybeRotateWGListenPort("public-ip-changed")
 	}
 
 	// Merge any reported occupied IPs (strictly validated within subnet, per-peer bounded) for smallest-free-IP discovery
@@ -2599,7 +2661,7 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *
 				log.Printf("[registry] failed to select replacement free IP: %v", err)
 				return
 			}
-			if err := e.reg.ReassignLocalIP(oldIP.String(), nextIP.String(), e.wgMgr.PublicKey(), e.cfg.Hostname, e.cfg.WGPort); err != nil {
+			if err := e.reg.ReassignLocalIP(oldIP.String(), nextIP.String(), e.wgMgr.PublicKey(), e.cfg.Hostname, e.wgMgr.ListenPort()); err != nil {
 				log.Printf("[registry] failed to reassign local IP %s -> %s: %v", oldIP, nextIP, err)
 				return
 			}
@@ -3013,7 +3075,7 @@ func (e *Engine) buildRegisterMsg(src *net.UDPAddr) *ControlMsg {
 		IP:                 ipStr,
 		Hostname:           e.cfg.Hostname,
 		PQKeyID:            e.pqID.PQKeyID.Base64(),
-		WGPort:             e.cfg.WGPort,
+		WGPort:             e.wgMgr.ListenPort(),
 		ControlPort:        e.ActualControlPort(),
 		LANEndpoints:       e.localLANEndpoints(),
 		OccupiedIPs:        e.reg.OccupiedIPs(),
@@ -3074,7 +3136,7 @@ func (e *Engine) buildPeerExchangeMsg(src *net.UDPAddr) *ControlMsg {
 			WGSymmetricNAT:     e.selfWGSymmetricNAT,
 			RawWGCap:           true,
 			LANEndpoints:       selfLANs,
-			WGPort:             e.cfg.WGPort,
+			WGPort:             e.wgMgr.ListenPort(),
 		})
 	}
 	for pk, ps := range e.peers {
@@ -3191,7 +3253,7 @@ func (e *Engine) sendRawFrameToPeer(peerPub crypto.Key, frame []byte, directOnly
 		if len(pkt) == 0 {
 			return false
 		}
-		_, err := e.udpConn.WriteToUDP(pkt, dsAddr)
+		_, err := e.writeUDP(pkt, dsAddr)
 		return err == nil
 	}
 	if directOnly || rsSess == nil || rsRelay.IsZero() {
@@ -3236,7 +3298,7 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 			curHealthyLAN = e.isPrivateLANAddr(ps.directSession.remoteAddr) && now.Sub(ps.lastDirectPong) < 18*time.Second && ps.directFailStreak == 0
 		}
 	}
-	udpConn := e.udpConn
+	udpConn := e.currentUDPConn()
 	e.mu.Unlock()
 
 	// Only drop stale loopback packets right after upgrading to a real non-loopback direct endpoint (or healthy LAN).
@@ -3474,7 +3536,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 			addr := ps.directSession.remoteAddr
 			e.mu.Unlock()
 			if len(pkt) > 0 {
-				_, _ = e.udpConn.WriteToUDP(pkt, addr)
+				_, _ = e.writeUDP(pkt, addr)
 			}
 			e.mu.Lock()
 			ps = e.peers[pk]
@@ -3915,6 +3977,10 @@ func (e *Engine) probeAndEvaluateLinks() {
 	for _, k := range circuitsToRefresh {
 		e.requestRelayCircuit(k.relayPub, k.destPub)
 	}
+
+	// Detect NAT [ASSURED] conntrack blackholes (e.g. egress IP drift keeping old 51821/51831 SNAT alive)
+	// and self-heal via simultaneous A/B ephemeral-port canary verification + atomic UDP socket rebind.
+	e.maybeTriggerNATBlackholeCheck()
 }
 
 func (e *Engine) gossipAndReconnect() {
@@ -4007,6 +4073,11 @@ func (e *Engine) cleanupExpired() {
 				e.deleteBootSessionLocked(idx)
 			}
 		}
+	}
+	// Evict expired observedEndpoint when completely disconnected so status does not show a dead public IP.
+	if e.observedEndpoint != "" && !e.observedEndpointAt.IsZero() && now.Sub(e.observedEndpointAt) > observedEndpointStaleTTL && e.healthyDirectPeerCountLocked(now) == 0 {
+		e.observedEndpoint = ""
+		e.observedEndpointAt = time.Time{}
 	}
 	// Evict stale unregistered session-less gossip peers so malicious Gossip cannot permanently fill e.peers.
 	for pk, ps := range e.peers {
@@ -4482,7 +4553,7 @@ func (e *Engine) Status() StatusSnapshot {
 		PQBootstraps:       e.pqBootstraps.Load(),
 		InfoHash:           discovery.FormatInfoHash(e.InfoHash()),
 		ControlPort:        e.ActualControlPort(),
-		WGPort:             e.cfg.WGPort,
+		WGPort:             e.wgMgr.ListenPort(),
 		ObservedEndpoint:   obsEP,
 		WireGuardConfPath:  e.cfg.WireGuardConf,
 		UptimeSeconds:      int64(time.Since(e.startedAt).Seconds()),
@@ -4496,20 +4567,22 @@ func (e *Engine) Status() StatusSnapshot {
 		RelayTxPackets:     e.relays.TxPackets.Load(),
 		RelayRxPackets:     e.relays.RxPackets.Load(),
 		RelayForwardedPkts: e.relayForwarded.Load(),
+		UDPRebinds:         e.udpRebinds.Load(),
+		WGPortRotations:    e.wgPortRotations.Load(),
 		Peers:              peerList,
 		Conflicts:          len(e.reg.Conflicts()),
 	}
 }
 
 func (e *Engine) isLocalBehindNATLocked() bool {
-	if e.observedEndpoint == "" || e.udpConn == nil {
+	localPort := int(e.ctrlPort.Load())
+	if e.observedEndpoint == "" || localPort == 0 {
 		return false
 	}
 	_, portStr, err := net.SplitHostPort(e.observedEndpoint)
 	if err != nil {
 		return false
 	}
-	localPort := e.udpConn.LocalAddr().(*net.UDPAddr).Port
 	return portStr != fmt.Sprintf("%d", localPort)
 }
 
@@ -4571,10 +4644,10 @@ func (e *Engine) isPrivateLANAddr(u *net.UDPAddr) bool {
 }
 
 func (e *Engine) refreshSelfEndpointsLocked() {
-	if e.udpConn == nil {
+	port := int(e.ctrlPort.Load())
+	if port == 0 {
 		return
 	}
-	port := e.udpConn.LocalAddr().(*net.UDPAddr).Port
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return

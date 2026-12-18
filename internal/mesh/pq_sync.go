@@ -101,8 +101,8 @@ func (e *Engine) sendOnSession(as *activeSession, frame []byte) {
 	isDirect := as.isDirect
 	addr := as.remoteAddr
 	viaRelay := as.viaRelay
-	udpConn := e.udpConn
 	e.mu.Unlock()
+	udpConn := e.currentUDPConn()
 	if sess == nil {
 		return
 	}

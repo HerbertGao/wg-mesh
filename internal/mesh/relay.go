@@ -16,7 +16,7 @@ import (
 // local WireGuard port (127.0.0.1:<localWGPort>), and outbound injections are ALWAYS sent strictly
 // to that fixed localWGAddr so unprivileged local processes cannot hijack or inject traffic.
 type RelayProxyManager struct {
-	localWGAddr *net.UDPAddr
+	localWGAddr atomic.Pointer[net.UDPAddr]
 	onOutbound  func(destPub crypto.Key, wgPacket []byte)
 
 	mu      sync.RWMutex
@@ -38,11 +38,29 @@ type peerRelayProxy struct {
 }
 
 func NewRelayProxyManager(localWGPort uint16, onOutbound func(destPub crypto.Key, wgPacket []byte)) *RelayProxyManager {
-	return &RelayProxyManager{
-		localWGAddr: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(localWGPort)},
-		onOutbound:  onOutbound,
-		proxies:     make(map[crypto.Key]*peerRelayProxy),
+	m := &RelayProxyManager{
+		onOutbound: onOutbound,
+		proxies:    make(map[crypto.Key]*peerRelayProxy),
 	}
+	m.localWGAddr.Store(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(localWGPort)})
+	return m
+}
+
+// SetLocalWGPort atomically updates the pinned local WireGuard loopback port
+// (e.g., after kernel WireGuard ListenPort rotation on public egress IP drift).
+func (m *RelayProxyManager) SetLocalWGPort(port uint16) {
+	if port == 0 {
+		return
+	}
+	m.localWGAddr.Store(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)})
+}
+
+// LocalWGPort returns the currently pinned local WireGuard loopback port.
+func (m *RelayProxyManager) LocalWGPort() uint16 {
+	if a := m.localWGAddr.Load(); a != nil && a.Port > 0 {
+		return uint16(a.Port)
+	}
+	return 0
 }
 
 // GetOrCreate returns the local loopback endpoint ("127.0.0.1:<port>") dedicated to peerPub.
@@ -84,7 +102,8 @@ func (m *RelayProxyManager) readLoop(p *peerRelayProxy) {
 		}
 		// Strictly enforce loopback IP AND exact local WireGuard listen port!
 		// Never allow arbitrary local ports to send or overwrite the target wgAddr.
-		if src == nil || !src.IP.IsLoopback() || m.localWGAddr == nil || m.localWGAddr.Port == 0 || src.Port != m.localWGAddr.Port {
+		localWG := m.localWGAddr.Load()
+		if src == nil || !src.IP.IsLoopback() || localWG == nil || localWG.Port == 0 || src.Port != localWG.Port {
 			m.DroppedInvalidSource.Add(1)
 			continue
 		}
@@ -118,7 +137,7 @@ func (m *RelayProxyManager) InjectFromRelay(srcPub crypto.Key, wgPacket []byte) 
 	if p == nil || p.closed.Load() {
 		return fmt.Errorf("proxy closed")
 	}
-	target := m.localWGAddr
+	target := m.localWGAddr.Load()
 	if target == nil || target.Port == 0 {
 		return nil
 	}

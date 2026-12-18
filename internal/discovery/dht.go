@@ -131,6 +131,24 @@ func (c *DHTClient) SetInfoHashProvider(fn InfoHashProvider) {
 	c.mu.Unlock()
 }
 
+// SetAnnouncePort updates the UDP control port reported in DHT announce_peer messages
+// (e.g., after an automatic NAT conntrack blackhole socket rebind).
+func (c *DHTClient) SetAnnouncePort(port uint16) {
+	if port == 0 {
+		return
+	}
+	c.mu.Lock()
+	c.announcePrt = port
+	c.mu.Unlock()
+}
+
+func (c *DHTClient) currentAnnouncePort() uint16 {
+	c.mu.Lock()
+	p := c.announcePrt
+	c.mu.Unlock()
+	return p
+}
+
 func (c *DHTClient) currentInfoHashWindow() InfoHashWindow {
 	c.mu.Lock()
 	fn := c.infoHashFn
@@ -748,7 +766,7 @@ func (c *DHTClient) announceForHash(ctx context.Context, targetIH [20]byte, doAn
 				"id":           c.nodeID[:],
 				"implied_port": implied,
 				"info_hash":    targetIH[:],
-				"port":         int(c.announcePrt),
+				"port":         int(c.currentAnnouncePort()),
 				"token":        entry.token,
 			})
 			if err == nil {
