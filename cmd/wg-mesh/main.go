@@ -10,10 +10,8 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/vincent-163/wg-mesh/internal/crypto"
@@ -138,7 +136,8 @@ func cmdRun(args []string) {
 	pskFile := fs.String("psk-file", "", "Path to file containing master PSK (e.g. /etc/wg-mesh/psk.key)")
 	subnet := fs.String("subnet", "192.168.38.0/24", "Mesh IPv4 CIDR subnet")
 	iface := fs.String("iface", "wg-mesh0", "WireGuard network interface name")
-	stateDir := fs.String("state-dir", "/etc/wg-mesh", "State directory for wireguard.conf, ip-registry.json, socket")
+	stateDir := fs.String("state-dir", defaultCLIStateDir(), "State directory for wireguard.conf, ip-registry.json, socket")
+	logFile := fs.String("log-file", "", "Optional log file path (useful when running as a Windows Service)")
 	hostname := fs.String("hostname", "", "Node hostname (default: system hostname)")
 	ctrlPort := fs.Int("control-port", 51821, "UDP port for Noise control plane + BEP 5 DHT")
 	wgPort := fs.Int("wg-port", 51820, "UDP ListenPort for WireGuard data plane")
@@ -166,6 +165,18 @@ func cmdRun(args []string) {
 
 	if err := wg.ValidateInterfaceName(*iface); err != nil {
 		log.Fatalf("invalid --iface: %v", err)
+	}
+
+	if *logFile != "" {
+		if err := os.MkdirAll(filepath.Dir(*logFile), 0o700); err != nil {
+			log.Fatalf("mkdir log dir: %v", err)
+		}
+		lf, err := os.OpenFile(*logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			log.Fatalf("open log file %s: %v", *logFile, err)
+		}
+		defer lf.Close()
+		log.SetOutput(lf)
 	}
 
 	psk, err := loadPSK(*pskStr, *pskFile)
@@ -217,10 +228,7 @@ func cmdRun(args []string) {
 		log.Fatalf("init engine: %v", err)
 	}
 
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer cancel()
-
-	if err := eng.Run(ctx); err != nil && err != context.Canceled {
+	if err := runDaemon("wg-mesh-"+*iface, eng.Run); err != nil && err != context.Canceled {
 		log.Fatalf("engine error: %v", err)
 	}
 }
@@ -258,7 +266,7 @@ func unixHTTPGet(socketPath, endpoint string) ([]byte, error) {
 
 func cmdStatus(args []string) {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
-	sock := fs.String("socket", "/etc/wg-mesh/wg-mesh.sock", "Unix socket path")
+	sock := fs.String("socket", defaultCLISocketPath(), "Unix socket path")
 	asJSON := fs.Bool("json", false, "Output raw JSON")
 	_ = fs.Parse(args)
 
@@ -325,7 +333,7 @@ func cmdStatus(args []string) {
 
 func cmdRegistry(args []string) {
 	fs := flag.NewFlagSet("registry", flag.ExitOnError)
-	sock := fs.String("socket", "/etc/wg-mesh/wg-mesh.sock", "Unix socket path")
+	sock := fs.String("socket", defaultCLISocketPath(), "Unix socket path")
 	_ = fs.Parse(args)
 
 	body, err := unixHTTPGet(*sock, "/registry")

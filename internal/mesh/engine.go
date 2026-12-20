@@ -98,7 +98,7 @@ func (c *Config) applyDefaults() {
 		c.Interface = "wg-mesh0"
 	}
 	if c.StateDir == "" {
-		c.StateDir = "/etc/wg-mesh"
+		c.StateDir = defaultStateDir()
 	}
 	if c.WireGuardConf == "" {
 		c.WireGuardConf = filepath.Join(c.StateDir, "wireguard.conf")
@@ -558,6 +558,9 @@ func (e *Engine) Run(ctx context.Context) error {
 
 	e.udpConn.Store(conn)
 	e.ctrlPort.Store(uint32(actualPort))
+	defer func() {
+		_ = e.wgMgr.Close()
+	}()
 
 	e.mu.Lock()
 	e.runCtx = ctx
@@ -4671,6 +4674,7 @@ func isIgnoredLANInterface(name string) bool {
 	for _, pfx := range []string{
 		"lo", "wg", "tun", "tap", "docker", "br-", "veth", "ve-", "virbr", "nsu",
 		"cni", "flannel", "tailscale", "zt", "utun", "dummy", "ifb", "rmnet",
+		"vethernet", "wsl", "bluetooth", "loopback",
 	} {
 		if strings.HasPrefix(low, pfx) {
 			return true
