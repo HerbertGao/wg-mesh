@@ -511,6 +511,70 @@ func TestPublicIPChangeRotatesWGListenPortAndClearsStaleWGEP(t *testing.T) {
 	}
 }
 
+func TestMultiEgressPolicyRoutingDoesNotRotateWGListenPort(t *testing.T) {
+	psk, err := crypto.GeneratePSK()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	node := startNATTestEngine(t, Config{
+		PSK:                  psk,
+		Subnet:               "192.168.97.0/24",
+		Interface:            "wg-pbr",
+		StateDir:             t.TempDir(),
+		Hostname:             "nat-pbr-lan",
+		ControlPort:          0,
+		WGPort:               58960,
+		PinnedIP:             "192.168.97.25",
+		DryRunWG:             true,
+		EnableDHT:            false,
+		EnableTracker:        false,
+		EnableLANDiscovery:   false,
+		WGPortRotateCooldown: 50 * time.Millisecond,
+	}, false)
+
+	_, peerDomestic, _ := crypto.GenerateKeyPair()
+	_, pqDomestic, _ := crypto.GenerateKeyPair()
+	srcDomestic := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 10), Port: 51821}
+
+	_, peerOverseas, _ := crypto.GenerateKeyPair()
+	_, pqOverseas, _ := crypto.GenerateKeyPair()
+	srcOverseas := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 20), Port: 51821}
+
+	// Simulate policy-based routing: domestic peer sees egress A, overseas peer sees egress B.
+	for i := 0; i < 6; i++ {
+		node.handleControlMsg(peerDomestic, pqDomestic, srcDomestic, crypto.Key{}, &ControlMsg{
+			Type:            MsgRegisterAck,
+			ObservedAddress: "203.0.113.10:50001",
+		})
+		node.handleControlMsg(peerOverseas, pqOverseas, srcOverseas, crypto.Key{}, &ControlMsg{
+			Type:            MsgRegisterAck,
+			ObservedAddress: "198.51.100.77:30002",
+		})
+		time.Sleep(15 * time.Millisecond)
+	}
+	// Even if one observer transiently flips to the OTHER already-known coexisting egress IP, still no rotation!
+	node.handleControlMsg(peerDomestic, pqDomestic, srcDomestic, crypto.Key{}, &ControlMsg{
+		Type:            MsgRegisterAck,
+		ObservedAddress: "198.51.100.77:30009",
+	})
+	time.Sleep(80 * time.Millisecond)
+
+	if node.wgMgr.ListenPort() != 58960 || node.Status().WGPortRotations != 0 {
+		t.Fatalf("multi-egress policy routing must NOT rotate WG ListenPort, got port=%d rotations=%d",
+			node.wgMgr.ListenPort(), node.Status().WGPortRotations)
+	}
+
+	// True egress IP drift to a brand-new unseen public IP MUST still rotate WG ListenPort once!
+	node.handleControlMsg(peerDomestic, pqDomestic, srcDomestic, crypto.Key{}, &ControlMsg{
+		Type:            MsgRegisterAck,
+		ObservedAddress: "192.0.2.88:41234",
+	})
+	waitUntil(t, 5*time.Second, "WG ListenPort rotates on genuinely new egress IP", func() bool {
+		return node.Status().WGPortRotations == 1 && node.wgMgr.ListenPort() != 58960
+	})
+}
+
 func TestRelayProxyManagerDynamicLocalWGPort(t *testing.T) {
 	wg1, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {

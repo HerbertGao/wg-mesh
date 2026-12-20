@@ -301,10 +301,11 @@ type Engine struct {
 	localIP              netip.Addr
 	localIPLocked        bool // true once at least one peer accepted our IP or pinned/persisted
 	localPeerAckCount    int
-	observedEndpoint     string
-	observedEndpointAt   time.Time
-	lastObservedPublicIP string
-	blackholeSince       time.Time
+	observedEndpoint       string
+	observedEndpointAt     time.Time
+	observedPublicIPByPeer map[crypto.Key]observedWGEPEntry // per-observer public egress IP (prevents multi-egress PBR false rotation)
+	recentObservedPubIPs   map[string]time.Time             // all public egress IPs seen across observers within 10m
+	blackholeSince         time.Time
 	lastNATRebindAttempt time.Time
 	lastWGPortRotate     time.Time
 	hasPublicIPv4Fn      func() bool // test hook; nil uses live net.Interfaces()
@@ -431,7 +432,9 @@ func NewEngine(cfg Config) (*Engine, error) {
 		txRelayCircuits:      make(map[txRelayCircuitKey]*txRelayCircuit),
 		rxRelayCircuits:      make(map[rxRelayCircuitKey]*rxRelayCircuit),
 		relayInvalidMisses:   make(map[string]*relayMissCounter),
-		selfObservedWGEPs:  make(map[crypto.Key]observedWGEPEntry),
+		selfObservedWGEPs:      make(map[crypto.Key]observedWGEPEntry),
+		observedPublicIPByPeer: make(map[crypto.Key]observedWGEPEntry),
+		recentObservedPubIPs:   make(map[string]time.Time),
 		wgStatsCache:       make(map[string]wg.PeerRuntimeStats),
 		candidates:         make(map[string]time.Time),
 		candidateFails:     make(map[string]int),
@@ -2434,19 +2437,36 @@ func (e *Engine) handleTransportFrame(fromPub crypto.Key, fromPQID crypto.Key, s
 
 func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *net.UDPAddr, viaRelay crypto.Key, msg *ControlMsg) {
 	// Accept ObservedAddress ONLY from a direct non-LAN peer and strictly validated via netip.ParseAddrPort!
+	// Track public egress IP PER observer peer (and remember coexisting egress IPs across peers for 10m)
+	// so routers with policy-based routing / split domestic-vs-overseas egress NEVER trigger false 30s WG
+	// ListenPort rotation loops! Only a genuinely new public IP reported by the SAME observer rotates WG port.
 	publicIPChanged := false
 	if msg.ObservedAddress != "" && viaRelay.IsZero() && src != nil && !e.isPrivateLANIP(src.IP) {
 		if cleanObs, ok := registry.ValidateEndpoint(msg.ObservedAddress); ok {
 			if ap, err := netip.ParseAddrPort(cleanObs); err == nil && (isPublicGlobalIPv4(ap.Addr()) || e.cfg.AllowPrivateDiscovery) {
 				newPubIP := ap.Addr().Unmap().String()
+				nowObs := time.Now()
 				e.mu.Lock()
 				e.observedEndpoint = cleanObs
-				e.observedEndpointAt = time.Now()
-				if e.lastObservedPublicIP != "" && e.lastObservedPublicIP != newPubIP {
-					log.Printf("[nat] detected public egress IP change: %s -> %s (observed=%s)", e.lastObservedPublicIP, newPubIP, cleanObs)
+				e.observedEndpointAt = nowObs
+				if e.observedPublicIPByPeer == nil {
+					e.observedPublicIPByPeer = make(map[crypto.Key]observedWGEPEntry)
+				}
+				if e.recentObservedPubIPs == nil {
+					e.recentObservedPubIPs = make(map[string]time.Time)
+				}
+				prevByPeer, hadPrev := e.observedPublicIPByPeer[fromPub]
+				seenAt, seenRecently := e.recentObservedPubIPs[newPubIP]
+				if seenRecently && nowObs.Sub(seenAt) > 10*time.Minute {
+					seenRecently = false
+				}
+				if hadPrev && prevByPeer.ep != "" && prevByPeer.ep != newPubIP && !seenRecently {
+					log.Printf("[nat] detected public egress IP change via peer=%s: %s -> %s (observed=%s)",
+						fromPub.Short(), prevByPeer.ep, newPubIP, cleanObs)
 					publicIPChanged = true
 				}
-				e.lastObservedPublicIP = newPubIP
+				e.observedPublicIPByPeer[fromPub] = observedWGEPEntry{ep: newPubIP, seenAt: nowObs}
+				e.recentObservedPubIPs[newPubIP] = nowObs
 				e.mu.Unlock()
 			}
 		}
@@ -3628,6 +3648,9 @@ func (e *Engine) probeAndEvaluateLinks() {
 			!ps.lastPQRekey.IsZero() && now.Sub(ps.lastPQRekey) >= 60*time.Second &&
 			(wsPre.LatestHandshake.IsZero() || now.Sub(wsPre.LatestHandshake) > 3*time.Minute+30*time.Second)
 		rekeyCooldown := 15 * time.Second
+		if rekeyIntv > 0 && rekeyIntv < rekeyCooldown {
+			rekeyCooldown = rekeyIntv
+		}
 		if wgHandshakeStale && !periodicRekeyDue {
 			rekeyCooldown = 60 * time.Second
 		}
@@ -4181,6 +4204,16 @@ func (e *Engine) cleanupExpired() {
 	}
 	if len(e.selfObservedWGEPs) > 0 {
 		e.recomputeSelfObservedWGEPLocked(now)
+	}
+	for pk, ent := range e.observedPublicIPByPeer {
+		if now.Sub(ent.seenAt) > 15*time.Minute {
+			delete(e.observedPublicIPByPeer, pk)
+		}
+	}
+	for ipStr, ts := range e.recentObservedPubIPs {
+		if now.Sub(ts) > 10*time.Minute {
+			delete(e.recentObservedPubIPs, ipStr)
+		}
 	}
 	for ep, ts := range e.candidates {
 		if now.Sub(ts) > 30*time.Minute {
