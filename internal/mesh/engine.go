@@ -570,13 +570,16 @@ func (e *Engine) Run(ctx context.Context) error {
 	defer e.relays.Close()
 
 	// Start bounded async PQ handshake worker pool so heavy McEliece/sntrup761 crypto NEVER stalls udpReadLoop!
+	// On single-core embedded CPUs (e.g. ARMv7 Cortex-A7), keep exactly 1 handshake worker so concurrent
+	// pure-Go PQ KEM ops cannot starve udpReadLoop / ping-pong / kernel WG control ticks.
 	numWorkers := runtime.NumCPU()
-	if numWorkers < 2 {
-		numWorkers = 2
+	if numWorkers < 1 {
+		numWorkers = 1
 	}
 	if numWorkers > 4 {
 		numWorkers = 4
 	}
+	singleCore := runtime.NumCPU() <= 1
 	e.hsRunning.Store(true)
 	for i := 0; i < numWorkers; i++ {
 		e.hsWg.Add(1)
@@ -604,6 +607,15 @@ func (e *Engine) Run(ctx context.Context) error {
 				return
 			case fn := <-e.discCh:
 				if fn != nil {
+					if singleCore && len(e.hsCh) > 0 {
+						// On 1-core CPUs, let active peer handshakes drain before running speculative
+						// external Tracker/DHT probes so ping/pong and peer setup never starve.
+						select {
+						case <-ctx.Done():
+							return
+						case <-time.After(250 * time.Millisecond):
+						}
+					}
 					fn()
 				}
 			}
@@ -869,13 +881,22 @@ func (e *Engine) submitDiscoveryTask(fn func()) bool {
 
 func (e *Engine) allowExternalDiscoveryDial() bool {
 	now := time.Now()
+	rate := 10.0
+	burst := 20.0
+	if runtime.NumCPU() <= 1 {
+		rate = 1.5
+		burst = 4.0
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.discRateTokens > burst {
+		e.discRateTokens = burst
+	}
 	elapsed := now.Sub(e.discRateLast).Seconds()
 	if elapsed > 0 {
-		e.discRateTokens += elapsed * 10.0 // 10 external discovery dials/sec steady state
-		if e.discRateTokens > 20.0 {
-			e.discRateTokens = 20.0
+		e.discRateTokens += elapsed * rate
+		if e.discRateTokens > burst {
+			e.discRateTokens = burst
 		}
 		e.discRateLast = now
 	}
@@ -2109,7 +2130,6 @@ func (e *Engine) installSessionWithMode(sess *crypto.TransportSession, src *net.
 		ps.pqKeyID = sess.RemotePQKeyID
 		ps.pqHandshakeCount++
 		ps.lastPQRekey = time.Now()
-		ps.lastPQRekeyAttempt = time.Time{}
 		if sess.WGPairPSK.IsZero() {
 			return
 		}
@@ -3553,8 +3573,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 		// establish a fresh relayed PQ-1RTT session via the current healthy bestRelay!
 		needRelayedSession := !directCtrlHealthy && !bestRelay.IsZero() &&
 			(!relayedCtrlHealthy || (ps.linkMode == "relay" && !ps.activeRelay.IsZero() && ps.relayedSession != nil && ps.relayedSession.viaRelay != ps.activeRelay))
-		if needRelayedSession && now.Sub(ps.lastRelayedAttempt) > 4*time.Second {
-			ps.lastRelayedAttempt = now
+		if needRelayedSession && (ps.lastRelayedAttempt.IsZero() || now.Sub(ps.lastRelayedAttempt) > 12*time.Second) {
 			targetPK := pk
 			relayPK := bestRelay
 			if ps.linkMode == "relay" && !ps.activeRelay.IsZero() {
@@ -3562,18 +3581,36 @@ func (e *Engine) probeAndEvaluateLinks() {
 					relayPK = ps.activeRelay
 				}
 			}
-			e.mu.Unlock()
-			e.submitHandshakeTask(func() {
-				e.initiateRelayedHandshake(targetPK, relayPK)
-			})
-			e.mu.Lock()
-			ps = e.peers[pk]
-			if ps == nil {
-				e.mu.Unlock()
-				continue
+			inFlightRelayed := false
+			for _, pf := range e.pendingPQFull {
+				if pf.viaRelay == relayPK && pf.targetPub == targetPK && now.Sub(pf.createdAt) < 10*time.Second {
+					inFlightRelayed = true
+					break
+				}
 			}
-			directCtrlHealthy = ps.directSession != nil && now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4
-			relayedCtrlHealthy = e.isRelayedSessionHealthyLocked(ps, now)
+			if !inFlightRelayed {
+				for _, pb := range e.pendingPQBoot {
+					if pb.viaRelay == relayPK && pb.targetPub == targetPK && now.Sub(pb.createdAt) < 10*time.Second {
+						inFlightRelayed = true
+						break
+					}
+				}
+			}
+			if !inFlightRelayed {
+				ps.lastRelayedAttempt = now
+				e.mu.Unlock()
+				e.submitHandshakeTask(func() {
+					e.initiateRelayedHandshake(targetPK, relayPK)
+				})
+				e.mu.Lock()
+				ps = e.peers[pk]
+				if ps == nil {
+					e.mu.Unlock()
+					continue
+				}
+				directCtrlHealthy = ps.directSession != nil && now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4
+				relayedCtrlHealthy = e.isRelayedSessionHealthyLocked(ps, now)
+			}
 		}
 
 		// 2b. Periodic 1-RTT PQ Rekey (WireGuard-style forward secrecy + WG PresharedKey rotation)
@@ -3585,11 +3622,14 @@ func (e *Engine) probeAndEvaluateLinks() {
 		}
 		periodicRekeyDue := rekeyIntv > 0 && !ps.lastPQRekey.IsZero() && now.Sub(ps.lastPQRekey) >= rekeyIntv
 		wsPre, hasWGStatsPre := wgStats[pk.Base64()]
+		// Give kernel WireGuard at least 60s after a fresh PQ handshake/PSK install before diagnosing a stale
+		// handshake (and avoid colliding with the 60s native-WG -> direct-nat fallback window).
 		wgHandshakeStale := !e.cfg.DryRunWG && ps.ip != "" && hasWGStatsPre && (directCtrlHealthy || relayedCtrlHealthy) &&
+			!ps.lastPQRekey.IsZero() && now.Sub(ps.lastPQRekey) >= 60*time.Second &&
 			(wsPre.LatestHandshake.IsZero() || now.Sub(wsPre.LatestHandshake) > 3*time.Minute+30*time.Second)
 		rekeyCooldown := 15 * time.Second
 		if wgHandshakeStale && !periodicRekeyDue {
-			rekeyCooldown = 45 * time.Second
+			rekeyCooldown = 60 * time.Second
 		}
 		if (periodicRekeyDue || wgHandshakeStale) &&
 			(ps.lastPQRekeyAttempt.IsZero() || now.Sub(ps.lastPQRekeyAttempt) >= rekeyCooldown) {
