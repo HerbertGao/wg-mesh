@@ -2294,3 +2294,172 @@ func TestTransportAndDiscoveryOptimizations_P0P1P2(t *testing.T) {
 		t.Fatalf("expected relay failover to fakeRelay2 and stale relayedSession cleared (relay=%s cleared=%v)", relayAfterFailover.Short(), staleRelayedCleared)
 	}
 }
+
+// TestPQStormPreventionBackoffAndRelayStability verifies all fixes for mobile/NAT PQ-1RTT CPU storms:
+//  1. Healthy relayedSession via R1 while local activeRelay == R2 MUST NOT trigger a relayed PQ-1RTT ping-pong storm.
+//  2. Installing a new directSession MUST clear stale pendingPings so old pings cannot blow up directFailStreak.
+//  3. Failed direct-recovery / bootstrap / cross-site LAN probes MUST back off beyond 12s instead of hammering PQ KEM.
+//  4. Stale MsgLinkHint("direct-nat") MUST NOT yank a degraded relay peer back to direct-nat.
+func TestPQStormPreventionBackoffAndRelayStability(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	psk, _ := crypto.GeneratePSK()
+	nodeA := startNode(t, ctx, Config{
+		PSK:                   psk,
+		Hostname:              "storm-a",
+		StateDir:              t.TempDir(),
+		ControlPort:           0,
+		WGPort:                56920,
+		PinnedIP:              "192.168.38.1",
+		EnableDHT:             false,
+		EnableTracker:         false,
+		DryRunWG:              true,
+		AllowRelay:            true,
+		LinkProbeIntv:         10 * time.Second,
+		PQRekeyIntv:           10 * time.Minute,
+		AllowPrivateDiscovery: true,
+	})
+	addrA := fmt.Sprintf("127.0.0.1:%d", nodeA.ActualControlPort())
+
+	nodeB := startNode(t, ctx, Config{
+		PSK:                   psk,
+		Hostname:              "storm-b",
+		StateDir:              t.TempDir(),
+		ControlPort:           0,
+		WGPort:                56921,
+		PinnedIP:              "192.168.38.2",
+		EnableDHT:             false,
+		EnableTracker:         false,
+		BootstrapPeers:        []string{addrA},
+		DryRunWG:              true,
+		AllowRelay:            true,
+		LinkProbeIntv:         10 * time.Second,
+		PQRekeyIntv:           10 * time.Minute,
+		AllowPrivateDiscovery: true,
+	})
+
+	waitUntil(t, 12*time.Second, "A and B complete initial PQ-1RTT handshake", func() bool {
+		return nodeA.Status().PQHandshakes >= 1 && nodeB.Status().PQHandshakes >= 1
+	})
+
+	// 1. Relay Ping-Pong prevention: peer B is in relay mode with healthy relayedSession via fakeRelay1,
+	//    while nodeA's activeRelay is fakeRelay2. probeAndEvaluateLinks() MUST NOT initiate a new relayed handshake!
+	now := time.Now()
+	var fakeRelay1, fakeRelay2 crypto.Key
+	fakeRelay1[0], fakeRelay2[0] = 0xA1, 0xA2
+	nodeA.mu.Lock()
+	r1 := nodeA.getOrCreatePeerLocked(fakeRelay1)
+	r1.directSession = &activeSession{
+		sess:       &crypto.TransportSession{RemotePub: fakeRelay1},
+		remoteAddr: &net.UDPAddr{IP: net.IPv4(198, 51, 100, 11), Port: 51831},
+		isDirect:   true,
+		lastUsed:   now,
+	}
+	r1.lastDirectPong = now
+	r1.directRTTMs = 60
+
+	r2 := nodeA.getOrCreatePeerLocked(fakeRelay2)
+	r2.directSession = &activeSession{
+		sess:       &crypto.TransportSession{RemotePub: fakeRelay2},
+		remoteAddr: &net.UDPAddr{IP: net.IPv4(198, 51, 100, 12), Port: 51831},
+		isDirect:   true,
+		lastUsed:   now,
+	}
+	r2.lastDirectPong = now
+	r2.directRTTMs = 20
+
+	psB := nodeA.peers[nodeB.PublicKey()]
+	psB.lastDirectPong = now.Add(-45 * time.Second)
+	psB.directFailStreak = 5
+	psB.linkMode = "relay"
+	psB.activeRelay = fakeRelay2
+	psB.relayCandidates[fakeRelay1] = relayCandidate{rttMs: 60, lastSeen: now}
+	psB.relayCandidates[fakeRelay2] = relayCandidate{rttMs: 20, lastSeen: now}
+	psB.relayedSession = &activeSession{
+		sess:     &crypto.TransportSession{RemotePub: nodeB.PublicKey()},
+		viaRelay: fakeRelay1,
+		lastUsed: now,
+	}
+	psB.lastRelayedAttempt = time.Time{}
+	pendingBefore := len(nodeA.pendingPQFull) + len(nodeA.pendingPQBoot)
+	nodeA.mu.Unlock()
+
+	nodeA.probeAndEvaluateLinks()
+
+	nodeA.mu.Lock()
+	psB = nodeA.peers[nodeB.PublicKey()]
+	relayedAttempted := !psB.lastRelayedAttempt.IsZero()
+	pendingAfter := len(nodeA.pendingPQFull) + len(nodeA.pendingPQBoot)
+	nodeA.mu.Unlock()
+	if relayedAttempted || pendingAfter > pendingBefore {
+		t.Fatalf("healthy relayedSession via R1 with activeRelay==R2 triggered redundant relayed PQ handshake (attempted=%v pending %d->%d)",
+			relayedAttempted, pendingBefore, pendingAfter)
+	}
+
+	// 2. Stale MsgLinkHint("direct-nat") MUST NOT override degraded relay mode when !directCtrlHealthy.
+	nodeA.mu.Lock()
+	psB = nodeA.peers[nodeB.PublicKey()]
+	psB.lastDirectPong = time.Now().Add(-45 * time.Second)
+	psB.directFailStreak = 5
+	psB.linkMode = "relay"
+	psB.lastLinkSwitch = time.Now()
+	pqIDB := psB.pqKeyID
+	nodeA.mu.Unlock()
+	nodeA.handleControlMsg(nodeB.PublicKey(), pqIDB, &net.UDPAddr{IP: net.IPv4(198, 51, 100, 50), Port: 51831}, crypto.Key{}, &ControlMsg{
+		Type:     MsgLinkHint,
+		LinkMode: "direct-nat",
+	})
+	nodeA.mu.Lock()
+	modeAfterStaleHint := nodeA.peers[nodeB.PublicKey()].linkMode
+	nodeA.mu.Unlock()
+	if modeAfterStaleHint != "relay" {
+		t.Fatalf("stale MsgLinkHint overrode degraded relay mode to %q", modeAfterStaleHint)
+	}
+
+	// 3. Stale pendingPings MUST be cleared when installing a fresh direct session so they cannot expire
+	//    on the next probe tick and kill the new direct session.
+	nodeA.mu.Lock()
+	psB = nodeA.peers[nodeB.PublicKey()]
+	psB.pendingPings[9001] = now.Add(-20 * time.Second)
+	psB.pendingPings[9002] = now.Add(-18 * time.Second)
+	psB.pendingPings[9003] = now.Add(-15 * time.Second)
+	nodeA.mu.Unlock()
+
+	freshSess := &crypto.TransportSession{
+		LocalIndex:    77777,
+		RemoteIndex:   88888,
+		RemotePub:     nodeB.PublicKey(),
+		RemotePQKeyID: psB.pqKeyID,
+		IsPQFull:      true,
+	}
+	nodeA.installSessionWithMode(freshSess, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(nodeB.ActualControlPort())}, crypto.Key{}, false)
+
+	nodeA.mu.Lock()
+	remainingPending := len(nodeA.peers[nodeB.PublicKey()].pendingPings)
+	nodeA.mu.Unlock()
+	if remainingPending != 0 {
+		t.Fatalf("expected installSessionWithMode(direct) to clear stale pendingPings, got %d remaining", remainingPending)
+	}
+
+	// 4. Exponential backoff for unreachable direct-recovery & bootstrap endpoints MUST exceed 12s!
+	deadEP := "198.51.100.250:51831"
+	nodeA.mu.Lock()
+	nodeA.candidates[deadEP] = now.Add(-20 * time.Second) // 20s ago (> old 12s cap!)
+	nodeA.candidateFails[deadEP] = 5                      // expects 160s backoff
+	pendingBeforeBackoff := len(nodeA.pendingPQFull) + len(nodeA.pendingPQBoot)
+	nodeA.mu.Unlock()
+
+	nodeA.dialCandidateAddress(deadEP, "direct-recovery")
+	nodeA.dialCandidateAddress(deadEP, "hole-punch")
+	nodeA.dialCandidateAddress(deadEP, "bootstrap")
+
+	nodeA.mu.Lock()
+	pendingAfterBackoff := len(nodeA.pendingPQFull) + len(nodeA.pendingPQBoot)
+	failsAfterBackoff := nodeA.candidateFails[deadEP]
+	nodeA.mu.Unlock()
+	if pendingAfterBackoff != pendingBeforeBackoff || failsAfterBackoff != 5 {
+		t.Fatalf("expected direct-recovery/hole-punch/bootstrap to honor >12s exponential backoff (pending %d->%d, fails=%d)",
+			pendingBeforeBackoff, pendingAfterBackoff, failsAfterBackoff)
+	}
+}

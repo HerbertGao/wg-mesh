@@ -252,7 +252,10 @@ type peerState struct {
 	relayBetterStreak   int
 	pendingPings        map[uint64]time.Time
 	lastDirectAttempt   time.Time
+	directRecoveryFails int
 	lastRelayedAttempt  time.Time
+	relayedFailStreak   int
+	staleWGResyncStreak int
 	directEnteredAt     time.Time
 	directInitRx        uint64
 	directInitHS        time.Time
@@ -1103,6 +1106,14 @@ func (e *Engine) dialCandidateAddress(addrStr string, source string) {
 			}
 		}
 	}
+	// Also avoid re-dialing an endpoint whose PQ-1RTT direct session was just established within 8s.
+	for _, ps := range e.peers {
+		if ps.directSession != nil && ps.directSession.remoteAddr != nil &&
+			ps.directSession.remoteAddr.String() == norm && !ps.lastPQRekey.IsZero() && now.Sub(ps.lastPQRekey) < 8*time.Second {
+			e.mu.Unlock()
+			return
+		}
+	}
 	// Deduplicate in-flight handshakes already sent to this exact endpoint within the last 4s.
 	for _, pf := range e.pendingPQFull {
 		if pf.viaRelay.IsZero() && pf.remoteAddr != nil && pf.remoteAddr.String() == norm && now.Sub(pf.createdAt) < 4*time.Second {
@@ -1117,28 +1128,66 @@ func (e *Engine) dialCandidateAddress(addrStr string, source string) {
 		}
 	}
 
-	// Exponential backoff for unresponsive/stale candidate endpoints (prevents Tracker/DHT/LAN-probe sntrup761 CPU burn).
+	// Exponential backoff for unresponsive/stale candidate endpoints (prevents continuous PQ KEM CPU burn
+	// on mobile/NAT nodes against unreachable symmetric-NAT peers, offline nodes, or cross-site LAN IPs).
 	lastDial := e.candidates[norm]
 	fails := e.candidateFails[norm]
 	minWait := 5 * time.Second
 	isExternalDisc := strings.HasPrefix(source, "tracker:") || source == "dht" || source == "dht-inbound"
+	isLANSource := source == "lan-probe" || source == "lan-register" || source == "lan-gossip"
 	if fails > 0 {
 		shift := fails - 1
 		if shift > 6 {
 			shift = 6
 		}
 		minWait = (10 * time.Second) << shift // 10s, 20s, 40s, 80s, 160s, 320s, 640s
-		maxWait := 180 * time.Second
+		maxWait := 300 * time.Second
 		if isExternalDisc {
 			maxWait = 10 * time.Minute
+		}
+		if isLANSource {
+			// Cross-site private LAN IPs (different observed public IP) cannot be reached over WAN:
+			// after the initial probe fails, back off up to 10m (same-LAN nodes discover instantly via LANBeacon).
+			sameSiteLAN := false
+			for _, ps := range e.peers {
+				for _, lep := range ps.lanEndpoints {
+					if lep == norm && (e.observedEndpoint == "" || samePublicIP(e.observedEndpoint, ps.wanEndpoint) || samePublicIP(e.observedEndpoint, ps.controlEndpoint)) {
+						sameSiteLAN = true
+						break
+					}
+				}
+				if sameSiteLAN {
+					break
+				}
+			}
+			if !sameSiteLAN {
+				maxWait = 10 * time.Minute
+				if fails >= 2 && minWait < 5*time.Minute {
+					minWait = 5 * time.Minute
+				}
+			} else {
+				maxWait = 180 * time.Second
+			}
 		}
 		if minWait > maxWait {
 			minWait = maxWait
 		}
-		// Keep explicit recovery/bootstrap/lan-beacon paths snappy (cap at 12s).
-		if source == "bootstrap" || source == "persisted" || source == "direct-recovery" || source == "direct-recovery-wan" || source == "hole-punch" || source == "lan-beacon" {
-			if minWait > 12*time.Second {
-				minWait = 12 * time.Second
+		switch source {
+		case "lan-beacon":
+			// Triggered only by a live L2 LAN broadcast from the same subnet -> keep snappy.
+			if minWait > 15*time.Second {
+				minWait = 15 * time.Second
+			}
+		case "bootstrap", "persisted":
+			// When completely disconnected (0 healthy direct peers), cap at 45s (matches NAT canary cadence)
+			// instead of burning PQ KEM every 12s during prolonged mobile offline/doze windows.
+			// When other direct peers are healthy, back off dead bootstraps up to 3m.
+			capWait := 180 * time.Second
+			if e.healthyDirectPeerCountLocked(now) == 0 {
+				capWait = 45 * time.Second
+			}
+			if minWait > capWait {
+				minWait = capWait
 			}
 		}
 	}
@@ -2177,6 +2226,10 @@ func (e *Engine) installSessionWithMode(sess *crypto.TransportSession, src *net.
 		ps.lastDirectPong = time.Now()
 		ps.directFailStreak = 0
 		ps.directOKStreak++
+		ps.directRecoveryFails = 0
+		// Clear unanswered pings from any previous dead session so they cannot expire
+		// on the next probe tick and falsely blow up directFailStreak or RTT!
+		clear(ps.pendingPings)
 		if src != nil {
 			ps.controlEndpoint = src.String()
 			e.addrToPub[src.String()] = sess.RemotePub
@@ -2207,6 +2260,7 @@ func (e *Engine) installSessionWithMode(sess *crypto.TransportSession, src *net.
 	} else {
 		applyPQPSK()
 		ps.relayedSession = as
+		ps.relayedFailStreak = 0
 		if ps.relayCandidates == nil {
 			ps.relayCandidates = make(map[crypto.Key]relayCandidate)
 		}
@@ -2385,6 +2439,19 @@ func (e *Engine) handleTransportFrame(fromPub crypto.Key, fromPQID crypto.Key, s
 		if noisePkt[0] == crypto.PacketTransportData {
 			e.handleNoisePacket(nil, fromPub, origSrcPub, noisePkt)
 		} else {
+			if noisePkt[0] == crypto.PacketPQInit && e.cfg.PQRekeyIntv >= 30*time.Second {
+				now := time.Now()
+				e.mu.Lock()
+				ps, ok := e.peers[origSrcPub]
+				dropRace := ok && ps.relayedSession != nil &&
+					ps.relayedSession.viaRelay != fromPub &&
+					e.isRelayedSessionHealthyLocked(ps, now) &&
+					!ps.lastPQRekey.IsZero() && now.Sub(ps.lastPQRekey) < 10*time.Second
+				e.mu.Unlock()
+				if dropRace {
+					return
+				}
+			}
 			pktCopy := append([]byte(nil), noisePkt...)
 			relayCopy := fromPub
 			srcPubCopy := origSrcPub
@@ -2467,6 +2534,13 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *
 					log.Printf("[nat] detected public egress IP change via peer=%s: %s -> %s (observed=%s)",
 						fromPub.Short(), prevByPeer.ep, newPubIP, cleanObs)
 					publicIPChanged = true
+					// Network egress changed (e.g. cellular <-> Wi-Fi): clear dial backoffs so LAN & direct peers redial immediately.
+					e.candidateFails = make(map[string]int)
+					for _, ps := range e.peers {
+						ps.directRecoveryFails = 0
+						ps.lastDirectAttempt = time.Time{}
+						ps.lastLANProbe = time.Time{}
+					}
 				}
 				e.observedPublicIPByPeer[fromPub] = observedWGEPEntry{ep: newPubIP, seenAt: nowObs}
 				e.recentObservedPubIPs[newPubIP] = nowObs
@@ -2589,22 +2663,25 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *
 			added := e.mergeLANEndpointsLocked(ps, msg.LANEndpoints)
 			curHealthyLAN := ps.directSession != nil && e.isPrivateLANAddr(ps.directSession.remoteAddr) &&
 				time.Since(ps.lastDirectPong) < 18*time.Second && ps.directFailStreak == 0
-			if !curHealthyLAN && !e.cfg.DisableDirect {
-				if len(added) > 0 {
-					lanToDial = added
-				} else if time.Since(ps.lastLANProbe) > 15*time.Second {
-					ps.lastLANProbe = time.Now()
-					lanToDial = append(lanToDial, ps.lanEndpoints...)
-				}
+			if !curHealthyLAN && !e.cfg.DisableDirect && len(added) > 0 {
+				lanToDial = added
 			}
 		}
 		if ctrlEP != "" {
 			curHealthyLAN := ps.directSession != nil && e.isPrivateLANAddr(ps.directSession.remoteAddr) &&
 				time.Since(ps.lastDirectPong) < 18*time.Second && ps.directFailStreak == 0
 			if src != nil && !e.isPrivateLANIP(src.IP) {
+				if ps.wanEndpoint != ctrlEP {
+					delete(e.candidateFails, ctrlEP)
+					ps.directRecoveryFails = 0
+				}
 				ps.wanEndpoint = ctrlEP
 			}
 			if (src != nil && e.isPrivateLANIP(src.IP)) || !curHealthyLAN {
+				if ps.controlEndpoint != ctrlEP {
+					delete(e.candidateFails, ctrlEP)
+					ps.directRecoveryFails = 0
+				}
 				ps.controlEndpoint = ctrlEP
 			}
 			if src != nil && e.isPrivateLANIP(src.IP) {
@@ -2774,6 +2851,10 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *
 			}
 			directHealthy := ps.directSession != nil && time.Since(ps.lastDirectPong) < 18*time.Second && ps.directFailStreak < 3
 			if cleanCtrlEP != "" && (ps.controlEndpoint == "" || (!directHealthy && cleanCtrlEP != ps.controlEndpoint)) {
+				if ps.controlEndpoint != cleanCtrlEP {
+					delete(e.candidateFails, cleanCtrlEP)
+					ps.directRecoveryFails = 0
+				}
 				ps.controlEndpoint = cleanCtrlEP
 			}
 			if len(gp.LANEndpoints) > 0 {
@@ -2834,10 +2915,12 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *
 			switched := false
 			e.mu.Lock()
 			if ps, ok := e.peers[fromPub]; ok {
+				now := time.Now()
 				curHealthyLAN := ps.directSession != nil && e.isPrivateLANAddr(ps.directSession.remoteAddr) &&
-					time.Since(ps.lastDirectPong) < 18*time.Second && ps.directFailStreak == 0
-				if !curHealthyLAN {
-					now := time.Now()
+					now.Sub(ps.lastDirectPong) < 18*time.Second && ps.directFailStreak == 0
+				directCtrlHealthy := ps.directSession != nil && now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4
+				allowFromRelay := ps.linkMode != "relay" || ps.lastLinkSwitch.IsZero() || now.Sub(ps.lastLinkSwitch) >= 12*time.Second
+				if !curHealthyLAN && directCtrlHealthy && allowFromRelay {
 					if ps.linkMode != "direct-nat" {
 						ps.linkMode = "direct-nat"
 						ps.activeRelay = crypto.Key{}
@@ -3566,13 +3649,18 @@ func (e *Engine) probeAndEvaluateLinks() {
 		if ps.directSession != nil && ps.directSession.remoteAddr != nil {
 			pid := e.pingSeq.Add(1)
 			ps.pendingPings[pid] = now
-			// Prune old unanswered pings (> 12s) -> count as direct failure
+			// Prune old unanswered pings (> 12s) -> count at most 1 direct failure per probe tick
+			// so brief mobile doze/cellular jitter cannot jump directFailStreak from 0 to 4 in one tick.
+			expiredPings := 0
 			for oldID, sentAt := range ps.pendingPings {
 				if now.Sub(sentAt) > 12*time.Second {
 					delete(ps.pendingPings, oldID)
-					ps.directFailStreak++
-					ps.directOKStreak = 0
+					expiredPings++
 				}
+			}
+			if expiredPings > 0 {
+				ps.directFailStreak++
+				ps.directOKStreak = 0
 			}
 			pingFrame, _ := encodeControlFrame(&ControlMsg{Type: MsgPing, PingID: pid, SentUnix: now.UnixNano()})
 			pkt := ps.directSession.sess.Encrypt(pingFrame)
@@ -3592,11 +3680,24 @@ func (e *Engine) probeAndEvaluateLinks() {
 		directCtrlHealthy := ps.directSession != nil && now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4
 		relayedCtrlHealthy := e.isRelayedSessionHealthyLocked(ps, now)
 
-		// 2. If peer has NO healthy direct or relayed session (or its activeRelay changed away from a stale relayedSession),
-		// establish a fresh relayed PQ-1RTT session via the current healthy bestRelay!
-		needRelayedSession := !directCtrlHealthy && !bestRelay.IsZero() &&
-			(!relayedCtrlHealthy || (ps.linkMode == "relay" && !ps.activeRelay.IsZero() && ps.relayedSession != nil && ps.relayedSession.viaRelay != ps.activeRelay))
-		if needRelayedSession && (ps.lastRelayedAttempt.IsZero() || now.Sub(ps.lastRelayedAttempt) > 12*time.Second) {
+		// 2. If peer has NO healthy direct or relayed control session, establish a fresh relayed PQ-1RTT
+		// session via the current healthy bestRelay (with exponential backoff).
+		// IMPORTANT: Do NOT re-handshake merely because ps.relayedSession.viaRelay != ps.activeRelay!
+		// Data-plane WG uses independent 0x0B/0x0C circuits over ps.activeRelay; forcing control sessions
+		// to match asymmetric per-node activeRelay preferences causes an infinite two-sided PQ-1RTT storm.
+		needRelayedSession := !directCtrlHealthy && !bestRelay.IsZero() && !relayedCtrlHealthy
+		relayedBackoff := 12 * time.Second
+		if ps.relayedFailStreak > 0 {
+			shift := ps.relayedFailStreak
+			if shift > 4 {
+				shift = 4
+			}
+			relayedBackoff = (12 * time.Second) << shift
+			if relayedBackoff > 120*time.Second {
+				relayedBackoff = 120 * time.Second
+			}
+		}
+		if needRelayedSession && (ps.lastRelayedAttempt.IsZero() || now.Sub(ps.lastRelayedAttempt) >= relayedBackoff) {
 			targetPK := pk
 			relayPK := bestRelay
 			if ps.linkMode == "relay" && !ps.activeRelay.IsZero() {
@@ -3621,6 +3722,9 @@ func (e *Engine) probeAndEvaluateLinks() {
 			}
 			if !inFlightRelayed {
 				ps.lastRelayedAttempt = now
+				if ps.relayedFailStreak < 10 {
+					ps.relayedFailStreak++
+				}
 				e.mu.Unlock()
 				e.submitHandshakeTask(func() {
 					e.initiateRelayedHandshake(targetPK, relayPK)
@@ -3645,6 +3749,9 @@ func (e *Engine) probeAndEvaluateLinks() {
 		}
 		periodicRekeyDue := rekeyIntv > 0 && !ps.lastPQRekey.IsZero() && now.Sub(ps.lastPQRekey) >= rekeyIntv
 		wsPre, hasWGStatsPre := wgStats[pk.Base64()]
+		if hasWGStatsPre && !wsPre.LatestHandshake.IsZero() && now.Sub(wsPre.LatestHandshake) <= 3*time.Minute+30*time.Second {
+			ps.staleWGResyncStreak = 0
+		}
 		// Give kernel WireGuard at least 60s after a fresh PQ handshake/PSK install before diagnosing a stale
 		// handshake (and avoid colliding with the 60s native-WG -> direct-nat fallback window).
 		wgHandshakeStale := !e.cfg.DryRunWG && ps.ip != "" && hasWGStatsPre && (directCtrlHealthy || relayedCtrlHealthy) &&
@@ -3655,7 +3762,14 @@ func (e *Engine) probeAndEvaluateLinks() {
 			rekeyCooldown = rekeyIntv
 		}
 		if wgHandshakeStale && !periodicRekeyDue {
-			rekeyCooldown = 60 * time.Second
+			shift := ps.staleWGResyncStreak
+			if shift > 4 {
+				shift = 4
+			}
+			rekeyCooldown = (60 * time.Second) << shift // 60s, 120s, 240s, 480s, capped 10m
+			if rekeyCooldown > 10*time.Minute {
+				rekeyCooldown = 10 * time.Minute
+			}
 		}
 		if (periodicRekeyDue || wgHandshakeStale) &&
 			(ps.lastPQRekeyAttempt.IsZero() || now.Sub(ps.lastPQRekeyAttempt) >= rekeyCooldown) {
@@ -3679,6 +3793,9 @@ func (e *Engine) probeAndEvaluateLinks() {
 					}
 					if rekeyAddr != nil || !rekeyRelay.IsZero() {
 						ps.lastPQRekeyAttempt = now
+						if allowStaleHeal && !periodicRekeyDue && ps.staleWGResyncStreak < 10 {
+							ps.staleWGResyncStreak++
+						}
 						cachedCopy := cached
 						addrCopy := rekeyAddr
 						relayCopy := rekeyRelay
@@ -3702,17 +3819,32 @@ func (e *Engine) probeAndEvaluateLinks() {
 			}
 		}
 
-		// 3. If on relay OR direct session is dead/stale, periodically attempt direct recovery + hole punching!
-		if !e.cfg.DisableDirect && (ps.linkMode == "relay" || !directCtrlHealthy) && (ps.controlEndpoint != "" || ps.wanEndpoint != "") && now.Sub(ps.lastDirectAttempt) > 10*time.Second {
+		// 3. If on relay OR direct session is dead/stale, periodically attempt direct recovery + hole punching
+		// with exponential backoff (10s -> 20s -> 40s -> 80s -> 160s -> 300s) so unpunchable symmetric NATs
+		// and powered-off peers do not burn continuous PQ KEM CPU; resets immediately on endpoint/IP change.
+		recoveryShift := ps.directRecoveryFails
+		if recoveryShift > 5 {
+			recoveryShift = 5
+		}
+		recoveryIntv := (10 * time.Second) << recoveryShift
+		if recoveryIntv > 300*time.Second {
+			recoveryIntv = 300 * time.Second
+		}
+		if !e.cfg.DisableDirect && (ps.linkMode == "relay" || !directCtrlHealthy) && (ps.controlEndpoint != "" || ps.wanEndpoint != "") &&
+			(ps.lastDirectAttempt.IsZero() || now.Sub(ps.lastDirectAttempt) >= recoveryIntv) {
 			ps.lastDirectAttempt = now
+			if ps.directRecoveryFails < 10 {
+				ps.directRecoveryFails++
+			}
 			ctrlEP := ps.controlEndpoint
 			wanEP := ps.wanEndpoint
 			obsEP := e.observedEndpoint
 			relayToUse := bestRelay
+			peerRecentlyActive := relayedCtrlHealthy || ps.lastSeen.IsZero() || now.Sub(ps.lastSeen) <= 5*time.Minute
 			targetPKStr := pk.Base64()
 			e.mu.Unlock()
-			// Ask relay to coordinate 1-hop NAT hole punch (HolePunchRelayReq=true prevents forwarding loops!)
-			if !relayToUse.IsZero() && obsEP != "" {
+			// Ask relay to coordinate 1-hop NAT hole punch (only for active peers; HolePunchRelayReq=true prevents loops!)
+			if peerRecentlyActive && !relayToUse.IsZero() && obsEP != "" {
 				e.sendControlToPeer(relayToUse, &ControlMsg{
 					Type:              MsgHolePunch,
 					TargetPubKey:      targetPKStr,
@@ -3774,10 +3906,11 @@ func (e *Engine) probeAndEvaluateLinks() {
 
 		// 3b. LAN-first periodic probe: if peer advertises LAN endpoints and we are NOT currently
 		// on a LAN direct session (e.g. currently on WAN direct or relay), probe LAN asynchronously.
-		// Accelerate probing (5s) when both peers share the exact same public egress IP (same NAT/LAN!).
-		lanProbeIntv := 15 * time.Second
+		// Accelerate probing (10s) when both peers share the exact same public egress IP (same NAT/LAN!);
+		// otherwise probe sparingly (60s) and let dialCandidateAddress back off cross-site LAN IPs to 10m.
+		lanProbeIntv := 60 * time.Second
 		if samePublicIP(e.observedEndpoint, ps.wanEndpoint) || samePublicIP(e.observedEndpoint, ps.controlEndpoint) {
-			lanProbeIntv = 5 * time.Second
+			lanProbeIntv = 10 * time.Second
 		}
 		if !e.cfg.DisableDirect && !directIsLAN && len(ps.lanEndpoints) > 0 && now.Sub(ps.lastLANProbe) > lanProbeIntv {
 			ps.lastLANProbe = now
@@ -4012,6 +4145,8 @@ func (e *Engine) probeAndEvaluateLinks() {
 				if ps.relayedSession != nil && ps.relayedSession.viaRelay == oldRelay {
 					ps.relayedSession = nil
 				}
+				ps.relayedFailStreak = 0
+				ps.lastRelayedAttempt = time.Time{}
 				ps.lastLinkSwitch = now
 				ps.linkSwitchCount++
 				log.Printf("[link] peer=%s (%s) FAILOVER relay:%s -> relay:%s",
