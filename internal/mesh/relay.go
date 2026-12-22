@@ -9,13 +9,14 @@ import (
 	"github.com/vincent-163/wg-mesh/internal/crypto"
 )
 
-// RelayProxyManager maintains per-peer local loopback UDP sockets (127.0.0.1:<port>)
+// RelayProxyManager maintains per-peer local loopback UDP sockets (<loopbackIP>:<port>)
 // that seamlessly bridge kernel WireGuard traffic over authenticated single-layer mux/relay peers.
 //
-// Security invariant: inbound loopback datagrams are ONLY accepted from the exact configured
-// local WireGuard port (127.0.0.1:<localWGPort>), and outbound injections are ALWAYS sent strictly
-// to that fixed localWGAddr so unprivileged local processes cannot hijack or inject traffic.
+// Security invariant: inbound loopback datagrams are ONLY accepted from loopback IPs matching the exact
+// configured local WireGuard port (<localWGPort>), and outbound injections are ALWAYS sent strictly
+// to <loopbackIP>:<localWGPort> so unprivileged local processes cannot hijack or inject traffic.
 type RelayProxyManager struct {
+	loopbackIP  net.IP // 127.0.0.1 normally, or 127.0.0.2 on WSL2 mirrored to bypass table 127 / loopback0
 	localWGAddr atomic.Pointer[net.UDPAddr]
 	onOutbound  func(destPub crypto.Key, wgPacket []byte)
 
@@ -38,12 +39,35 @@ type peerRelayProxy struct {
 }
 
 func NewRelayProxyManager(localWGPort uint16, onOutbound func(destPub crypto.Key, wgPacket []byte)) *RelayProxyManager {
+	return NewRelayProxyManagerWithIP(localWGPort, nil, onOutbound)
+}
+
+// NewRelayProxyManagerWithIP creates a RelayProxyManager bound to a specific IPv4 loopback address
+// (e.g. 127.0.0.2 on WSL2 mirrored hosts so local UDP traffic stays on Linux `lo` instead of `loopback0`).
+func NewRelayProxyManagerWithIP(localWGPort uint16, loopbackIP net.IP, onOutbound func(destPub crypto.Key, wgPacket []byte)) *RelayProxyManager {
+	ip4 := loopbackIP.To4()
+	if ip4 == nil || !ip4.IsLoopback() {
+		ip4 = net.IPv4(127, 0, 0, 1).To4()
+	} else {
+		cp := make(net.IP, net.IPv4len)
+		copy(cp, ip4)
+		ip4 = cp
+	}
 	m := &RelayProxyManager{
+		loopbackIP: ip4,
 		onOutbound: onOutbound,
 		proxies:    make(map[crypto.Key]*peerRelayProxy),
 	}
-	m.localWGAddr.Store(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(localWGPort)})
+	m.localWGAddr.Store(&net.UDPAddr{IP: ip4, Port: int(localWGPort)})
 	return m
+}
+
+// LoopbackIP returns the IPv4 loopback address used for local WireGuard proxy sockets.
+func (m *RelayProxyManager) LoopbackIP() string {
+	if m == nil || len(m.loopbackIP) == 0 {
+		return "127.0.0.1"
+	}
+	return m.loopbackIP.String()
 }
 
 // SetLocalWGPort atomically updates the pinned local WireGuard loopback port
@@ -52,7 +76,7 @@ func (m *RelayProxyManager) SetLocalWGPort(port uint16) {
 	if port == 0 {
 		return
 	}
-	m.localWGAddr.Store(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)})
+	m.localWGAddr.Store(&net.UDPAddr{IP: m.loopbackIP, Port: int(port)})
 }
 
 // LocalWGPort returns the currently pinned local WireGuard loopback port.
@@ -73,7 +97,7 @@ func (m *RelayProxyManager) GetOrCreate(peerPub crypto.Key) (string, error) {
 	if p, ok := m.proxies[peerPub]; ok {
 		return p.localAddr, nil
 	}
-	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: m.loopbackIP, Port: 0})
 	if err != nil {
 		return "", fmt.Errorf("listen local relay proxy: %w", err)
 	}
@@ -83,7 +107,7 @@ func (m *RelayProxyManager) GetOrCreate(peerPub crypto.Key) (string, error) {
 	p := &peerRelayProxy{
 		peerPub:   peerPub,
 		conn:      conn,
-		localAddr: fmt.Sprintf("127.0.0.1:%d", la.Port),
+		localAddr: fmt.Sprintf("%s:%d", m.loopbackIP.String(), la.Port),
 	}
 	m.proxies[peerPub] = p
 	go m.readLoop(p)

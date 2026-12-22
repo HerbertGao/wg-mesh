@@ -577,6 +577,11 @@ func (e *Engine) promoteCanaryUDPConn(
 // maybeRotateWGListenPort rotates the WireGuard interface's ListenPort to a fresh ephemeral port
 // on NAT-behind nodes when public egress IP drift or a control-plane NAT conntrack blackhole is detected.
 func (e *Engine) maybeRotateWGListenPort(reason string) {
+	if e.localNativeWGBlocked {
+		// On WSL2 mirrored hosts, kernel WireGuard only communicates over local loopback (127.0.0.2)
+		// to the userspace proxy and never holds external NAT conntrack state.
+		return
+	}
 	now := time.Now()
 	e.mu.Lock()
 	if !e.canAutoRebindNATLocked() {

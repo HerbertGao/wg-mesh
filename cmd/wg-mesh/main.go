@@ -288,7 +288,12 @@ func cmdStatus(args []string) {
 	fmt.Printf("PQSuite:    %s | 1-RTT=%dB/%dB | Handshakes=%d Bootstraps=%d CachedPKs=%d\n",
 		st.PQSuite, crypto.PQInitSize, crypto.PQRespSize, st.PQHandshakes, st.PQBootstraps, st.PQCachedPeers)
 	fmt.Printf("InfoHash:   %s\n", st.InfoHash)
-	fmt.Printf("Ports:      Control/DHT UDP :%d | WireGuard UDP :%d | Observed: %s\n", st.ControlPort, st.WGPort, st.ObservedEndpoint)
+	if st.WSL2Mirrored {
+		fmt.Printf("Ports:      Control/DHT UDP :%d | WireGuard UDP :%d | Observed: %s | WSL2-Mirrored(proxy=%s)\n",
+			st.ControlPort, st.WGPort, st.ObservedEndpoint, st.ProxyLoopbackIP)
+	} else {
+		fmt.Printf("Ports:      Control/DHT UDP :%d | WireGuard UDP :%d | Observed: %s\n", st.ControlPort, st.WGPort, st.ObservedEndpoint)
+	}
 	if st.UDPRebinds > 0 || st.WGPortRotations > 0 {
 		fmt.Printf("NATHeal:    UDPRebinds=%d | WGPortRotations=%d\n", st.UDPRebinds, st.WGPortRotations)
 	}

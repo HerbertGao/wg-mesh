@@ -52,8 +52,9 @@ type ControlMsg struct {
 	OccupiedIPs        []string `json:"occupied_ips,omitempty"`
 	ObservedAddress    string   `json:"observed_address,omitempty"`     // STUN-like observed ip:ctrl_port of receiver
 	ObservedWGEndpoint string   `json:"observed_wg_endpoint,omitempty"` // observed public ip:wg_port from kernel `wg show` (for 1-layer Cone NAT punching!)
-	WGSymmetricNAT     bool     `json:"wg_symmetric_nat,omitempty"`     // true if sender's :51820 NAT port varies per destination
-	RawWGCap           bool     `json:"raw_wg_cap,omitempty"`           // supports authenticated 1-layer zero-double-crypto raw WG mux/relay (0x0A/0x0B/0x0C)
+	WGSymmetricNAT      bool     `json:"wg_symmetric_nat,omitempty"`      // true if sender's :51820 NAT port varies per destination
+	RawWGCap            bool     `json:"raw_wg_cap,omitempty"`            // supports authenticated 1-layer zero-double-crypto raw WG mux/relay (0x0A/0x0B/0x0C)
+	NativeWGUnavailable bool     `json:"native_wg_unavailable,omitempty"` // true when sender's kernel WG socket cannot receive external UDP (e.g. WSL2 mirrored)
 
 	// Authenticated LinkHint (e.g. "direct-nat") so link mode transitions NEVER rely on unauthenticated raw WG packets
 	LinkMode string `json:"link_mode,omitempty"`

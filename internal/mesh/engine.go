@@ -63,8 +63,10 @@ type Config struct {
 	StaticPort            bool          // if true, never automatically rebind control UDP port or rotate WG ListenPort (for fixed public/1:1-EIP bootstrap nodes)
 	NATBlackholeTimeout   time.Duration // default 25s: silence duration before NAT conntrack blackhole A/B canary probe
 	NATRebindCooldown     time.Duration // default 45s: minimum interval between NAT blackhole canary probes
-	NATCanaryTimeout      time.Duration // default 2.5s: wait window for A/B canary probe replies
-	WGPortRotateCooldown  time.Duration // default 30s: minimum interval between WireGuard ListenPort rotations
+	NATCanaryTimeout         time.Duration // default 2.5s: wait window for A/B canary probe replies
+	WGPortRotateCooldown     time.Duration // default 30s: minimum interval between WireGuard ListenPort rotations
+	LocalNativeWGUnavailable bool          // optional override (auto-enabled on WSL2 mirrored): skip native WG UDP and use direct-nat/relay
+	RelayLoopbackIP          string        // optional override (auto-set to 127.0.0.2 on WSL2 mirrored): local loopback IP for WG proxy
 }
 
 const (
@@ -225,10 +227,11 @@ type peerState struct {
 	pqHandshakeCount   int
 	lastPQRekey        time.Time
 	lastPQRekeyAttempt time.Time
-	ip                 string
-	hostname           string
-	rawWGCap           bool
-	wgPort             uint16
+	ip                  string
+	hostname            string
+	rawWGCap            bool
+	nativeWGUnavailable bool // true when peer advertises its kernel WG UDP port cannot receive external packets (e.g. WSL2 mirrored)
+	wgPort              uint16
 	remoteCtrlPort     uint16 // peer's self-reported local control UDP port (to detect port-translating NAT)
 	peerBehindNAT      bool
 	lanBehindNAT       bool // true when peer is on LAN but behind a local NAT (e.g. WSL2 Hyper-V NAT / Android container NAT)
@@ -294,7 +297,9 @@ type Engine struct {
 	dht       *discovery.DHTClient
 	tracker   *discovery.TrackerClient
 	lanBeacon *discovery.LANBeacon
-	relays    *RelayProxyManager
+	relays              *RelayProxyManager
+	wsl2Mirrored        bool
+	localNativeWGBlocked bool
 	excludedLANPrefixes []netip.Prefix
 	localLANPrefixes    []netip.Prefix // cached non-ignored local physical IPv4 LAN CIDR prefixes
 
@@ -499,8 +504,45 @@ func NewEngine(cfg Config) (*Engine, error) {
 		}
 	}
 
-	e.relays = NewRelayProxyManager(cfg.WGPort, e.onLocalWGToRelay)
+	wslMirrored := detectWSL2Mirrored()
+	e.wsl2Mirrored = wslMirrored
+	e.localNativeWGBlocked = cfg.LocalNativeWGUnavailable || wslMirrored
+	proxyLoopbackIP := selectRelayLoopbackIP(wslMirrored, cfg.RelayLoopbackIP)
+	e.relays = NewRelayProxyManagerWithIP(cfg.WGPort, proxyLoopbackIP, e.onLocalWGToRelay)
+	if e.wsl2Mirrored {
+		log.Printf("[wsl2] detected WSL2 mirrored networking (loopback0); using %s for local WG proxy and direct-nat/relay data plane", e.relays.LoopbackIP())
+	} else if e.localNativeWGBlocked {
+		log.Printf("[link] native direct WG disabled by config; using %s for local WG proxy and direct-nat/relay data plane", e.relays.LoopbackIP())
+	}
 	return e, nil
+}
+
+func selectRelayLoopbackIP(wslMirrored bool, override string) net.IP {
+	if override != "" {
+		if ip := net.ParseIP(strings.TrimSpace(override)).To4(); ip != nil && ip.IsLoopback() {
+			return ip
+		}
+	}
+	if wslMirrored {
+		candidate := net.IPv4(127, 0, 0, 2).To4()
+		if probe, err := net.ListenUDP("udp4", &net.UDPAddr{IP: candidate, Port: 0}); err == nil {
+			_ = probe.Close()
+			return candidate
+		} else {
+			log.Printf("[wsl2] warn: failed to probe 127.0.0.2 loopback bind (%v); falling back to 127.0.0.1", err)
+		}
+	}
+	return net.IPv4(127, 0, 0, 1).To4()
+}
+
+func isLoopbackEndpoint(ep string) bool {
+	if ep == "" {
+		return false
+	}
+	if ap, err := netip.ParseAddrPort(ep); err == nil {
+		return ap.Addr().IsLoopback()
+	}
+	return strings.HasPrefix(ep, "127.") || strings.HasPrefix(ep, "[::1]:")
 }
 
 func (e *Engine) PublicKey() crypto.Key         { return e.wgMgr.PublicKey() }
@@ -2315,7 +2357,11 @@ func (e *Engine) installSessionWithMode(sess *crypto.TransportSession, src *net.
 				ps.lanBehindNAT = uint16(src.Port) != ps.remoteCtrlPort
 			}
 			ps.directWGFailedUntil = time.Time{}
-			if ps.ip != "" && !e.cfg.DisableDirect {
+			if e.localNativeWGBlocked || ps.nativeWGUnavailable {
+				if ps.ip != "" && !e.cfg.DisableDirect {
+					rehintDirectNAT = true
+				}
+			} else if ps.ip != "" && !e.cfg.DisableDirect {
 				lanDirectWGEP = e.computeDirectWGEndpointLocked(ps)
 				if lanDirectWGEP != "" {
 					ps.linkMode = "direct"
@@ -2328,7 +2374,7 @@ func (e *Engine) installSessionWithMode(sess *crypto.TransportSession, src *net.
 					upgradedToLAN = true
 				}
 			}
-		} else if ps.linkMode == "direct-nat" && !newIsLAN {
+		} else if ps.linkMode == "direct-nat" && (!newIsLAN || e.localNativeWGBlocked || ps.nativeWGUnavailable) {
 			// Peer reconnected (e.g. after restart) while we are already in direct-nat -> re-hint over encrypted ctrl!
 			rehintDirectNAT = true
 		}
@@ -2551,11 +2597,17 @@ func (e *Engine) handleTransportFrame(fromPub crypto.Key, fromPQID crypto.Key, s
 			e.mu.Unlock()
 			return
 		}
-		// Never downgrade an active healthy LAN direct link back to userspace direct-nat.
+		// Never downgrade an active healthy LAN link whose native kernel WG is proven working.
+		// Allow immediate direct-nat when either side cannot receive native WG UDP (e.g. WSL2 mirrored)
+		// or native LAN WG has no live handshake.
+		now := time.Now()
 		curHealthyLAN := ps.directSession != nil && e.isPrivateLANAddr(ps.directSession.remoteAddr) &&
-			time.Since(ps.lastDirectPong) < 18*time.Second && ps.directFailStreak == 0
-		if !curHealthyLAN {
-			now := time.Now()
+			now.Sub(ps.lastDirectPong) < 18*time.Second && ps.directFailStreak == 0
+		ws, hasWG := e.wgStatsCache[fromPub.Base64()]
+		nativeWGProven := hasWG && ws.Endpoint != "" && !isLoopbackEndpoint(ws.Endpoint) &&
+			!ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < 2*time.Minute
+		blockLANDowngrade := curHealthyLAN && !e.localNativeWGBlocked && !ps.nativeWGUnavailable && nativeWGProven
+		if !blockLANDowngrade {
 			if ps.linkMode != "direct-nat" {
 				ps.linkMode = "direct-nat"
 				ps.activeRelay = crypto.Key{}
@@ -2668,7 +2720,7 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *
 			ctrlEP = src.String()
 			srcIsLAN := e.isPrivateLANIP(src.IP)
 			srcBehindNAT := !srcIsLAN && msg.ControlPort > 0 && uint16(src.Port) != msg.ControlPort
-			if msg.WGPort > 0 && !srcBehindNAT {
+			if msg.WGPort > 0 && !srcBehindNAT && !e.localNativeWGBlocked && !msg.NativeWGUnavailable {
 				directWGEP = fmt.Sprintf("%s:%d", src.IP.To4().String(), msg.WGPort)
 			}
 		}
@@ -2722,6 +2774,7 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *
 		if msg.RawWGCap {
 			ps.rawWGCap = true
 		}
+		ps.nativeWGUnavailable = msg.NativeWGUnavailable
 		if msg.WGSymmetricNAT {
 			ps.wgSymmetricNAT = true
 		}
@@ -2772,10 +2825,14 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *
 		ps.lastSeen = time.Now()
 		// If peer arrived via relay only and direct is unavailable, immediately put it in relay mode!
 		enteredRelay := false
+		needDirectNAT := false
 		if !viaRelay.IsZero() && (ps.directSession == nil || e.cfg.DisableDirect) {
 			ps.linkMode = "relay"
 			ps.activeRelay = viaRelay
 			enteredRelay = true
+		} else if viaRelay.IsZero() && ps.directSession != nil && (e.localNativeWGBlocked || ps.nativeWGUnavailable) &&
+			(ps.linkMode == "" || ps.linkMode == "direct") {
+			needDirectNAT = true
 		}
 		e.recordOccupiedIPsLocked(fromPub, []string{msg.IP})
 		e.signalDiscoveredLocked()
@@ -2783,6 +2840,26 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *
 
 		if enteredRelay {
 			e.requestRelayCircuit(viaRelay, fromPub)
+		} else if needDirectNAT {
+			if localProxyEP, err := e.relays.GetOrCreate(fromPub); err == nil {
+				now := time.Now()
+				e.mu.Lock()
+				if ps2, ok := e.peers[fromPub]; ok && (ps2.linkMode == "" || ps2.linkMode == "direct") {
+					ps2.linkMode = "direct-nat"
+					ps2.activeRelay = crypto.Key{}
+					ps2.activeEndpoint = localProxyEP
+					ps2.lastLinkSwitch = now
+					ps2.linkSwitchCount++
+					log.Printf("[link] peer=%s (%s) SWITCH direct -> direct-nat (endpoint=%s, reason=native_wg_unavailable)",
+						fromPub.Short(), ps2.ip, localProxyEP)
+				}
+				e.mu.Unlock()
+				_ = e.wgMgr.SetPeerEndpoint(fromPub.Base64(), localProxyEP)
+				e.triggerWGSync()
+				if e.localNativeWGBlocked {
+					e.sendControlToPeer(fromPub, &ControlMsg{Type: MsgLinkHint, LinkMode: "direct-nat"})
+				}
+			}
 		}
 
 		for _, lep := range lanToDial {
@@ -2809,12 +2886,13 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *
 		e.mu.Unlock()
 
 		e.sendControlToPeer(fromPub, &ControlMsg{
-			Type:               MsgRegisterAck,
-			IP:                 msg.IP,
-			OccupiedIPs:        e.reg.OccupiedIPs(),
-			ObservedAddress:    addrStr(src),
-			ObservedWGEndpoint: observedPeerWGEP,
-			RawWGCap:           true,
+			Type:                MsgRegisterAck,
+			IP:                  msg.IP,
+			OccupiedIPs:         e.reg.OccupiedIPs(),
+			ObservedAddress:     addrStr(src),
+			ObservedWGEndpoint:  observedPeerWGEP,
+			RawWGCap:            true,
+			NativeWGUnavailable: e.localNativeWGBlocked,
 		})
 
 	case MsgRegisterAck:
@@ -2824,6 +2902,7 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *
 			if msg.RawWGCap {
 				ps.rawWGCap = true
 			}
+			ps.nativeWGUnavailable = msg.NativeWGUnavailable
 			if msg.IP != "" && msg.IP == e.localIP.String() {
 				e.localPeerAckCount++
 				e.localIPLocked = true
@@ -3026,9 +3105,13 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *
 				now := time.Now()
 				curHealthyLAN := ps.directSession != nil && e.isPrivateLANAddr(ps.directSession.remoteAddr) &&
 					now.Sub(ps.lastDirectPong) < 18*time.Second && ps.directFailStreak == 0
+				ws, hasWG := e.wgStatsCache[fromPub.Base64()]
+				nativeWGProven := hasWG && ws.Endpoint != "" && !isLoopbackEndpoint(ws.Endpoint) &&
+					!ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < 2*time.Minute
+				blockLANDowngrade := curHealthyLAN && !e.localNativeWGBlocked && !ps.nativeWGUnavailable && nativeWGProven
 				directCtrlHealthy := ps.directSession != nil && now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4
 				allowFromRelay := ps.linkMode != "relay" || ps.lastLinkSwitch.IsZero() || now.Sub(ps.lastLinkSwitch) >= 12*time.Second
-				if !curHealthyLAN && directCtrlHealthy && allowFromRelay {
+				if !blockLANDowngrade && directCtrlHealthy && allowFromRelay {
 					if ps.linkMode != "direct-nat" {
 						ps.linkMode = "direct-nat"
 						ps.activeRelay = crypto.Key{}
@@ -3313,10 +3396,11 @@ func (e *Engine) buildRegisterMsg(src *net.UDPAddr) *ControlMsg {
 		ControlPort:        e.ActualControlPort(),
 		LANEndpoints:       e.localLANEndpoints(),
 		OccupiedIPs:        e.reg.OccupiedIPs(),
-		ObservedAddress:    addrStr(src),
-		ObservedWGEndpoint: selfWGEP,
-		WGSymmetricNAT:     selfSym,
-		RawWGCap:           true,
+		ObservedAddress:     addrStr(src),
+		ObservedWGEndpoint:  selfWGEP,
+		WGSymmetricNAT:      selfSym,
+		RawWGCap:            true,
+		NativeWGUnavailable: e.localNativeWGBlocked,
 	}
 }
 
@@ -3521,6 +3605,8 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 	var destDirectAddr *net.UDPAddr
 	var directCtrlHealthy bool
 	var curHealthyLAN bool
+	var peerNativeWGUnavailable bool
+	var nativeWGProven bool
 	var activeEP string
 	var directEnteredAt time.Time
 	if ok {
@@ -3530,6 +3616,7 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 			lastBoundRelay = ps.lastBoundRelay
 		}
 		destRawCap = ps.rawWGCap
+		peerNativeWGUnavailable = ps.nativeWGUnavailable
 		activeEP = ps.activeEndpoint
 		directEnteredAt = ps.directEnteredAt
 		if ps.directSession != nil && ps.directSession.sess != nil && !ps.directSession.sess.IsExpired() {
@@ -3537,18 +3624,22 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 			directCtrlHealthy = now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4
 			curHealthyLAN = e.isPrivateLANAddr(ps.directSession.remoteAddr) && now.Sub(ps.lastDirectPong) < 18*time.Second && ps.directFailStreak == 0
 		}
+		if ws, hasWG := e.wgStatsCache[destPub.Base64()]; hasWG && ws.Endpoint != "" && !isLoopbackEndpoint(ws.Endpoint) &&
+			!ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < 2*time.Minute {
+			nativeWGProven = true
+		}
 	}
 	udpConn := e.currentUDPConn()
 	e.mu.Unlock()
 
-	// Only drop stale loopback packets right after upgrading to a real non-loopback direct endpoint (or healthy LAN).
-	// If kernel WG itself roamed a peer onto 127.0.0.1:<proxyPort> (after verifying full WG AEAD on an incoming
+	// Only drop stale loopback packets right after upgrading to a real non-loopback direct endpoint (or proven healthy LAN WG).
+	// If kernel WG itself roamed a peer onto <loopbackIP>:<proxyPort> (after verifying full WG AEAD on an incoming
 	// 0x0A/0x0C packet!), we MUST forward the reply instead of blackholing asymmetric direct<->direct-nat/relay peers!
 	if mode == "direct" {
-		if curHealthyLAN {
+		if curHealthyLAN && !e.localNativeWGBlocked && !peerNativeWGUnavailable && nativeWGProven {
 			return
 		}
-		if activeEP != "" && !strings.HasPrefix(activeEP, "127.0.0.1:") && now.Sub(directEnteredAt) < 5*time.Second {
+		if !e.localNativeWGBlocked && !peerNativeWGUnavailable && activeEP != "" && !isLoopbackEndpoint(activeEP) && now.Sub(directEnteredAt) < 5*time.Second {
 			return
 		}
 		if !lastBoundRelay.IsZero() {
@@ -4002,9 +4093,10 @@ func (e *Engine) probeAndEvaluateLinks() {
 		// Public <-> ANY NAT (even symmetric NAT!) works natively as 1-layer kernel WireGuard:
 		// NAT side dials <public_ip>:51820, and public side uses passive Roaming (Endpoint omitted in wireguard.conf)!
 		passiveRoaming := !directIsLAN && !localBehindNAT && ps.peerBehindNAT
-		// Check if kernel WireGuard has ALREADY established a live native (non-127.0.0.1) handshake with this peer!
+		// Check if kernel WireGuard has ALREADY established a live native (non-loopback) handshake with this peer!
 		ws, hasWGStats := wgStats[pk.Base64()]
-		nativeWGProven := hasWGStats && ws.Endpoint != "" && !strings.HasPrefix(ws.Endpoint, "127.0.0.1:") &&
+		nativeWGForcedBlocked := e.localNativeWGBlocked || ps.nativeWGUnavailable
+		nativeWGProven := !nativeWGForcedBlocked && hasWGStats && ws.Endpoint != "" && !isLoopbackEndpoint(ws.Endpoint) &&
 			!ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < 2*time.Minute
 
 		// If currently in direct-nat/relay, yet kernel WG already proved native 1-layer connectivity (e.g. NAT peer
@@ -4047,7 +4139,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 		// Detect whether native kernel WireGuard direct UDP (:51820) actually works!
 		// Use a 60s window (>= 2 full PersistentKeepalive=25s intervals) AND honor recent native handshakes (<150s)
 		// to prevent false-positive fallbacks on idle or roaming LAN/WSL2 links.
-		directWGBlocked := natWGUnreachable || now.Before(ps.directWGFailedUntil)
+		directWGBlocked := nativeWGForcedBlocked || natWGUnreachable || now.Before(ps.directWGFailedUntil)
 		if !e.cfg.DryRunWG && !directWGBlocked && (ps.linkMode == "direct" || ps.linkMode == "") {
 			if ps.directEnteredAt.IsZero() {
 				ps.directEnteredAt = now
@@ -4057,7 +4149,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 				}
 			} else if now.Sub(ps.directEnteredAt) >= 60*time.Second {
 				// Native direct WG only counts as alive if kernel WG's actual endpoint is NOT our local loopback proxy!
-				nativeEP := hasWGStats && ws.Endpoint != "" && !strings.HasPrefix(ws.Endpoint, "127.0.0.1:")
+				nativeEP := hasWGStats && ws.Endpoint != "" && !isLoopbackEndpoint(ws.Endpoint)
 				recentNativeHS := nativeEP && !ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < 150*time.Second
 				wgAlive := nativeEP && (ws.RxBytes > ps.directInitRx || (!ws.LatestHandshake.IsZero() && ws.LatestHandshake.After(ps.directInitHS)) || recentNativeHS)
 				if !wgAlive && (directCtrlHealthy || !bestRelay.IsZero()) {
@@ -4708,7 +4800,7 @@ func (e *Engine) syncWireGuardNow() {
 			lanPassiveRoaming := false
 			if directIsLAN && ps.lanBehindNAT {
 				if ws, okWS := e.wgStatsCache[b.PublicKey]; okWS && ws.Endpoint != "" &&
-					!strings.HasPrefix(ws.Endpoint, "127.0.0.1:") &&
+					!isLoopbackEndpoint(ws.Endpoint) &&
 					!ws.LatestHandshake.IsZero() && time.Since(ws.LatestHandshake) < 3*time.Minute {
 					lanPassiveRoaming = true
 				}
@@ -4731,6 +4823,28 @@ func (e *Engine) syncWireGuardNow() {
 					ep = ps.activeEndpoint
 				} else {
 					needProxy = true
+				}
+			} else if e.localNativeWGBlocked || ps.nativeWGUnavailable {
+				// Native kernel WG UDP is unreachable on at least one side (e.g. WSL2 mirrored):
+				// never program an unreachable direct :51820 endpoint; route immediately via local proxy.
+				if ps.directSession != nil {
+					mode = "direct-nat"
+					ps.linkMode = "direct-nat"
+					if ps.activeEndpoint != "" && isLoopbackEndpoint(ps.activeEndpoint) {
+						ep = ps.activeEndpoint
+					} else {
+						needProxy = true
+					}
+				} else if !ps.activeRelay.IsZero() {
+					mode = "relay:" + ps.activeRelay.Short()
+					ps.linkMode = "relay"
+					if ps.activeEndpoint != "" && isLoopbackEndpoint(ps.activeEndpoint) {
+						ep = ps.activeEndpoint
+					} else {
+						needProxy = true
+					}
+				} else {
+					ep = ""
 				}
 			} else if passiveRoaming || lanPassiveRoaming {
 				// Passive Roaming: omit Endpoint so kernel WireGuard preserves its dynamically learned NAT port!
@@ -4897,6 +5011,8 @@ func (e *Engine) Status() StatusSnapshot {
 		RelayForwardedPkts: e.relayForwarded.Load(),
 		UDPRebinds:         e.udpRebinds.Load(),
 		WGPortRotations:    e.wgPortRotations.Load(),
+		WSL2Mirrored:       e.wsl2Mirrored,
+		ProxyLoopbackIP:    e.relays.LoopbackIP(),
 		Peers:              peerList,
 		Conflicts:          len(e.reg.Conflicts()),
 	}
