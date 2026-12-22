@@ -296,6 +296,7 @@ type Engine struct {
 	lanBeacon *discovery.LANBeacon
 	relays    *RelayProxyManager
 	excludedLANPrefixes []netip.Prefix
+	localLANPrefixes    []netip.Prefix // cached non-ignored local physical IPv4 LAN CIDR prefixes
 
 	startedAt time.Time
 	runCtx    context.Context
@@ -889,10 +890,16 @@ func (e *Engine) submitDiscoveryTask(fn func()) bool {
 }
 
 func (e *Engine) allowExternalDiscoveryDial() bool {
+	meshHealthy := e.isMeshHealthy()
 	now := time.Now()
 	rate := 10.0
 	burst := 20.0
-	if runtime.NumCPU() <= 1 {
+	if meshHealthy {
+		// Once the mesh is healthy, throttle cold-start external DHT/Tracker dials so stray
+		// public BitTorrent peers cannot continuously trigger sntrup761 KeyGen CPU burn.
+		rate = 0.5
+		burst = 2.0
+	} else if runtime.NumCPU() <= 1 {
 		rate = 1.5
 		burst = 4.0
 	}
@@ -963,6 +970,45 @@ func samePublicIP(epA, epB string) bool {
 		return false
 	}
 	return a.Addr().Is4() && b.Addr().Is4() && a.Addr() == b.Addr() && isPublicGlobalIPv4(a.Addr())
+}
+
+func sameEndpointHost(epA, epB string) bool {
+	if epA == "" || epB == "" {
+		return false
+	}
+	a, errA := netip.ParseAddrPort(epA)
+	b, errB := netip.ParseAddrPort(epB)
+	if errA != nil || errB != nil || !a.IsValid() || !b.IsValid() {
+		return false
+	}
+	return a.Addr() == b.Addr()
+}
+
+func (e *Engine) isPrivateIPInLocalLANSubnetLocked(ip4 net.IP) bool {
+	if ip4 == nil || len(e.localLANPrefixes) == 0 {
+		return false
+	}
+	addr, ok := netip.AddrFromSlice(ip4.To4())
+	if !ok {
+		return false
+	}
+	for _, pfx := range e.localLANPrefixes {
+		if pfx.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) failedPortsForIPLocked(ipStr string) int {
+	prefix := ipStr + ":"
+	cnt := 0
+	for ep, f := range e.candidateFails {
+		if f > 0 && strings.HasPrefix(ep, prefix) {
+			cnt++
+		}
+	}
+	return cnt
 }
 
 func (e *Engine) onLANBeaconDiscovered(ap netip.AddrPort) {
@@ -1080,6 +1126,35 @@ func (e *Engine) dialCandidateAddress(addrStr string, source string) {
 	// to this endpoint (or a healthy LAN direct session to the same peer when dialing a WAN/secondary endpoint).
 	dialIsLAN := e.isPrivateLANIP(udpAddr.IP)
 	now := time.Now()
+	// Skip unreachable cross-site RFC1918 LAN IPs (e.g. a home 192.168.1.x address gossiped to a public VPS
+	// or a phone on cellular): only allow private LAN dialing when the target IP falls in one of our local
+	// physical interface subnets, or the peer shares our public egress IP, or a live L2 lan-beacon arrived.
+	if dialIsLAN && !e.cfg.AllowPrivateDiscovery && source != "lan-beacon" && source != "bootstrap" {
+		reachableLAN := e.isPrivateIPInLocalLANSubnetLocked(ip4)
+		if !reachableLAN && e.observedEndpoint != "" {
+			for _, ps := range e.peers {
+				if ps.controlEndpoint == norm {
+					if samePublicIP(e.observedEndpoint, ps.wanEndpoint) {
+						reachableLAN = true
+						break
+					}
+				}
+				for _, lep := range ps.lanEndpoints {
+					if lep == norm && (samePublicIP(e.observedEndpoint, ps.wanEndpoint) || samePublicIP(e.observedEndpoint, ps.controlEndpoint)) {
+						reachableLAN = true
+						break
+					}
+				}
+				if reachableLAN {
+					break
+				}
+			}
+		}
+		if !reachableLAN {
+			e.mu.Unlock()
+			return
+		}
+	}
 	for _, ps := range e.peers {
 		if ps.directSession == nil || ps.directSession.remoteAddr == nil {
 			continue
@@ -2850,12 +2925,38 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *
 				ps.wgPort = gp.WGPort
 			}
 			directHealthy := ps.directSession != nil && time.Since(ps.lastDirectPong) < 18*time.Second && ps.directFailStreak < 3
+			cleanCtrlIsLAN := false
+			if cleanCtrlEP != "" {
+				if ap, err := netip.ParseAddrPort(cleanCtrlEP); err == nil {
+					ip4 := ap.Addr().As4()
+					cleanCtrlIsLAN = e.isPrivateLANIP(net.IP(ip4[:]))
+				}
+			}
+			// Never let a remote peer's local LAN view (e.g. 192.168.1.4:51821) overwrite a public WAN controlEndpoint!
+			if cleanCtrlEP != "" && cleanCtrlIsLAN && !e.cfg.AllowPrivateDiscovery && ps.controlEndpoint != "" {
+				if curAP, err := netip.ParseAddrPort(ps.controlEndpoint); err == nil && isPublicGlobalIPv4(curAP.Addr()) {
+					if added := e.mergeLANEndpointsLocked(ps, []string{cleanCtrlEP}); len(added) > 0 {
+						lanToDial = append(lanToDial, added...)
+					}
+					cleanCtrlEP = ""
+				}
+			}
 			if cleanCtrlEP != "" && (ps.controlEndpoint == "" || (!directHealthy && cleanCtrlEP != ps.controlEndpoint)) {
-				if ps.controlEndpoint != cleanCtrlEP {
+				// Only reset backoff when the peer's actual IPv4 host changed (e.g. cellular <-> Wi-Fi),
+				// NOT when multiple gossip observers report different symmetric-NAT ports on the same IP!
+				if ps.controlEndpoint != "" && !sameEndpointHost(ps.controlEndpoint, cleanCtrlEP) {
 					delete(e.candidateFails, cleanCtrlEP)
 					ps.directRecoveryFails = 0
 				}
-				ps.controlEndpoint = cleanCtrlEP
+				// If multiple ports on this exact IP already failed (symmetric NAT), keep current controlEndpoint
+				// instead of thrashing between observer-specific NAT ports on every 10s gossip cycle.
+				symNATPortSpray := false
+				if ap, err := netip.ParseAddrPort(cleanCtrlEP); err == nil && sameEndpointHost(ps.controlEndpoint, cleanCtrlEP) && e.failedPortsForIPLocked(ap.Addr().String()) >= 2 {
+					symNATPortSpray = true
+				}
+				if !symNATPortSpray {
+					ps.controlEndpoint = cleanCtrlEP
+				}
 			}
 			if len(gp.LANEndpoints) > 0 {
 				added := e.mergeLANEndpointsLocked(ps, gp.LANEndpoints)
@@ -2874,7 +2975,14 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *
 				// immediately revoke it as a relay candidate so we never blackhole traffic through a 2-hop relay loop!
 				delete(ps.relayCandidates, fromPub)
 			}
-			needDirect := !directHealthy && cleanCtrlEP != "" && !e.cfg.DisableDirect
+			gossipIPBlocked := false
+			if cleanCtrlEP != "" {
+				if ap, err := netip.ParseAddrPort(cleanCtrlEP); err == nil && e.failedPortsForIPLocked(ap.Addr().String()) >= 2 {
+					gossipIPBlocked = true
+				}
+			}
+			needDirect := !directHealthy && cleanCtrlEP != "" && !e.cfg.DisableDirect && !gossipIPBlocked &&
+				(ps.lastDirectAttempt.IsZero() || !e.isRelayedSessionHealthyLocked(ps, time.Now()))
 			needRelayed := !directHealthy && ps.relayedSession == nil && gp.DirectReachable && time.Since(ps.lastRelayedAttempt) > 4*time.Second
 			if needRelayed {
 				ps.lastRelayedAttempt = time.Now()
@@ -3292,12 +3400,18 @@ func (e *Engine) buildPeerExchangeMsg(src *net.UDPAddr) *ControlMsg {
 		if obsWG == "" && !ps.wgSymmetricNAT {
 			obsWG = ps.observedWGEP
 		}
+		ctrlEP := ps.controlEndpoint
+		if ctrlEP != "" && ps.wanEndpoint != "" && !e.cfg.AllowPrivateDiscovery {
+			if ap, err := netip.ParseAddrPort(ctrlEP); err == nil && !isPublicGlobalIPv4(ap.Addr()) {
+				ctrlEP = ps.wanEndpoint
+			}
+		}
 		list = append(list, GossipPeer{
 			PublicKey:          pk.Base64(),
 			PQKeyID:            pqIDStr,
 			IP:                 ps.ip,
 			Hostname:           ps.hostname,
-			ControlEndpoint:    ps.controlEndpoint,
+			ControlEndpoint:    ctrlEP,
 			ObservedWGEndpoint: obsWG,
 			WGSymmetricNAT:     ps.wgSymmetricNAT,
 			RawWGCap:           ps.rawWGCap,
@@ -3858,7 +3972,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 					e.dialCandidateAddress(ep, "direct-recovery")
 				})
 			}
-			if wanEP != "" && wanEP != ctrlEP {
+			if wanEP != "" && wanEP != ctrlEP && !sameEndpointHost(wanEP, ctrlEP) {
 				ep := wanEP
 				e.submitHandshakeTask(func() {
 					e.dialCandidateAddress(ep, "direct-recovery-wan")
@@ -4194,16 +4308,19 @@ func (e *Engine) gossipAndReconnect() {
 	}
 
 	e.mu.Lock()
+	now := time.Now()
 	pubs := make([]crypto.Key, 0, len(e.peers))
 	staleControlEPs := make([]string, 0)
 	for pk, ps := range e.peers {
 		pubs = append(pubs, pk)
-		directDead := ps.directSession == nil || time.Since(ps.lastDirectPong) >= 20*time.Second || ps.directFailStreak >= 4
-		if directDead && !e.cfg.DisableDirect {
+		directDead := ps.directSession == nil || now.Sub(ps.lastDirectPong) >= 20*time.Second || ps.directFailStreak >= 4
+		// Only redial from gossipAndReconnect when the peer has NEITHER direct NOR relayed control health;
+		// peers with healthy relayed sessions are already probed by probeAndEvaluateLinks with exponential backoff.
+		if directDead && !e.isRelayedSessionHealthyLocked(ps, now) && !e.cfg.DisableDirect {
 			if ps.controlEndpoint != "" {
 				staleControlEPs = append(staleControlEPs, ps.controlEndpoint)
 			}
-			if ps.wanEndpoint != "" && ps.wanEndpoint != ps.controlEndpoint {
+			if ps.wanEndpoint != "" && ps.wanEndpoint != ps.controlEndpoint && !sameEndpointHost(ps.wanEndpoint, ps.controlEndpoint) {
 				staleControlEPs = append(staleControlEPs, ps.wanEndpoint)
 			}
 		}
@@ -4896,6 +5013,7 @@ func (e *Engine) localLANEndpoints() []string {
 	}
 	seen := make(map[string]struct{})
 	var out []string
+	var prefixes []netip.Prefix
 	for _, ifi := range ifaces {
 		if ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagLoopback != 0 || ifi.Flags&net.FlagPointToPoint != 0 {
 			continue
@@ -4916,6 +5034,12 @@ func (e *Engine) localLANEndpoints() []string {
 			if v4 == nil || !e.isPrivateLANIP(v4) {
 				continue
 			}
+			if addr, okAddr := netip.AddrFromSlice(v4); okAddr {
+				ones, bits := ipNet.Mask.Size()
+				if bits == 32 && ones > 0 && ones <= 32 {
+					prefixes = append(prefixes, netip.PrefixFrom(addr, ones).Masked())
+				}
+			}
 			ep := fmt.Sprintf("%s:%d", v4.String(), port)
 			if _, dup := seen[ep]; !dup {
 				seen[ep] = struct{}{}
@@ -4932,6 +5056,7 @@ func (e *Engine) localLANEndpoints() []string {
 		if !e.isPrivateLANIP(net.IP(ip4[:])) {
 			continue
 		}
+		prefixes = append(prefixes, netip.PrefixFrom(addr, 24).Masked())
 		ep := fmt.Sprintf("%s:%d", addr.String(), port)
 		if _, dup := seen[ep]; !dup {
 			seen[ep] = struct{}{}
@@ -4939,13 +5064,12 @@ func (e *Engine) localLANEndpoints() []string {
 		}
 	}
 	sort.Strings(out)
-	if len(out) > 0 {
-		e.mu.Lock()
-		for _, ep := range out {
-			e.selfEndpoints[ep] = true
-		}
-		e.mu.Unlock()
+	e.mu.Lock()
+	e.localLANPrefixes = prefixes
+	for _, ep := range out {
+		e.selfEndpoints[ep] = true
 	}
+	e.mu.Unlock()
 	return out
 }
 

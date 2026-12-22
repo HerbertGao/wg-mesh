@@ -2462,4 +2462,26 @@ func TestPQStormPreventionBackoffAndRelayStability(t *testing.T) {
 		t.Fatalf("expected direct-recovery/hole-punch/bootstrap to honor >12s exponential backoff (pending %d->%d, fails=%d)",
 			pendingBeforeBackoff, pendingAfterBackoff, failsAfterBackoff)
 	}
+
+	// 5. Cross-site private RFC1918 LAN IP (outside local subnets and different public IP) MUST be skipped
+	//    with zero PQ handshake attempts when AllowPrivateDiscovery is false.
+	nodeA.mu.Lock()
+	nodeA.cfg.AllowPrivateDiscovery = false
+	nodeA.localLANPrefixes = []netip.Prefix{netip.MustParsePrefix("10.99.0.0/24")}
+	nodeA.observedEndpoint = "203.0.113.9:51821"
+	pendingBeforeCrossLAN := len(nodeA.pendingPQFull) + len(nodeA.pendingPQBoot)
+	nodeA.mu.Unlock()
+
+	nodeA.dialCandidateAddress("192.168.1.4:51821", "gossip")
+	nodeA.dialCandidateAddress("192.168.1.8:51821", "lan-probe")
+
+	nodeA.mu.Lock()
+	pendingAfterCrossLAN := len(nodeA.pendingPQFull) + len(nodeA.pendingPQBoot)
+	_, crossLANTouched := nodeA.candidates["192.168.1.4:51821"]
+	nodeA.cfg.AllowPrivateDiscovery = true
+	nodeA.mu.Unlock()
+	if pendingAfterCrossLAN != pendingBeforeCrossLAN || crossLANTouched {
+		t.Fatalf("expected cross-site private LAN IP to be skipped completely (pending %d->%d, touched=%v)",
+			pendingBeforeCrossLAN, pendingAfterCrossLAN, crossLANTouched)
+	}
 }
