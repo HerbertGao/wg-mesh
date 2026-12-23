@@ -55,10 +55,11 @@ type PeerStatus struct {
 	ActiveEndpoint  string `json:"active_endpoint,omitempty"`
 	DirectEndpoint  string `json:"direct_endpoint,omitempty"`
 	ControlEndpoint string `json:"control_endpoint,omitempty"`
-	DirectReachable bool   `json:"direct_reachable"`
-	DirectRTTMs     int64  `json:"direct_rtt_ms"`
-	RelayVia        string `json:"relay_via,omitempty"`
-	RelayRTTMs      int64  `json:"relay_rtt_ms,omitempty"`
+	DirectReachable bool     `json:"direct_reachable"`
+	DirectRTTMs     int64    `json:"direct_rtt_ms"`
+	RelayVia        string   `json:"relay_via,omitempty"`
+	RelayPath       []string `json:"relay_path,omitempty"`
+	RelayRTTMs      int64    `json:"relay_rtt_ms,omitempty"`
 	WGHandshakeAgo  string `json:"wg_handshake_ago,omitempty"`
 	WGRxBytes       uint64 `json:"wg_rx_bytes"`
 	WGTxBytes       uint64 `json:"wg_tx_bytes"`

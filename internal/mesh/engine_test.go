@@ -1513,13 +1513,16 @@ func TestSecurityHardening_AllAuditFixes(t *testing.T) {
 	_, dummyDestPub, _ := crypto.GenerateKeyPair()
 	nodeA.mu.Lock()
 	testHosted := &hostedRelayCircuit{
-		srcPub:    nodeB.PublicKey(),
-		destPub:   dummyDestPub,
-		fwdID:     0x12345678,
-		dlvID:     0x87654321,
-		createdAt: time.Now(),
-		rotatedAt: time.Now(),
-		expiresAt: time.Now().Add(time.Minute),
+		srcPub:     nodeB.PublicKey(),
+		destPub:    dummyDestPub,
+		prevHopPub: nodeB.PublicKey(),
+		nextHopPub: dummyDestPub,
+		outTag:     crypto.PacketRawRelayDlv,
+		fwdID:      0x12345678,
+		outID:      0x87654321,
+		createdAt:  time.Now(),
+		rotatedAt:  time.Now(),
+		expiresAt:  time.Now().Add(time.Minute),
 	}
 	nodeA.hostedCircuits[relayCircuitKey{srcPub: nodeB.PublicKey(), destPub: dummyDestPub}] = testHosted
 	nodeA.hostedCircuitByFwdID[0x12345678] = testHosted

@@ -181,12 +181,15 @@ type relayCircuitKey struct {
 }
 
 type hostedRelayCircuit struct {
-	srcPub      crypto.Key
-	destPub     crypto.Key
-	fwdID       uint32    // secret random 32-bit ID expected in 0x0B from srcPub
-	prevFwdID   uint32    // previous secret ID accepted during rotation grace window
-	prevExpires time.Time // expiry of prevFwdID
-	dlvID       uint32    // secret random 32-bit ID written into 0x0C toward destPub
+	srcPub      crypto.Key // original source A
+	destPub     crypto.Key // final destination B
+	prevHopPub  crypto.Key // immediate upstream direct peer (== srcPub for 1-hop / first hop)
+	nextHopPub  crypto.Key // immediate downstream direct peer (== destPub for final hop)
+	outTag      byte       // crypto.PacketRawRelayDlv (0x0C) for final hop, or crypto.PacketRawRelayFwd (0x0B) for intermediate hop
+	fwdID       uint32     // secret random 32-bit ID expected in 0x0B from prevHopPub
+	prevFwdID   uint32     // previous secret ID accepted during rotation grace window
+	prevExpires time.Time  // expiry of prevFwdID
+	outID       uint32     // dlvID (when outTag==0x0C) or downstream fwdID (when outTag==0x0B)
 	createdAt   time.Time
 	rotatedAt   time.Time
 	expiresAt   time.Time
@@ -230,6 +233,7 @@ type peerState struct {
 	ip                  string
 	hostname            string
 	rawWGCap            bool
+	multiHopCap         bool
 	nativeWGUnavailable bool // true when peer advertises its kernel WG UDP port cannot receive external packets (e.g. WSL2 mirrored)
 	wgPort              uint16
 	remoteCtrlPort     uint16 // peer's self-reported local control UDP port (to detect port-translating NAT)
@@ -268,9 +272,14 @@ type peerState struct {
 	relayCandidates map[crypto.Key]relayCandidate
 
 	// Active WireGuard link state
-	linkMode         string     // "direct", "direct-nat", or "relay"
-	activeRelay      crypto.Key // non-zero when linkMode == "relay"
-	lastBoundRelay   crypto.Key // relay that most recently sent encrypted MsgRelayCircuitBind for this peer
+	linkMode         string       // "direct", "direct-nat", or "relay"
+	activeRelay      crypto.Key   // non-zero when linkMode == "relay" (first hop of activeRelayPath)
+	activeRelayPath  []crypto.Key // ordered relay chain [R1, ..., Rk] when linkMode == "relay"
+	relayEnteredAt   time.Time
+	relayInitRx      uint64
+	relayInitHS      time.Time
+	relayPenalties   map[crypto.Key]time.Time // dead-relay circuit breaker: relayPub -> penalty expiry
+	lastBoundRelay   crypto.Key               // relay that most recently sent encrypted MsgRelayCircuitBind for this peer
 	lastBoundRelayAt time.Time
 	lastLinkHintSent time.Time
 	activeEndpoint   string // actual WireGuard endpoint currently programmed
@@ -335,6 +344,12 @@ type Engine struct {
 	txRelayCircuits      map[txRelayCircuitKey]*txRelayCircuit
 	rxRelayCircuits      map[rxRelayCircuitKey]*rxRelayCircuit
 	relayInvalidMisses   map[string]*relayMissCounter
+	lsaSeq               uint64
+	lsas                 map[crypto.Key]*storedLSA
+	pendingCircuitBuilds map[uint64]*pendingCircuitBuild
+	circuitReqSeq        atomic.Uint64
+	inboundMultiHopPaths map[crypto.Key]inboundPathEntry
+	reverseCtrlHints     map[reverseCtrlHintKey]reverseCtrlHint
 	selfObservedWGEPs  map[crypto.Key]observedWGEPEntry // observerPub -> our own public ip:wg_port with TTL
 	selfObservedWGEP   string
 	selfWGSymmetricNAT bool
@@ -441,6 +456,10 @@ func NewEngine(cfg Config) (*Engine, error) {
 		txRelayCircuits:      make(map[txRelayCircuitKey]*txRelayCircuit),
 		rxRelayCircuits:      make(map[rxRelayCircuitKey]*rxRelayCircuit),
 		relayInvalidMisses:   make(map[string]*relayMissCounter),
+		lsas:                 make(map[crypto.Key]*storedLSA),
+		pendingCircuitBuilds: make(map[uint64]*pendingCircuitBuild),
+		inboundMultiHopPaths: make(map[crypto.Key]inboundPathEntry),
+		reverseCtrlHints:     make(map[reverseCtrlHintKey]reverseCtrlHint),
 		selfObservedWGEPs:      make(map[crypto.Key]observedWGEPEntry),
 		observedPublicIPByPeer: make(map[crypto.Key]observedWGEPEntry),
 		recentObservedPubIPs:   make(map[string]time.Time),
@@ -1109,6 +1128,9 @@ func (e *Engine) isRelayedSessionHealthyLocked(ps *peerState, now time.Time) boo
 	if rc, okRC := ps.relayCandidates[rp]; okRC && now.Sub(rc.lastSeen) <= 90*time.Second {
 		return true
 	}
+	if len(ps.activeRelayPath) >= 2 && ps.activeRelayPath[0] == rp && e.isRelayPathHealthyLocked(ps.pubKey, ps.activeRelayPath, now) {
+		return true
+	}
 	return now.Sub(ps.relayedSession.lastUsed) < 60*time.Second
 }
 
@@ -1591,7 +1613,7 @@ func (e *Engine) randCircuitIDLocked(forFwd bool, destPub crypto.Key) uint32 {
 		}
 		used := false
 		for _, c := range e.hostedCircuits {
-			if c.destPub == destPub && c.dlvID == id {
+			if c.outTag == crypto.PacketRawRelayDlv && c.destPub == destPub && c.outID == id {
 				used = true
 				break
 			}
@@ -1603,8 +1625,8 @@ func (e *Engine) randCircuitIDLocked(forFwd bool, destPub crypto.Key) uint32 {
 	return 0
 }
 
-// rotateHostedCircuitLocked rotates a hosted circuit's secret fwdID and dlvID while retaining
-// prevFwdID for relayCircuitGraceTTL (zero packet loss on 120s rotation).
+// rotateHostedCircuitLocked rotates a hosted circuit's secret fwdID (and dlvID for final-hop circuits)
+// while retaining prevFwdID for relayCircuitGraceTTL (zero packet loss on 120s rotation).
 func (e *Engine) rotateHostedCircuitLocked(c *hostedRelayCircuit, now time.Time, dropPrevImmediately bool) {
 	if c.prevFwdID != 0 {
 		if existing, ok := e.hostedCircuitByFwdID[c.prevFwdID]; ok && existing == c {
@@ -1618,9 +1640,11 @@ func (e *Engine) rotateHostedCircuitLocked(c *hostedRelayCircuit, now time.Time,
 	if newFwd == 0 {
 		return
 	}
-	newDlv := e.randCircuitIDLocked(false, c.destPub)
-	if newDlv != 0 {
-		c.dlvID = newDlv
+	if c.outTag == crypto.PacketRawRelayDlv {
+		newDlv := e.randCircuitIDLocked(false, c.destPub)
+		if newDlv != 0 {
+			c.outID = newDlv
+		}
 	}
 	if dropPrevImmediately {
 		if oldFwd != 0 {
@@ -1691,7 +1715,8 @@ func (e *Engine) handleRawRelayFwd(src *net.UDPAddr, pkt []byte) {
 	now := time.Now()
 	srcStr := src.String()
 	var destAddr *net.UDPAddr
-	var dlvID uint32
+	var outTag byte
+	var outID uint32
 	var forceRotated []struct {
 		srcPub  crypto.Key
 		destPub crypto.Key
@@ -1704,8 +1729,16 @@ func (e *Engine) handleRawRelayFwd(src *net.UDPAddr, pkt []byte) {
 	valid := false
 	if okC && c != nil && now.Before(c.expiresAt) {
 		if fwdID == c.fwdID || (fwdID == c.prevFwdID && now.Before(c.prevExpires)) {
-			fromPS, okFrom := e.peers[c.srcPub]
-			destPS, okDest := e.peers[c.destPub]
+			prevHop := c.prevHopPub
+			if prevHop.IsZero() {
+				prevHop = c.srcPub
+			}
+			nextHop := c.nextHopPub
+			if nextHop.IsZero() {
+				nextHop = c.destPub
+			}
+			fromPS, okFrom := e.peers[prevHop]
+			destPS, okDest := e.peers[nextHop]
 			if okFrom && okDest &&
 				fromPS.directSession != nil && fromPS.directSession.sess != nil &&
 				!fromPS.directSession.sess.IsExpired() && fromPS.directSession.remoteAddr != nil &&
@@ -1715,13 +1748,17 @@ func (e *Engine) handleRawRelayFwd(src *net.UDPAddr, pkt []byte) {
 				!destPS.directSession.sess.IsExpired() && destPS.directSession.remoteAddr != nil &&
 				destPS.rawWGCap {
 				destAddr = destPS.directSession.remoteAddr
-				dlvID = c.dlvID
+				outTag = c.outTag
+				if outTag == 0 {
+					outTag = crypto.PacketRawRelayDlv
+				}
+				outID = c.outID
 				valid = true
 			}
 		}
 	}
 	if !valid {
-		// Track invalid 0x0B CircuitID attempts per source IP:Port; rotate hosted circuits on burst guessing!
+		// Track invalid 0x0B CircuitID attempts per source IP:Port; rotate hosted 1-hop circuits on burst guessing!
 		mc, exists := e.relayInvalidMisses[srcStr]
 		if !exists || now.Sub(mc.windowStart) > relayCircuitMissWindow {
 			if len(e.relayInvalidMisses) < 2048 {
@@ -1734,14 +1771,14 @@ func (e *Engine) handleRawRelayFwd(src *net.UDPAddr, pkt []byte) {
 				mc.windowStart = now
 				if ownerPub, okOwner := e.addrToPub[srcStr]; okOwner {
 					for _, hc := range e.hostedCircuits {
-						if hc.srcPub == ownerPub && now.Before(hc.expiresAt) {
+						if hc.prevHopPub == ownerPub && hc.srcPub == ownerPub && hc.outTag == crypto.PacketRawRelayDlv && now.Before(hc.expiresAt) {
 							e.rotateHostedCircuitLocked(hc, now, true)
 							forceRotated = append(forceRotated, struct {
 								srcPub  crypto.Key
 								destPub crypto.Key
 								fwdID   uint32
 								dlvID   uint32
-							}{hc.srcPub, hc.destPub, hc.fwdID, hc.dlvID})
+							}{hc.srcPub, hc.destPub, hc.fwdID, hc.outID})
 						}
 					}
 				}
@@ -1768,12 +1805,13 @@ func (e *Engine) handleRawRelayFwd(src *net.UDPAddr, pkt []byte) {
 	}
 
 	udpConn := e.currentUDPConn()
-	if dlvID == 0 || udpConn == nil {
+	if outID == 0 || udpConn == nil {
 		return
 	}
-	// In-place 5-byte rewrite: [0x0B][fwdCircuitID] -> [0x0C][dlvCircuitID] (ZERO allocation, ZERO copy, ZERO crypto!).
-	pkt[0] = crypto.PacketRawRelayDlv
-	binary.LittleEndian.PutUint32(pkt[1:crypto.RawRelayWGHdrSize], dlvID)
+	// In-place 5-byte rewrite: [0x0B][inFwdID] -> [0x0B][nextFwdID] (intermediate) or [0x0C][dlvID] (final)
+	// (ZERO allocation, ZERO copy, ZERO data-plane crypto, constant +5B across 1..4 hops!).
+	pkt[0] = outTag
+	binary.LittleEndian.PutUint32(pkt[1:crypto.RawRelayWGHdrSize], outID)
 	if _, err := udpConn.WriteToUDP(pkt, destAddr); err == nil {
 		e.relayForwarded.Add(1)
 	}
@@ -2548,7 +2586,17 @@ func (e *Engine) handleTransportFrame(fromPub crypto.Key, fromPQID crypto.Key, s
 		deliver := encodeRelayFrame(FrameRelayCtrlDeliver, fromPub, noisePkt)
 		if e.sendRawFrameToPeer(destPub, deliver, true) {
 			e.relayForwarded.Add(1)
+		} else {
+			// Seamless backward compatibility: if a legacy 1-hop node replies via FrameRelayCtrlForward
+			// to a remote peer reachable only via multi-hop, forward it along FrameMultiHopCtrl!
+			e.forwardLegacyRelayCtrlMultiHop(fromPub, destPub, noisePkt)
 		}
+
+	case FrameMultiHopCtrl:
+		if !viaRelay.IsZero() {
+			return
+		}
+		e.handleMultiHopCtrl(fromPub, frame)
 
 	case FrameRelayCtrlDeliver:
 		_, origSrcPub, noisePkt, err := decodeRelayFrame(frame)
@@ -2774,6 +2822,9 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *
 		if msg.RawWGCap {
 			ps.rawWGCap = true
 		}
+		if msg.MultiHopCap {
+			ps.multiHopCap = true
+		}
 		ps.nativeWGUnavailable = msg.NativeWGUnavailable
 		if msg.WGSymmetricNAT {
 			ps.wgSymmetricNAT = true
@@ -2825,10 +2876,23 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *
 		ps.lastSeen = time.Now()
 		// If peer arrived via relay only and direct is unavailable, immediately put it in relay mode!
 		enteredRelay := false
+		var enteredRelayPath []crypto.Key
 		needDirectNAT := false
 		if !viaRelay.IsZero() && (ps.directSession == nil || e.cfg.DisableDirect) {
+			nowReg := time.Now()
 			ps.linkMode = "relay"
 			ps.activeRelay = viaRelay
+			ps.relayEnteredAt = nowReg
+			if wsReg, okWS := e.wgStatsCache[fromPub.Base64()]; okWS {
+				ps.relayInitRx = wsReg.RxBytes
+				ps.relayInitHS = wsReg.LatestHandshake
+			}
+			if ent, okIn := e.inboundMultiHopPaths[fromPub]; okIn && nowReg.Sub(ent.lastSeen) <= inboundMultiHopTTL && len(ent.relays) >= 1 && ent.relays[0] == viaRelay {
+				ps.activeRelayPath = cloneKeySlice(ent.relays)
+			} else {
+				ps.activeRelayPath = []crypto.Key{viaRelay}
+			}
+			enteredRelayPath = cloneKeySlice(ps.activeRelayPath)
 			enteredRelay = true
 		} else if viaRelay.IsZero() && ps.directSession != nil && (e.localNativeWGBlocked || ps.nativeWGUnavailable) &&
 			(ps.linkMode == "" || ps.linkMode == "direct") {
@@ -2839,7 +2903,7 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *
 		e.mu.Unlock()
 
 		if enteredRelay {
-			e.requestRelayCircuit(viaRelay, fromPub)
+			e.requestRelayCircuitPath(enteredRelayPath, fromPub)
 		} else if needDirectNAT {
 			if localProxyEP, err := e.relays.GetOrCreate(fromPub); err == nil {
 				now := time.Now()
@@ -2892,6 +2956,7 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *
 			ObservedAddress:     addrStr(src),
 			ObservedWGEndpoint:  observedPeerWGEP,
 			RawWGCap:            true,
+			MultiHopCap:         true,
 			NativeWGUnavailable: e.localNativeWGBlocked,
 		})
 
@@ -2901,6 +2966,9 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *
 		if ps, ok := e.peers[fromPub]; ok {
 			if msg.RawWGCap {
 				ps.rawWGCap = true
+			}
+			if msg.MultiHopCap {
+				ps.multiHopCap = true
 			}
 			ps.nativeWGUnavailable = msg.NativeWGUnavailable
 			if msg.IP != "" && msg.IP == e.localIP.String() {
@@ -2954,6 +3022,9 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *
 			peersSlice = peersSlice[:32]
 		}
 		e.mu.Lock()
+		if len(msg.LSAs) > 0 {
+			e.ingestLSAsLocked(msg.LSAs, time.Now())
+		}
 		gossipIPs := make([]string, 0, len(peersSlice))
 		for _, gp := range peersSlice {
 			if gp.IP != "" {
@@ -2993,6 +3064,9 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *
 			}
 			if gp.RawWGCap {
 				ps.rawWGCap = true
+			}
+			if gp.MultiHopCap {
+				ps.multiHopCap = true
 			}
 			if fromIsPublicObserver && gp.ObservedWGEndpoint != "" && e.isPublicWANEndpoint(gp.ObservedWGEndpoint) {
 				e.recordPeerObservedWGEPLocked(ps, fromPub, gp.ObservedWGEndpoint)
@@ -3045,11 +3119,11 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *
 					lanToDial = added
 				}
 			}
-			if gp.DirectReachable {
+			if gp.DirectReachable && viaRelay.IsZero() {
 				if gp.DirectRTTMs > 0 {
 					ps.relayCandidates[fromPub] = relayCandidate{rttMs: gp.DirectRTTMs, lastSeen: time.Now()}
 				}
-			} else {
+			} else if !gp.DirectReachable {
 				// Peer explicitly reports it does NOT have a healthy direct path to `pk`:
 				// immediately revoke it as a relay candidate so we never blackhole traffic through a 2-hop relay loop!
 				delete(ps.relayCandidates, fromPub)
@@ -3062,7 +3136,7 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *
 			}
 			needDirect := !directHealthy && cleanCtrlEP != "" && !e.cfg.DisableDirect && !gossipIPBlocked &&
 				(ps.lastDirectAttempt.IsZero() || !e.isRelayedSessionHealthyLocked(ps, time.Now()))
-			needRelayed := !directHealthy && ps.relayedSession == nil && gp.DirectReachable && time.Since(ps.lastRelayedAttempt) > 4*time.Second
+			needRelayed := !directHealthy && ps.relayedSession == nil && gp.DirectReachable && viaRelay.IsZero() && time.Since(ps.lastRelayedAttempt) > 4*time.Second
 			if needRelayed {
 				ps.lastRelayedAttempt = time.Now()
 			}
@@ -3164,12 +3238,15 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *
 		}
 		c, exists := e.hostedCircuits[key]
 		if exists && c != nil {
+			c.prevHopPub = fromPub
+			c.nextHopPub = destPub
+			c.outTag = crypto.PacketRawRelayDlv
 			c.expiresAt = now.Add(relayCircuitTTL)
-			if now.Sub(c.rotatedAt) >= relayCircuitRotateIntv {
+			if c.outID == 0 || now.Sub(c.rotatedAt) >= relayCircuitRotateIntv {
 				e.rotateHostedCircuitLocked(c, now, false)
 			}
 			fwdID = c.fwdID
-			dlvID = c.dlvID
+			dlvID = c.outID
 		} else {
 			if len(e.hostedCircuits) >= maxRelayCircuitsHosted {
 				e.mu.Unlock()
@@ -3192,13 +3269,16 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *
 				return
 			}
 			c = &hostedRelayCircuit{
-				srcPub:    fromPub,
-				destPub:   destPub,
-				fwdID:     fwdID,
-				dlvID:     dlvID,
-				createdAt: now,
-				rotatedAt: now,
-				expiresAt: now.Add(relayCircuitTTL),
+				srcPub:     fromPub,
+				destPub:    destPub,
+				prevHopPub: fromPub,
+				nextHopPub: destPub,
+				outTag:     crypto.PacketRawRelayDlv,
+				fwdID:      fwdID,
+				outID:      dlvID,
+				createdAt:  now,
+				rotatedAt:  now,
+				expiresAt:  now.Add(relayCircuitTTL),
 			}
 			e.hostedCircuits[key] = c
 			e.hostedCircuitByFwdID[fwdID] = c
@@ -3289,6 +3369,18 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *
 			}
 		}
 		e.mu.Unlock()
+
+	case MsgRelayCircuitBuild:
+		if !viaRelay.IsZero() {
+			return
+		}
+		e.handleRelayCircuitBuild(fromPub, msg)
+
+	case MsgRelayCircuitBuildAck:
+		if !viaRelay.IsZero() {
+			return
+		}
+		e.handleRelayCircuitBuildAck(fromPub, msg)
 
 	case MsgPing:
 		e.sendControlToPeer(fromPub, &ControlMsg{
@@ -3400,34 +3492,40 @@ func (e *Engine) buildRegisterMsg(src *net.UDPAddr) *ControlMsg {
 		ObservedWGEndpoint:  selfWGEP,
 		WGSymmetricNAT:      selfSym,
 		RawWGCap:            true,
+		MultiHopCap:         true,
 		NativeWGUnavailable: e.localNativeWGBlocked,
 	}
 }
 
 // buildPeerExchangeBatches splits Gossip PeerExchange into MTU-safe batches (<=3 peers per datagram,
-// ~900-1050 B encrypted) so control traffic NEVER fragments over IPv4/IPv6 NATs or overflows 4KB buffers!
+// ~900-1050 B encrypted) plus compact LSA batches for multi-hop Dijkstra relay routing!
 func (e *Engine) buildPeerExchangeBatches(src *net.UDPAddr) []*ControlMsg {
 	full := e.buildPeerExchangeMsg(src)
 	const maxPeersPerPacket = 3
-	if len(full.Peers) <= maxPeersPerPacket {
-		return []*ControlMsg{full}
-	}
 	var out []*ControlMsg
-	for i := 0; i < len(full.Peers); i += maxPeersPerPacket {
-		end := i + maxPeersPerPacket
-		if end > len(full.Peers) {
-			end = len(full.Peers)
+	if len(full.Peers) <= maxPeersPerPacket {
+		out = append(out, full)
+	} else {
+		for i := 0; i < len(full.Peers); i += maxPeersPerPacket {
+			end := i + maxPeersPerPacket
+			if end > len(full.Peers) {
+				end = len(full.Peers)
+			}
+			batch := &ControlMsg{
+				Type:            MsgPeerExchange,
+				Peers:           full.Peers[i:end],
+				ObservedAddress: full.ObservedAddress,
+			}
+			if i == 0 {
+				batch.OccupiedIPs = full.OccupiedIPs
+			}
+			out = append(out, batch)
 		}
-		batch := &ControlMsg{
-			Type:            MsgPeerExchange,
-			Peers:           full.Peers[i:end],
-			ObservedAddress: full.ObservedAddress,
-		}
-		if i == 0 {
-			batch.OccupiedIPs = full.OccupiedIPs
-		}
-		out = append(out, batch)
 	}
+	e.mu.Lock()
+	lsaBatches := e.buildLSABatchesLocked(time.Now())
+	e.mu.Unlock()
+	out = append(out, lsaBatches...)
 	return out
 }
 
@@ -3453,6 +3551,7 @@ func (e *Engine) buildPeerExchangeMsg(src *net.UDPAddr) *ControlMsg {
 			ObservedWGEndpoint: selfWGEP,
 			WGSymmetricNAT:     e.selfWGSymmetricNAT,
 			RawWGCap:           true,
+			MultiHopCap:        true,
 			LANEndpoints:       selfLANs,
 			WGPort:             e.wgMgr.ListenPort(),
 		})
@@ -3499,6 +3598,7 @@ func (e *Engine) buildPeerExchangeMsg(src *net.UDPAddr) *ControlMsg {
 			ObservedWGEndpoint: obsWG,
 			WGSymmetricNAT:     ps.wgSymmetricNAT,
 			RawWGCap:           ps.rawWGCap,
+			MultiHopCap:        ps.multiHopCap,
 			LANEndpoints:       peerLANs,
 			WGPort:             ps.wgPort,
 			DirectReachable:    directOK,
@@ -3544,8 +3644,13 @@ func (e *Engine) sendDirectControlToPeer(peerPub crypto.Key, msg *ControlMsg) bo
 }
 
 func (e *Engine) sendRelayCtrl(relayPub crypto.Key, destPub crypto.Key, rawNoise []byte) bool {
-	frame := encodeRelayFrame(FrameRelayCtrlForward, destPub, rawNoise)
-	return e.sendRawFrameToPeer(relayPub, frame, true)
+	e.mu.Lock()
+	path := e.resolveRelayCtrlPathLocked(relayPub, destPub, time.Now())
+	e.mu.Unlock()
+	if len(path) == 0 {
+		return false
+	}
+	return e.sendRelayCtrlPath(path, destPub, rawNoise)
 }
 
 // sendRawFrameToPeer encrypts and sends frame over the peer's direct session (preferred) or relayed session.
@@ -3600,6 +3705,7 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 	ps, ok := e.peers[destPub]
 	var mode string
 	var relayPub crypto.Key
+	var relayPath []crypto.Key
 	var lastBoundRelay crypto.Key
 	var destRawCap bool
 	var destDirectAddr *net.UDPAddr
@@ -3612,6 +3718,14 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 	if ok {
 		mode = ps.linkMode
 		relayPub = ps.activeRelay
+		if len(ps.activeRelayPath) > 0 {
+			relayPath = cloneKeySlice(ps.activeRelayPath)
+			if relayPub.IsZero() {
+				relayPub = relayPath[0]
+			}
+		} else if !relayPub.IsZero() {
+			relayPath = []crypto.Key{relayPub}
+		}
 		if !ps.lastBoundRelay.IsZero() && now.Sub(ps.lastBoundRelayAt) < relayCircuitTTL {
 			lastBoundRelay = ps.lastBoundRelay
 		}
@@ -3684,15 +3798,20 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 
 	if relayPub.IsZero() && !lastBoundRelay.IsZero() {
 		relayPub = lastBoundRelay
+		relayPath = []crypto.Key{relayPub}
 	}
-	if relayPub.IsZero() {
-		relayPub, _ = e.selectBestRelay(destPub)
+	if len(relayPath) == 0 {
+		if bestPath, _, _ := e.selectBestRelayPath(destPub); len(bestPath) > 0 {
+			relayPath = bestPath
+			relayPub = bestPath[0]
+		}
 	}
-	if relayPub.IsZero() {
+	if relayPub.IsZero() || len(relayPath) == 0 {
 		return
 	}
 
-	// Single-layer +5B relay fast path: [1B 0x0B][4B secret fwdCircuitID LE][raw WG packet] (0 data-plane crypto!)
+	// Single-layer +5B relay fast path (constant +5B for 1..4 hops!):
+	// [1B 0x0B][4B secret fwdCircuitID LE][raw WG packet] (0 data-plane crypto!)
 	if destRawCap && udpConn != nil && isValidWireGuardPacket(wgPacket) {
 		now := time.Now()
 		e.mu.Lock()
@@ -3719,7 +3838,8 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 		e.mu.Unlock()
 
 		if needCircuitReq {
-			go e.requestRelayCircuit(relayPub, destPub)
+			pathCopy := cloneKeySlice(relayPath)
+			go e.requestRelayCircuitPath(pathCopy, destPub)
 		}
 		if fwdID != 0 && relayAddr != nil {
 			needLen := crypto.RawRelayWGHdrSize + len(wgPacket)
@@ -3744,55 +3864,19 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 		}
 	}
 
-	frame := encodeRelayFrame(FrameRelayWGForward, destPub, wgPacket)
-	e.sendRawFrameToPeer(relayPub, frame, true)
+	if len(relayPath) == 1 {
+		frame := encodeRelayFrame(FrameRelayWGForward, destPub, wgPacket)
+		e.sendRawFrameToPeer(relayPub, frame, true)
+	}
 }
 
-// selectBestRelay returns the lowest estimated end-to-end latency relay peer for targetPub.
+// selectBestRelay returns the first-hop relay and composite score of the optimal 1..4-hop relay path for targetPub.
 func (e *Engine) selectBestRelay(targetPub crypto.Key) (crypto.Key, int64) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	ps, ok := e.peers[targetPub]
-	if !ok {
+	path, score, _ := e.selectBestRelayPath(targetPub)
+	if len(path) == 0 {
 		return crypto.Key{}, 0
 	}
-	var best crypto.Key
-	var bestRTT int64 = 1 << 60
-	now := time.Now()
-
-	for relayPub, rc := range ps.relayCandidates {
-		if now.Sub(rc.lastSeen) > 90*time.Second {
-			continue
-		}
-		rps, ok := e.peers[relayPub]
-		if !ok || rps.directSession == nil || now.Sub(rps.lastDirectPong) > 25*time.Second {
-			continue
-		}
-		hop1 := rps.directRTTMs
-		if hop1 <= 0 {
-			hop1 = 10
-		}
-		total := hop1 + rc.rttMs
-		// Strongly prefer public non-NAT VPS relays over LAN/NAT-behind peers (e.g. avoid routing WAN
-		// traffic through a same-LAN RISC-V board behind the same home NAT!).
-		score := total
-		if rps.peerBehindNAT || e.isPrivateLANAddr(rps.directSession.remoteAddr) {
-			score += 250
-		}
-		if score < bestRTT {
-			bestRTT = score
-			best = relayPub
-		}
-	}
-	// Fallback: if we have an active relayedSession via a healthy peer, use it
-	if best.IsZero() && ps.relayedSession != nil && !ps.relayedSession.viaRelay.IsZero() {
-		rp := ps.relayedSession.viaRelay
-		if rps, ok := e.peers[rp]; ok && rps.directSession != nil && now.Sub(rps.lastDirectPong) < 25*time.Second {
-			best = rp
-			bestRTT = rps.directRTTMs + 20
-		}
-	}
-	return best, bestRTT
+	return path[0], score
 }
 
 func (e *Engine) maintenanceLoop(ctx context.Context) {
@@ -3841,7 +3925,11 @@ func (e *Engine) probeAndEvaluateLinks() {
 	needSync := false
 
 	for _, pk := range peerPubs {
-		bestRelay, bestRelayRTT := e.selectBestRelay(pk)
+		bestRelayPath, bestRelayRTT, _ := e.selectBestRelayPath(pk)
+		var bestRelay crypto.Key
+		if len(bestRelayPath) > 0 {
+			bestRelay = bestRelayPath[0]
+		}
 
 		e.mu.Lock()
 		ps, ok := e.peers[pk]
@@ -4188,6 +4276,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 					if ps2, ok := e.peers[pk]; ok {
 						ps2.linkMode = "direct-nat"
 						ps2.activeRelay = crypto.Key{}
+						ps2.activeRelayPath = nil
 						ps2.activeEndpoint = localProxyEP
 						ps2.lastLinkSwitch = now
 						ps2.linkSwitchCount++
@@ -4219,14 +4308,21 @@ func (e *Engine) probeAndEvaluateLinks() {
 					if ps2, ok := e.peers[pk]; ok {
 						ps2.linkMode = "relay"
 						ps2.activeRelay = bestRelay
+						ps2.activeRelayPath = cloneKeySlice(bestRelayPath)
+						ps2.relayEnteredAt = now
+						if hasWGStats {
+							ps2.relayInitRx = ws.RxBytes
+							ps2.relayInitHS = ws.LatestHandshake
+						}
 						ps2.activeEndpoint = localRelayEP
 						ps2.lastLinkSwitch = now
 						ps2.linkSwitchCount++
 						log.Printf("[link] peer=%s (%s) SWITCH direct -> relay:%s (endpoint=%s, reason=%s)",
-							pk.Short(), ps2.ip, bestRelay.Short(), localRelayEP, reason)
+							pk.Short(), ps2.ip, formatRelayPathShort(bestRelayPath), localRelayEP, reason)
 					}
 					e.mu.Unlock()
 					_ = e.wgMgr.SetPeerEndpoint(pk.Base64(), localRelayEP)
+					e.requestRelayCircuitPath(bestRelayPath, pk)
 					needSync = true
 				}
 				continue
@@ -4273,6 +4369,12 @@ func (e *Engine) probeAndEvaluateLinks() {
 			if (!directCtrlHealthy || (ps.relayBetterStreak >= 8 && relaySwitchCooldown)) && relayAvailable {
 				ps.linkMode = "relay"
 				ps.activeRelay = bestRelay
+				ps.activeRelayPath = cloneKeySlice(bestRelayPath)
+				ps.relayEnteredAt = now
+				if hasWGStats {
+					ps.relayInitRx = ws.RxBytes
+					ps.relayInitHS = ws.LatestHandshake
+				}
 				ps.lastLinkSwitch = now
 				ps.linkSwitchCount++
 				reason := "direct_nat_degraded"
@@ -4280,17 +4382,57 @@ func (e *Engine) probeAndEvaluateLinks() {
 					reason = fmt.Sprintf("relay_faster(%dms_vs_%dms)", bestRelayRTT, ps.directRTTMs)
 				}
 				log.Printf("[link] peer=%s (%s) SWITCH direct-nat -> relay:%s (reason=%s)",
-					pk.Short(), ps.ip, bestRelay.Short(), reason)
+					pk.Short(), ps.ip, formatRelayPathShort(bestRelayPath), reason)
+				pathToBuild := cloneKeySlice(bestRelayPath)
+				e.mu.Unlock()
+				e.requestRelayCircuitPath(pathToBuild, pk)
 				needSync = true
+				continue
 			}
 
 		case "relay":
-			// Check if current relay is still healthy on BOTH hops (self -> relay AND relay -> target)!
-			curRelayHealthy := false
-			if !ps.activeRelay.IsZero() {
-				if rps, ok := e.peers[ps.activeRelay]; ok && rps.directSession != nil && now.Sub(rps.lastDirectPong) < 18*time.Second {
-					if rc, okRC := ps.relayCandidates[ps.activeRelay]; okRC && now.Sub(rc.lastSeen) <= 90*time.Second {
-						curRelayHealthy = true
+			// Normalize activeRelayPath (compat with legacy 1-hop activeRelay assignments).
+			if len(ps.activeRelayPath) == 0 && !ps.activeRelay.IsZero() {
+				ps.activeRelayPath = []crypto.Key{ps.activeRelay}
+			}
+			curPath := cloneKeySlice(ps.activeRelayPath)
+			curRelayHealthy := e.isRelayPathHealthyLocked(pk, curPath, now)
+
+			// Dead-Relay Circuit Breaker: if kernel WireGuard handshake is stale (>3m) or never established
+			// >=25s after switching to this relay path (with zero Rx/handshake progress), penalize the relays
+			// on this path for 5 minutes and immediately fail over to an alternate healthy path!
+			circuitBreakerTriggered := false
+			if !e.cfg.DryRunWG && hasWGStats && len(curPath) > 0 {
+				if ps.relayEnteredAt.IsZero() {
+					ps.relayEnteredAt = now
+					ps.relayInitRx = ws.RxBytes
+					ps.relayInitHS = ws.LatestHandshake
+				} else if now.Sub(ps.relayEnteredAt) >= 25*time.Second {
+					wgFresh := !ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) <= 3*time.Minute
+					wgProgressed := ws.RxBytes > ps.relayInitRx || (!ws.LatestHandshake.IsZero() && ws.LatestHandshake.After(ps.relayInitHS))
+					if !wgFresh && !wgProgressed {
+						e.penalizeRelayPathLocked(ps, curPath, now)
+						altPath, altScore, _ := e.selectBestRelayPathLocked(pk, now)
+						if len(altPath) > 0 && !relayPathEqual(altPath, curPath) {
+							bestRelayPath = altPath
+							bestRelay = altPath[0]
+							bestRelayRTT = altScore
+							relayAvailable = true
+							curRelayHealthy = false
+							circuitBreakerTriggered = true
+							log.Printf("[link] peer=%s (%s) CIRCUIT-BREAKER penalizing dead relay:%s (wg_hs=%v, rx=%d); failing over to relay:%s",
+								pk.Short(), ps.ip, formatRelayPathShort(curPath),
+								ws.LatestHandshake.Format(time.RFC3339), ws.RxBytes, formatRelayPathShort(altPath))
+						} else {
+							// Reset timer so we don't re-penalize every tick when no alternate exists yet
+							ps.relayEnteredAt = now
+							ps.relayInitRx = ws.RxBytes
+							ps.relayInitHS = ws.LatestHandshake
+						}
+					} else if wgFresh {
+						// Healthy WG data plane keeps baseline fresh for future stall detection
+						ps.relayInitRx = ws.RxBytes
+						ps.relayInitHS = ws.LatestHandshake
 					}
 				}
 			}
@@ -4305,6 +4447,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 						if ps2, ok := e.peers[pk]; ok {
 							ps2.linkMode = "direct-nat"
 							ps2.activeRelay = crypto.Key{}
+							ps2.activeRelayPath = nil
 							ps2.activeEndpoint = localProxyEP
 							ps2.lastLinkSwitch = now
 							ps2.linkSwitchCount++
@@ -4323,6 +4466,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 				if directEP != "" || passiveRoaming {
 					ps.linkMode = "direct"
 					ps.activeRelay = crypto.Key{}
+					ps.activeRelayPath = nil
 					ps.activeEndpoint = directEP
 					if passiveRoaming && nativeWGProven {
 						ps.activeEndpoint = ws.Endpoint
@@ -4343,21 +4487,33 @@ func (e *Engine) probeAndEvaluateLinks() {
 					needSync = true
 					continue
 				}
-			} else if !curRelayHealthy && relayAvailable && bestRelay != ps.activeRelay {
-				// Immediate relay failover! Invalidate any stale relayedSession pinned to the dead relay
-				// so the next cycle immediately establishes a fresh PQ-1RTT control session over bestRelay.
+			} else if !curRelayHealthy && relayAvailable && !relayPathEqual(bestRelayPath, curPath) {
+				// Immediate relay failover (or circuit-breaker switch)! Invalidate stale relayedSession
+				// pinned to the dead first hop so the next cycle immediately establishes PQ-1RTT over bestRelayPath.
 				oldRelay := ps.activeRelay
 				ps.activeRelay = bestRelay
-				if ps.relayedSession != nil && ps.relayedSession.viaRelay == oldRelay {
+				ps.activeRelayPath = cloneKeySlice(bestRelayPath)
+				ps.relayEnteredAt = now
+				if hasWGStats {
+					ps.relayInitRx = ws.RxBytes
+					ps.relayInitHS = ws.LatestHandshake
+				}
+				if ps.relayedSession != nil && ps.relayedSession.viaRelay == oldRelay && oldRelay != bestRelay {
 					ps.relayedSession = nil
 				}
 				ps.relayedFailStreak = 0
 				ps.lastRelayedAttempt = time.Time{}
 				ps.lastLinkSwitch = now
 				ps.linkSwitchCount++
-				log.Printf("[link] peer=%s (%s) FAILOVER relay:%s -> relay:%s",
-					pk.Short(), ps.ip, oldRelay.Short(), bestRelay.Short())
+				if !circuitBreakerTriggered {
+					log.Printf("[link] peer=%s (%s) FAILOVER relay:%s -> relay:%s",
+						pk.Short(), ps.ip, formatRelayPathShort(curPath), formatRelayPathShort(bestRelayPath))
+				}
+				pathToBuild := cloneKeySlice(bestRelayPath)
+				e.mu.Unlock()
+				e.requestRelayCircuitPath(pathToBuild, pk)
 				needSync = true
+				continue
 			}
 		}
 		e.mu.Unlock()
@@ -4367,22 +4523,30 @@ func (e *Engine) probeAndEvaluateLinks() {
 		e.triggerWGSync()
 	}
 
-	// Proactively open/refresh secret 32-bit relay circuits for all peers currently in relay mode.
-	var circuitsToRefresh []txRelayCircuitKey
+	// Proactively open/refresh secret 32-bit relay circuits (1-hop & multi-hop) for all peers in relay mode.
+	type circuitRefreshJob struct {
+		destPub crypto.Key
+		path    []crypto.Key
+	}
+	var circuitsToRefresh []circuitRefreshJob
 	nowRefresh := time.Now()
 	e.mu.Lock()
 	for pk, ps := range e.peers {
 		if ps.linkMode == "relay" && !ps.activeRelay.IsZero() && ps.rawWGCap {
-			k := txRelayCircuitKey{relayPub: ps.activeRelay, destPub: pk}
+			path := cloneKeySlice(ps.activeRelayPath)
+			if len(path) == 0 {
+				path = []crypto.Key{ps.activeRelay}
+			}
+			k := txRelayCircuitKey{relayPub: path[0], destPub: pk}
 			tc, ok := e.txRelayCircuits[k]
 			if !ok || tc.fwdID == 0 || nowRefresh.Sub(tc.updatedAt) >= relayCircuitRefreshIntv {
-				circuitsToRefresh = append(circuitsToRefresh, k)
+				circuitsToRefresh = append(circuitsToRefresh, circuitRefreshJob{destPub: pk, path: path})
 			}
 		}
 	}
 	e.mu.Unlock()
-	for _, k := range circuitsToRefresh {
-		e.requestRelayCircuit(k.relayPub, k.destPub)
+	for _, job := range circuitsToRefresh {
+		e.requestRelayCircuitPath(job.path, job.destPub)
 	}
 
 	// Detect NAT [ASSURED] conntrack blackholes (e.g. egress IP drift keeping old 51821/51831 SNAT alive)
@@ -4586,6 +4750,7 @@ func (e *Engine) cleanupExpired() {
 			delete(e.needBootstrapRate, k)
 		}
 	}
+	e.cleanupMultiHopLocked(now)
 	_ = e.collectOccupiedIPsLocked(1)
 	e.mu.Unlock()
 
@@ -4811,7 +4976,11 @@ func (e *Engine) syncWireGuardNow() {
 				directEP = ""
 			}
 			if ps.linkMode == "relay" && !ps.activeRelay.IsZero() {
-				mode = "relay:" + ps.activeRelay.Short()
+				if len(ps.activeRelayPath) >= 2 {
+					mode = "relay:" + formatRelayPathShort(ps.activeRelayPath)
+				} else {
+					mode = "relay:" + ps.activeRelay.Short()
+				}
 				if ps.activeEndpoint != "" {
 					ep = ps.activeEndpoint
 				} else {
@@ -4949,14 +5118,18 @@ func (e *Engine) Status() StatusSnapshot {
 				st.LastSeenAgo = time.Since(ps.lastSeen).Round(time.Second).String()
 			}
 			if ps.linkMode == "relay" && !ps.activeRelay.IsZero() {
-				st.LinkMode = "relay:" + ps.activeRelay.Short()
-				st.RelayVia = ps.activeRelay.Base64()
-				st.ActiveEndpoint = ps.activeEndpoint
-				if rc, ok := ps.relayCandidates[ps.activeRelay]; ok {
-					if rps, ok := e.peers[ps.activeRelay]; ok {
-						st.RelayRTTMs = rps.directRTTMs + rc.rttMs
-					}
+				path := ps.activeRelayPath
+				if len(path) == 0 {
+					path = []crypto.Key{ps.activeRelay}
 				}
+				st.LinkMode = "relay:" + formatRelayPathShort(path)
+				st.RelayVia = ps.activeRelay.Base64()
+				st.RelayPath = make([]string, len(path))
+				for i, rk := range path {
+					st.RelayPath[i] = rk.Base64()
+				}
+				st.ActiveEndpoint = ps.activeEndpoint
+				st.RelayRTTMs = e.estimateRelayPathRTTLocked(pk, path, time.Now())
 			} else if ps.linkMode == "direct-nat" {
 				st.LinkMode = "direct-nat"
 				st.ActiveEndpoint = ps.activeEndpoint

@@ -20,20 +20,29 @@ const (
 	FramePQPubKeyReq   byte = 0x16 // [1B tag][1B flags][32B localPQID][32B wantRemotePQID]
 	FramePQPubKeyChunk byte = 0x17 // [1B tag][32B senderPQID][4B totalLen LE][4B offset LE][chunk <= 1100B]
 	FramePQPubKeyAck   byte = 0x18 // [1B tag][32B senderPQID][1B complete][2B missingCount LE][missingIdx uint16 LE...]
+
+	// Multi-hop source-routed encrypted control frame (up to MaxMultiHopRelays intermediate hops + final dest).
+	// Wire format: [1B 0x19][1B hopIdx][1B hopCount][32B origSrcPub][hopCount*32B path][raw PQ handshake/transport packet]
+	FrameMultiHopCtrl byte = 0x19
+
+	MaxMultiHopRelays  = 4
+	MaxMultiHopPathLen = MaxMultiHopRelays + 1 // [R1, ..., Rk, B]
 )
 
 const (
-	MsgRegister       = "register"
-	MsgRegisterAck    = "register_ack"
-	MsgRegisterReject = "register_reject"
-	MsgPeerExchange   = "peer_exchange"
-	MsgPing           = "ping"
-	MsgPong           = "pong"
-	MsgHolePunch        = "hole_punch"
-	MsgLinkHint         = "link_hint"
-	MsgRelayCircuitOpen = "relay_circuit_open" // A -> R: request/refresh secret 32-bit fwdCircuitID for target B
-	MsgRelayCircuitAck  = "relay_circuit_ack"  // R -> A: secret 32-bit fwdCircuitID for 0x0B toward B
-	MsgRelayCircuitBind = "relay_circuit_bind" // R -> B: secret 32-bit dlvCircuitID for 0x0C from A
+	MsgRegister             = "register"
+	MsgRegisterAck          = "register_ack"
+	MsgRegisterReject       = "register_reject"
+	MsgPeerExchange         = "peer_exchange"
+	MsgPing                 = "ping"
+	MsgPong                 = "pong"
+	MsgHolePunch            = "hole_punch"
+	MsgLinkHint             = "link_hint"
+	MsgRelayCircuitOpen     = "relay_circuit_open"      // A -> R: request/refresh secret 32-bit fwdCircuitID for target B
+	MsgRelayCircuitAck      = "relay_circuit_ack"       // R -> A: secret 32-bit fwdCircuitID for 0x0B toward B
+	MsgRelayCircuitBind     = "relay_circuit_bind"      // R -> B: secret 32-bit dlvCircuitID for 0x0C from A
+	MsgRelayCircuitBuild    = "relay_circuit_build"     // A -> R1 -> ... -> Rk: stitch constant-+5B multi-hop circuit to B
+	MsgRelayCircuitBuildAck = "relay_circuit_build_ack" // Rk -> ... -> R1 -> A: return hop fwdCircuitID up the chain
 )
 
 // ControlMsg is exchanged over authenticated PQ-1RTT transport sessions.
@@ -54,17 +63,23 @@ type ControlMsg struct {
 	ObservedWGEndpoint string   `json:"observed_wg_endpoint,omitempty"` // observed public ip:wg_port from kernel `wg show` (for 1-layer Cone NAT punching!)
 	WGSymmetricNAT      bool     `json:"wg_symmetric_nat,omitempty"`      // true if sender's :51820 NAT port varies per destination
 	RawWGCap            bool     `json:"raw_wg_cap,omitempty"`            // supports authenticated 1-layer zero-double-crypto raw WG mux/relay (0x0A/0x0B/0x0C)
+	MultiHopCap         bool     `json:"multi_hop_cap,omitempty"`         // supports LSA gossip + FrameMultiHopCtrl + constant-+5B multi-hop circuit stitching
 	NativeWGUnavailable bool     `json:"native_wg_unavailable,omitempty"` // true when sender's kernel WG socket cannot receive external UDP (e.g. WSL2 mirrored)
 
 	// Authenticated LinkHint (e.g. "direct-nat") so link mode transitions NEVER rely on unauthenticated raw WG packets
 	LinkMode string `json:"link_mode,omitempty"`
 
-	// Explicit single-layer relay circuit negotiation (secret rotating 32-bit CircuitIDs, +5B zero-MAC relay)
-	CircuitID uint32 `json:"circuit_id,omitempty"`
-	PeerPub   string `json:"peer_pub,omitempty"` // destination peer B (in Open/Ack) or origin peer A (in Bind)
+	// Explicit single-layer / multi-hop relay circuit negotiation (secret rotating 32-bit CircuitIDs, +5B zero-MAC relay)
+	CircuitID    uint32   `json:"circuit_id,omitempty"`
+	PeerPub      string   `json:"peer_pub,omitempty"`       // destination peer B (in Open/Ack/BuildAck) or origin peer A (in Bind)
+	OrigSrcPub   string   `json:"orig_src_pub,omitempty"`   // original source peer A in multi-hop Build/BuildAck
+	Path         []string `json:"path,omitempty"`           // ordered [R1, ..., Rk, B] pubkeys in MsgRelayCircuitBuild
+	HopIndex     int      `json:"hop_index,omitempty"`      // 0..k-1 index of receiver relay in Path
+	CircuitReqID uint64   `json:"circuit_req_id,omitempty"` // per-hop correlation ID for MsgRelayCircuitBuild / BuildAck
 
-	// PeerExchange (Gossip)
+	// PeerExchange (Gossip) + Link-State Advertisements (for Dijkstra multi-hop relay routing)
 	Peers []GossipPeer `json:"peers,omitempty"`
+	LSAs  []NodeLSA    `json:"lsas,omitempty"`
 
 	// Ping / Pong (latency measurement for auto link switching)
 	PingID   uint64 `json:"ping_id,omitempty"`
@@ -88,10 +103,28 @@ type GossipPeer struct {
 	ObservedWGEndpoint string   `json:"observed_wg_endpoint,omitempty"` // observed public ip:wg_port of this peer (from kernel `wg show`)
 	WGSymmetricNAT     bool     `json:"wg_symmetric_nat,omitempty"`
 	RawWGCap           bool     `json:"raw_wg_cap,omitempty"`
+	MultiHopCap        bool     `json:"multi_hop_cap,omitempty"`
 	LANEndpoints       []string `json:"lan_endpoints,omitempty"`
 	WGPort             uint16   `json:"wg_port,omitempty"`
 	DirectRTTMs        int64    `json:"direct_rtt_ms,omitempty"` // RTT from sender to this peer (>0 means sender can relay to it!)
 	DirectReachable    bool     `json:"direct_reachable,omitempty"`
+}
+
+// LSAEdge advertises a measured direct neighbor link from NodeLSA.OriginPub to PeerPub.
+type LSAEdge struct {
+	PeerPub string `json:"p"`
+	RTTMs   int64  `json:"r"`
+	NAT     bool   `json:"n,omitempty"`
+}
+
+// NodeLSA is a compact link-state advertisement flooded in MsgPeerExchange for multi-hop Dijkstra relay routing.
+type NodeLSA struct {
+	OriginPub   string    `json:"o"`
+	Seq         uint64    `json:"s"`
+	AllowRelay  bool      `json:"a,omitempty"`
+	MultiHopCap bool      `json:"m,omitempty"`
+	BehindNAT   bool      `json:"n,omitempty"`
+	Edges       []LSAEdge `json:"e,omitempty"`
 }
 
 func encodeControlFrame(msg *ControlMsg) ([]byte, error) {
@@ -121,4 +154,69 @@ func decodeRelayFrame(frame []byte) (tag byte, peerPub crypto.Key, payload []byt
 	copy(peerPub[:], frame[1:1+crypto.KeySize])
 	payload = frame[1+crypto.KeySize:]
 	return tag, peerPub, payload, nil
+}
+
+// encodeMultiHopCtrlFrame encodes a source-routed encrypted control packet:
+// [1B 0x19][1B hopIdx][1B hopCount][32B origSrcPub][hopCount*32B path][payload]
+// where path = [R1, ..., Rk, destPub], 2 <= len(path) <= MaxMultiHopPathLen.
+func encodeMultiHopCtrlFrame(hopIdx uint8, origSrcPub crypto.Key, path []crypto.Key, payload []byte) ([]byte, error) {
+	if len(path) < 2 || len(path) > MaxMultiHopPathLen {
+		return nil, errors.New("invalid multi-hop path length")
+	}
+	if int(hopIdx) >= len(path) {
+		return nil, errors.New("invalid multi-hop index")
+	}
+	hdrLen := 3 + crypto.KeySize + len(path)*crypto.KeySize
+	out := make([]byte, hdrLen+len(payload))
+	out[0] = FrameMultiHopCtrl
+	out[1] = hopIdx
+	out[2] = uint8(len(path))
+	copy(out[3:3+crypto.KeySize], origSrcPub[:])
+	off := 3 + crypto.KeySize
+	for _, k := range path {
+		copy(out[off:off+crypto.KeySize], k[:])
+		off += crypto.KeySize
+	}
+	copy(out[off:], payload)
+	return out, nil
+}
+
+// decodeMultiHopCtrlFrame validates and decodes a FrameMultiHopCtrl frame, enforcing loop freedom
+// (origSrcPub and all entries in path must be non-zero and pairwise distinct).
+func decodeMultiHopCtrlFrame(frame []byte) (hopIdx uint8, origSrcPub crypto.Key, path []crypto.Key, payload []byte, err error) {
+	if len(frame) < 3+crypto.KeySize || frame[0] != FrameMultiHopCtrl {
+		return 0, origSrcPub, nil, nil, errors.New("short or invalid multi-hop ctrl frame")
+	}
+	hopIdx = frame[1]
+	hopCount := int(frame[2])
+	if hopCount < 2 || hopCount > MaxMultiHopPathLen {
+		return 0, origSrcPub, nil, nil, errors.New("invalid multi-hop count")
+	}
+	if int(hopIdx) >= hopCount {
+		return 0, origSrcPub, nil, nil, errors.New("multi-hop index out of range")
+	}
+	hdrLen := 3 + crypto.KeySize + hopCount*crypto.KeySize
+	if len(frame) <= hdrLen {
+		return 0, origSrcPub, nil, nil, errors.New("empty multi-hop payload")
+	}
+	copy(origSrcPub[:], frame[3:3+crypto.KeySize])
+	if origSrcPub.IsZero() {
+		return 0, origSrcPub, nil, nil, errors.New("zero multi-hop origSrcPub")
+	}
+	path = make([]crypto.Key, hopCount)
+	off := 3 + crypto.KeySize
+	for i := 0; i < hopCount; i++ {
+		copy(path[i][:], frame[off:off+crypto.KeySize])
+		off += crypto.KeySize
+		if path[i].IsZero() || path[i] == origSrcPub {
+			return 0, origSrcPub, nil, nil, errors.New("loop or zero key in multi-hop path")
+		}
+		for j := 0; j < i; j++ {
+			if path[j] == path[i] {
+				return 0, origSrcPub, nil, nil, errors.New("duplicate hop in multi-hop path")
+			}
+		}
+	}
+	payload = frame[hdrLen:]
+	return hopIdx, origSrcPub, path, payload, nil
 }
