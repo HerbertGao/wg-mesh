@@ -17,6 +17,7 @@ import (
 	"github.com/vincent-163/wg-mesh/internal/crypto"
 	"github.com/vincent-163/wg-mesh/internal/discovery"
 	"github.com/vincent-163/wg-mesh/internal/mesh"
+	tlstransport "github.com/vincent-163/wg-mesh/internal/transport/tls"
 	"github.com/vincent-163/wg-mesh/internal/wg"
 )
 
@@ -37,6 +38,8 @@ func main() {
 		cmdStatus(os.Args[2:])
 	case "registry":
 		cmdRegistry(os.Args[2:])
+	case "tls-probe":
+		cmdTLSProbe(os.Args[2:])
 	default:
 		fmt.Fprintf(os.Stderr, "Unknown command: %s\n", os.Args[1])
 		usage()
@@ -65,6 +68,10 @@ Usage:
 
   wg-mesh info-hash --psk <PSK> | --psk-file <path> [--subnet 192.168.38.0/24] [--static]
       Display the derived 20-byte BitTorrent info_hash (without revealing the PSK).
+
+  wg-mesh tls-probe [--sni <hostname>] [--json] <dest:443> [dest2:443 ...]
+      Probe candidate REALITY fallback destinations from this host using Chrome uTLS
+      (measures TCP/TLS RTT, TLS 1.3, h2 ALPN, X25519MLKEM768, and certificate chain).
 `)
 }
 
@@ -148,7 +155,7 @@ func cmdRun(args []string) {
 	dhtBootstrap := fs.String("dht-bootstrap", "", "Comma-separated custom DHT bootstrap routers")
 	enableTracker := fs.Bool("tracker", true, "Enable public BitTorrent Trackers (BEP 3/15)")
 	trackers := fs.String("trackers", "", "Comma-separated custom BT tracker URLs")
-	bootstrap := fs.String("bootstrap", "", "Comma-separated optional seed peer control endpoints (host:port)")
+	bootstrap := fs.String("bootstrap", "", "Comma-separated optional seed peer control endpoints (host:port or tls://host:port?sni=...)")
 	dryRunWG := fs.Bool("no-wg", false, "Write wireguard.conf without configuring kernel WireGuard interface")
 	disableDirect := fs.Bool("disable-direct", false, "Force relay mode (testing/NAT simulation)")
 	allowRelay := fs.Bool("allow-relay", true, "Allow acting as an encrypted relay for other authenticated peers")
@@ -161,6 +168,12 @@ func cmdRun(args []string) {
 	lanDiscPort := fs.Int("lan-discovery-port", discovery.DefaultLANDiscoveryPort, "UDP port for LAN discovery multicast/broadcast beacon")
 	staticInfoHash := fs.Bool("static-infohash", false, "Use legacy static InfoHash instead of daily rotating InfoHash")
 	staticPort := fs.Bool("static-port", false, "Never auto-rebind control UDP port or rotate WireGuard ListenPort (for fixed public / 1:1 EIP bootstrap nodes)")
+	tlsListen := fs.String("tls-listen", "", "Optional TCP address for REALITY-PSK TLS camouflage listener (e.g. :443 or :8443; public/relay nodes only)")
+	tlsDest := fs.String("tls-dest", "", "Real HTTPS destination host:port for unauthenticated active-probe fallback (required when --tls-listen is set, e.g. swdist.apple.com:443)")
+	tlsSNI := fs.String("tls-sni", "", "Optional SNI to advertise for REALITY-PSK TLS (default: host part of --tls-dest)")
+	tlsAdvertise := fs.String("tls-advertise", "", "Optional comma-separated public ip:port TLS endpoints to advertise via Gossip (default: auto-detected public IP + --tls-listen port)")
+	preferTLSWAN := fs.Bool("prefer-tls-wan", false, "Prefer REALITY-PSK TLS over UDP on WAN edges (LAN edges remain 0-overhead native UDP)")
+	tlsDataLanes := fs.Int("tls-data-lanes", tlstransport.DefaultDataLanes, "Number of parallel data-plane TCP lanes per TLS peer (1..4)")
 	_ = fs.Parse(args)
 
 	if err := wg.ValidateInterfaceName(*iface); err != nil {
@@ -221,6 +234,12 @@ func cmdRun(args []string) {
 		LANDiscoveryPort:   uint16(*lanDiscPort),
 		StaticInfoHash:     *staticInfoHash,
 		StaticPort:         *staticPort,
+		TLSListenAddr:      *tlsListen,
+		TLSDestAddr:        *tlsDest,
+		TLSSNI:             *tlsSNI,
+		TLSAdvertiseAddrs:  splitCSV(*tlsAdvertise),
+		PreferTLSWAN:       *preferTLSWAN,
+		TLSDataLanes:       *tlsDataLanes,
 	}
 
 	eng, err := mesh.NewEngine(cfg)
@@ -304,6 +323,11 @@ func cmdStatus(args []string) {
 		st.DroppedInvalidMAC, st.DroppedReplay, st.Conflicts)
 	fmt.Printf("Relay:      Tx=%d pkts | Rx=%d pkts | Forwarded=%d pkts\n",
 		st.RelayTxPackets, st.RelayRxPackets, st.RelayForwardedPkts)
+	if st.TLSListening || st.TLSActiveChannels > 0 {
+		fmt.Printf("TLS-REALITY: Listen=%v (%s -> %s) | Channels=%d Conns=%d | Accepted=%d Fallbacks=%d | TailDrop=%d StaleDrop=%d\n",
+			st.TLSListening, st.TLSListenAddr, st.TLSDestAddr, st.TLSActiveChannels, st.TLSActiveConns,
+			st.TLSAcceptedConns, st.TLSFallbackConns, st.TLSDroppedTailPkts, st.TLSDroppedStalePkts)
+	}
 	fmt.Printf("\nPeers (%d):\n", len(st.Peers))
 	if len(st.Peers) == 0 {
 		fmt.Println("  (none yet)")
@@ -317,7 +341,7 @@ func cmdStatus(args []string) {
 			hs = "-"
 		}
 		rtt := fmt.Sprintf("%d", p.DirectRTTMs)
-		if strings.HasPrefix(p.LinkMode, "relay:") && p.RelayRTTMs > 0 {
+		if (strings.HasPrefix(p.LinkMode, "relay:") || strings.HasPrefix(p.LinkMode, "relay-tls:")) && p.RelayRTTMs > 0 {
 			rtt = fmt.Sprintf("%d(r)", p.RelayRTTMs)
 		}
 		pqState := p.PQState
@@ -346,4 +370,50 @@ func cmdRegistry(args []string) {
 		log.Fatalf("query registry (%s): %v", *sock, err)
 	}
 	fmt.Println(string(body))
+}
+
+func cmdTLSProbe(args []string) {
+	fs := flag.NewFlagSet("tls-probe", flag.ExitOnError)
+	sni := fs.String("sni", "", "Optional custom SNI override")
+	asJSON := fs.Bool("json", false, "Output JSON")
+	_ = fs.Parse(args)
+
+	targets := fs.Args()
+	if len(targets) == 0 {
+		targets = []string{
+			"swdist.apple.com:443",
+			"itunes.apple.com:443",
+			"aws.amazon.com:443",
+			"learn.microsoft.com:443",
+		}
+	}
+
+	var results []*tlstransport.ProbeResult
+	for _, target := range targets {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		res, err := tlstransport.ProbeDest(ctx, target, *sni)
+		cancel()
+		if err != nil {
+			if !*asJSON {
+				fmt.Printf("%-30s FAIL   err=%v\n", target, err)
+			}
+			continue
+		}
+		results = append(results, res)
+		if !*asJSON {
+			fmt.Printf("%-30s %-9s tcp=%-7s tls=%-7s ver=%-7s alpn=%-4s curve=%-15s cert=%s (chain=%d)\n",
+				res.DestAddr, res.Verdict,
+				res.TCPConnectRTT.Round(time.Millisecond),
+				res.TLSHandshakeRTT.Round(time.Millisecond),
+				res.TLSVersion, res.ALPN, res.NegotiatedCurve, res.CertSubject, res.CertChainLen)
+			for _, note := range res.Notes {
+				fmt.Printf("    note: %s\n", note)
+			}
+		}
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(results)
+	}
 }

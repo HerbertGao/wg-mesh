@@ -100,9 +100,9 @@ func (e *Engine) sendOnSession(as *activeSession, frame []byte) {
 	sess := as.sess
 	isDirect := as.isDirect
 	addr := as.remoteAddr
+	tlsChan := as.tlsChannelID
 	viaRelay := as.viaRelay
 	e.mu.Unlock()
-	udpConn := e.currentUDPConn()
 	if sess == nil {
 		return
 	}
@@ -111,9 +111,7 @@ func (e *Engine) sendOnSession(as *activeSession, frame []byte) {
 		return
 	}
 	if isDirect {
-		if addr != nil && udpConn != nil {
-			_, _ = udpConn.WriteToUDP(pkt, addr)
-		}
+		e.sendDirectCtrl(addr, tlsChan, pkt)
 	} else if !viaRelay.IsZero() {
 		e.sendRelayCtrl(viaRelay, sess.RemotePub, pkt)
 	}
@@ -122,14 +120,19 @@ func (e *Engine) sendOnSession(as *activeSession, frame []byte) {
 // installBootstrapSession stores the Phase 0 session STRICTLY inside e.bootSessions (and e.sessionsByIdx),
 // NEVER touching e.peers[claimedWGPub], ps.pqKeyID, endpoints, or wgPairPSK!
 func (e *Engine) installBootstrapSession(sess *crypto.TransportSession, src *net.UDPAddr, viaRelay crypto.Key) {
+	e.installBootstrapSessionOn(sess, src, "", viaRelay)
+}
+
+func (e *Engine) installBootstrapSessionOn(sess *crypto.TransportSession, src *net.UDPAddr, tlsChanID string, viaRelay crypto.Key) {
 	isDirect := viaRelay.IsZero()
 	now := time.Now()
 	as := &activeSession{
-		sess:       sess,
-		remoteAddr: src,
-		viaRelay:   viaRelay,
-		isDirect:   isDirect,
-		lastUsed:   now,
+		sess:         sess,
+		remoteAddr:   src,
+		tlsChannelID: tlsChanID,
+		viaRelay:     viaRelay,
+		isDirect:     isDirect,
+		lastUsed:     now,
 	}
 
 	haveRemote := e.pqStore.HasPQID(sess.RemotePQKeyID)
@@ -552,6 +555,7 @@ func (e *Engine) maybeUpgradeBootToPQFull(bootIdx uint32) {
 		return
 	}
 	targetAddr := bootAS.remoteAddr
+	targetTLS := bootAS.tlsChannelID
 	viaRelay := bootAS.viaRelay
 	e.mu.Unlock()
 
@@ -566,7 +570,7 @@ func (e *Engine) maybeUpgradeBootToPQFull(bootIdx uint32) {
 			bs2.lastUpgradeAttempt = now
 		}
 		e.mu.Unlock()
-		e.initiatePQHandshake(cached, targetAddr, viaRelay)
+		e.initiatePQHandshakeOn(cached, targetAddr, targetTLS, viaRelay)
 		return
 	}
 	// Non-leader schedules a brief fallback in case leader's PacketPQInit was lost over UDP.
@@ -594,6 +598,6 @@ func (e *Engine) maybeUpgradeBootToPQFull(bootIdx uint32) {
 		}
 		bs2.lastUpgradeAttempt = time.Now()
 		e.mu.Unlock()
-		e.initiatePQHandshake(cached, targetAddr, viaRelay)
+		e.initiatePQHandshakeOn(cached, targetAddr, targetTLS, viaRelay)
 	}()
 }

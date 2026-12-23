@@ -40,6 +40,15 @@ type StatusSnapshot struct {
 	WGPortRotations    uint64       `json:"wg_port_rotations,omitempty"`
 	WSL2Mirrored       bool         `json:"wsl2_mirrored,omitempty"`
 	ProxyLoopbackIP    string       `json:"proxy_loopback_ip,omitempty"`
+	TLSListening       bool         `json:"tls_listening,omitempty"`
+	TLSListenAddr      string       `json:"tls_listen_addr,omitempty"`
+	TLSDestAddr        string       `json:"tls_dest_addr,omitempty"`
+	TLSActiveChannels  int          `json:"tls_active_channels,omitempty"`
+	TLSActiveConns     int          `json:"tls_active_conns,omitempty"`
+	TLSAcceptedConns   uint64       `json:"tls_accepted_conns,omitempty"`
+	TLSFallbackConns   uint64       `json:"tls_fallback_conns,omitempty"`
+	TLSDroppedTailPkts uint64       `json:"tls_dropped_tail_packets,omitempty"`
+	TLSDroppedStalePkts uint64      `json:"tls_dropped_stale_packets,omitempty"`
 	Peers              []PeerStatus `json:"peers"`
 	Conflicts          int          `json:"conflicts"`
 }
@@ -51,10 +60,12 @@ type PeerStatus struct {
 	PQHandshakes    int    `json:"pq_handshakes,omitempty"`
 	IP              string `json:"ip"`
 	Hostname        string `json:"hostname,omitempty"`
-	LinkMode        string `json:"link_mode"` // "direct", "direct-nat", or "relay:<pubkey_short>"
-	ActiveEndpoint  string `json:"active_endpoint,omitempty"`
-	DirectEndpoint  string `json:"direct_endpoint,omitempty"`
-	ControlEndpoint string `json:"control_endpoint,omitempty"`
+	LinkMode        string   `json:"link_mode"` // "direct", "direct-nat", "direct-tls", "relay:<path>", or "relay-tls:<path>"
+	ActiveEndpoint  string   `json:"active_endpoint,omitempty"`
+	DirectEndpoint  string   `json:"direct_endpoint,omitempty"`
+	ControlEndpoint string   `json:"control_endpoint,omitempty"`
+	TLSEndpoints    []string `json:"tls_endpoints,omitempty"`
+	TLSSNI          string   `json:"tls_sni,omitempty"`
 	DirectReachable bool     `json:"direct_reachable"`
 	DirectRTTMs     int64    `json:"direct_rtt_ms"`
 	RelayVia        string   `json:"relay_via,omitempty"`

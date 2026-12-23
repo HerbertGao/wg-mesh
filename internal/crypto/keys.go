@@ -154,6 +154,12 @@ type DerivedNetworkKeys struct {
 	MAC1Key        Key      // 32-byte key for WireGuard-style stateless MAC1 packet authentication
 	NoisePSK       Key      // 32-byte PSK mixed into PQ handshakes
 	WGPresharedKey Key      // 32-byte fallback WireGuard [Peer] PresharedKey
+
+	// Domain-separated keys for REALITY-PSK TLS camouflage (zero-config, single-PSK).
+	TLSRealityPriv Key     // 32-byte clamped X25519 key for REALITY-PSK ClientHello.SessionId ECDH
+	TLSRealityPub  Key     // 32-byte corresponding X25519 public key
+	TLSShortID     [8]byte // 8-byte domain-separated REALITY ShortID
+	TLSPaddingSeed Key     // 32-byte seed for first-N-frame padding and secret path derivation
 }
 
 func deriveDomainKey(domain string, psk Key) Key {
@@ -173,6 +179,18 @@ func DeriveNetworkKeys(psk Key, subnetCIDR string) DerivedNetworkKeys {
 	d.MAC1Key = deriveDomainKey("wg-mesh-v1:mac1-key:"+subnetCIDR, psk)
 	d.NoisePSK = deriveDomainKey("wg-mesh-v1:noise-psk:"+subnetCIDR, psk)
 	d.WGPresharedKey = deriveDomainKey("wg-mesh-v1:wg-data-psk:"+subnetCIDR, psk)
+
+	rawRealityPriv := deriveDomainKey("wg-mesh-v1:tls-reality-priv:"+subnetCIDR, psk)
+	rawRealityPriv[0] &= 248
+	rawRealityPriv[31] &= 127
+	rawRealityPriv[31] |= 64
+	d.TLSRealityPriv = rawRealityPriv
+	if pub, err := PublicKeyFromPrivate(rawRealityPriv); err == nil {
+		d.TLSRealityPub = pub
+	}
+	sidFull := deriveDomainKey("wg-mesh-v1:tls-shortid:"+subnetCIDR, psk)
+	copy(d.TLSShortID[:], sidFull[:8])
+	d.TLSPaddingSeed = deriveDomainKey("wg-mesh-v1:tls-padding-seed:"+subnetCIDR, psk)
 	return d
 }
 

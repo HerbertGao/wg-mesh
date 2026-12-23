@@ -1,0 +1,40 @@
+//go:build linux
+
+package tlstransport
+
+import (
+	"net"
+	"syscall"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	// DefaultTCPNotSentLowat limits unsent bytes queued in the Linux kernel TCP send buffer
+	// so outer TCP congestion backpressure reaches the userspace Tail-Drop queue immediately,
+	// eliminating kernel bufferbloat and TCP-over-TCP meltdown.
+	DefaultTCPNotSentLowat = 24 * 1024 // 24 KiB
+
+	// DefaultTCPSockBuf caps kernel send/recv buffers to avoid multi-megabyte autotuning bloat.
+	DefaultTCPSockBuf = 256 * 1024 // 256 KiB
+)
+
+func tuneTCPConn(conn net.Conn) {
+	tc, ok := conn.(*net.TCPConn)
+	if !ok {
+		return
+	}
+	_ = tc.SetNoDelay(true)
+	_ = tc.SetKeepAlive(true)
+	_ = tc.SetReadBuffer(DefaultTCPSockBuf)
+	_ = tc.SetWriteBuffer(DefaultTCPSockBuf)
+
+	rc, err := tc.SyscallConn()
+	if err != nil {
+		return
+	}
+	_ = rc.Control(func(fd uintptr) {
+		_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, DefaultTCPNotSentLowat)
+		_ = unix.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, DefaultTCPSockBuf)
+	})
+}
