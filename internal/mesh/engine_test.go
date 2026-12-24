@@ -939,7 +939,7 @@ func TestLinkRecoveryRegressions_DefectsAtoE(t *testing.T) {
 	nodeB.mu.Unlock()
 
 	if modeAfterB != "direct-nat" || !strings.HasPrefix(epAfterB, "127.0.0.1:") || swAfterB != beforeSwitchCount+1 ||
-		time.Until(backoffAfterB) < 10*time.Minute || time.Since(lastSwAfterB) > 5*time.Second {
+		time.Until(backoffAfterB) < 30*time.Second || time.Since(lastSwAfterB) > 5*time.Second {
 		t.Fatalf("Defect B regression: mode=%s ep=%s sw=%d backoff=%v lastSw=%v",
 			modeAfterB, epAfterB, swAfterB, time.Until(backoffAfterB), time.Since(lastSwAfterB))
 	}

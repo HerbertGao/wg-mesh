@@ -627,11 +627,18 @@ func (e *Engine) promoteCanaryUDPConn(
 	}
 	for _, ps := range e.peers {
 		ps.directFailStreak = 0
+		ps.directLargeFailStreak = 0
+		ps.directLargeOK = false
 		ps.directRecoveryFails = 0
 		ps.relayedFailStreak = 0
 		ps.lastDirectAttempt = time.Time{}
 		ps.lastLANProbe = time.Time{}
+		ps.directWGFailedUntil = time.Time{}
+		ps.directWGFailedAt = time.Time{}
+		ps.directTLSFailedUntil = time.Time{}
+		ps.directUDPFailedUntil = time.Time{}
 		clear(ps.pendingPings)
+		clear(ps.pendingLargeProbes)
 		if ps.wanEndpoint != "" {
 			if _, dup := seenEP[ps.wanEndpoint]; !dup {
 				seenEP[ps.wanEndpoint] = struct{}{}

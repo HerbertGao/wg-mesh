@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"sort"
 	"strings"
 	"time"
 
@@ -17,6 +18,8 @@ import (
 const (
 	maxTLSEndpointsPerPeer = 4
 	tlsDialMinInterval     = 10 * time.Second
+	tlsEndpointTTL         = 15 * time.Minute
+	tlsAuthHoldWindow      = 2 * time.Minute
 )
 
 type tlsBootstrapTarget struct {
@@ -173,21 +176,63 @@ func (e *Engine) localTLSEndpoints() []string {
 	return out
 }
 
-func (e *Engine) mergeTLSEndpointsLocked(ps *peerState, incoming []string, sni string) {
-	if sni != "" && len(sni) <= 253 && !strings.ContainsAny(sni, " \t\r\n/\\") {
-		ps.tlsSNI = sni
-	}
-	if len(incoming) == 0 {
+func (e *Engine) pruneTLSEndpointsLocked(ps *peerState, now time.Time) {
+	if ps == nil {
 		return
 	}
-	existing := make(map[string]struct{}, len(ps.tlsEndpoints))
-	for _, ep := range ps.tlsEndpoints {
-		existing[ep] = struct{}{}
-	}
-	for _, raw := range incoming {
-		if len(ps.tlsEndpoints) >= maxTLSEndpointsPerPeer {
-			break
+	if ps.tlsEndpointSeen == nil {
+		if len(ps.tlsEndpoints) == 0 {
+			return
 		}
+		ps.tlsEndpointSeen = make(map[string]time.Time, len(ps.tlsEndpoints))
+		for _, ep := range ps.tlsEndpoints {
+			ps.tlsEndpointSeen[ep] = now
+		}
+	}
+	type epEntry struct {
+		ep   string
+		seen time.Time
+	}
+	kept := make([]epEntry, 0, len(ps.tlsEndpointSeen))
+	for ep, seen := range ps.tlsEndpointSeen {
+		if now.Sub(seen) > tlsEndpointTTL {
+			delete(ps.tlsEndpointSeen, ep)
+			continue
+		}
+		kept = append(kept, epEntry{ep: ep, seen: seen})
+	}
+	sort.Slice(kept, func(i, j int) bool {
+		if !kept[i].seen.Equal(kept[j].seen) {
+			return kept[i].seen.After(kept[j].seen)
+		}
+		return kept[i].ep < kept[j].ep
+	})
+	if len(kept) > maxTLSEndpointsPerPeer {
+		for _, drop := range kept[maxTLSEndpointsPerPeer:] {
+			delete(ps.tlsEndpointSeen, drop.ep)
+		}
+		kept = kept[:maxTLSEndpointsPerPeer]
+	}
+	if len(kept) == 0 {
+		ps.tlsEndpoints = nil
+		return
+	}
+	out := make([]string, len(kept))
+	for i, k := range kept {
+		out[i] = k.ep
+	}
+	ps.tlsEndpoints = out
+}
+
+func (e *Engine) mergeTLSEndpointsLocked(ps *peerState, incoming []string, sni string, authoritative bool) {
+	now := time.Now()
+	e.pruneTLSEndpointsLocked(ps, now)
+	if ps.tlsEndpointSeen == nil {
+		ps.tlsEndpointSeen = make(map[string]time.Time)
+	}
+	valid := make([]string, 0, len(incoming))
+	seenIn := make(map[string]struct{}, len(incoming))
+	for _, raw := range incoming {
 		clean, ok := registry.ValidateEndpoint(strings.TrimSpace(raw))
 		if !ok {
 			continue
@@ -199,12 +244,49 @@ func (e *Engine) mergeTLSEndpointsLocked(ps *peerState, incoming []string, sni s
 		if !isPublicGlobalIPv4(ap.Addr()) && !e.cfg.AllowPrivateDiscovery {
 			continue
 		}
-		if _, dup := existing[clean]; dup {
+		if _, dup := seenIn[clean]; dup {
 			continue
 		}
-		existing[clean] = struct{}{}
-		ps.tlsEndpoints = append(ps.tlsEndpoints, clean)
+		seenIn[clean] = struct{}{}
+		valid = append(valid, clean)
+		if len(valid) >= maxTLSEndpointsPerPeer {
+			break
+		}
 	}
+	if authoritative {
+		ps.tlsEndpointsAuthAt = now
+		clear(ps.tlsEndpointSeen)
+		for _, ep := range valid {
+			ps.tlsEndpointSeen[ep] = now
+		}
+		if sni != "" && len(sni) <= 253 && !strings.ContainsAny(sni, " \t\r\n/\\") {
+			ps.tlsSNI = sni
+		} else if len(valid) == 0 {
+			ps.tlsSNI = ""
+		}
+		e.pruneTLSEndpointsLocked(ps, now)
+		return
+	}
+	if sni != "" && len(sni) <= 253 && !strings.ContainsAny(sni, " \t\r\n/\\") {
+		if ps.tlsEndpointsAuthAt.IsZero() || now.Sub(ps.tlsEndpointsAuthAt) > tlsAuthHoldWindow || ps.tlsSNI == "" {
+			ps.tlsSNI = sni
+		}
+	}
+	if len(valid) == 0 {
+		return
+	}
+	// If we recently received an authoritative direct update from the peer itself, ignore stale third-party
+	// gossip trying to resurrect endpoints the peer no longer advertises.
+	authFresh := !ps.tlsEndpointsAuthAt.IsZero() && now.Sub(ps.tlsEndpointsAuthAt) <= tlsAuthHoldWindow
+	for _, ep := range valid {
+		if authFresh {
+			if _, ok := ps.tlsEndpointSeen[ep]; !ok {
+				continue
+			}
+		}
+		ps.tlsEndpointSeen[ep] = now
+	}
+	e.pruneTLSEndpointsLocked(ps, now)
 }
 
 func (e *Engine) sendDirectCtrl(remoteAddr *net.UDPAddr, tlsChanID string, pkt []byte) bool {

@@ -80,13 +80,14 @@ func TestNativeDirectWGStaleDeadlockFallback(t *testing.T) {
 	}
 
 	// T+185s (155s after last progress AND 155s since last handshake >= 150s):
-	// Native UDP is now undeniably dead -> MUST detect stall and set 15m WAN backoff!
+	// Native UDP is now undeniably dead -> MUST detect stall and set flat short cooldown!
 	t4 := t0.Add(185 * time.Second)
 	if stalled := eng.checkDirectWGStalledLocked(pk, ps, ws1, true, false, true, false, t4); !stalled {
 		t.Fatal("expected native direct WG stall detection once handshake >= 150s and progress >= 75s stale")
 	}
-	if !ps.directWGFailedUntil.Equal(t4.Add(15 * time.Minute)) {
-		t.Fatalf("expected 15m WAN backoff, got %v", ps.directWGFailedUntil.Sub(t4))
+	if !ps.directWGFailedUntil.Equal(t4.Add(directWGBackoffDuration)) || !ps.directWGFailedAt.Equal(t4) {
+		t.Fatalf("expected flat %v cooldown with directWGFailedAt=t4, got until=%v at=%v",
+			directWGBackoffDuration, ps.directWGFailedUntil.Sub(t4), ps.directWGFailedAt)
 	}
 	if !ps.directEnteredAt.IsZero() || !ps.directLastProgressAt.IsZero() {
 		t.Fatalf("expected directEnteredAt and directLastProgressAt cleared after backoff")
