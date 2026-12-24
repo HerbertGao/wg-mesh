@@ -100,6 +100,74 @@ func (e *Engine) healthyDirectPeerCountLocked(now time.Time) int {
 	return cnt
 }
 
+// healthyDirectUDPPeerCountLocked counts peers with a healthy direct UDP control session
+// (excluding REALITY-PSK TLS-TCP channels, which bypass UDP NAT conntrack tables).
+func (e *Engine) healthyDirectUDPPeerCountLocked(now time.Time) int {
+	cnt := 0
+	for _, ps := range e.peers {
+		if ps.directSession != nil && ps.directSession.tlsChannelID == "" &&
+			now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4 {
+			cnt++
+		}
+	}
+	return cnt
+}
+
+// collectPartialBlackholeTargetsLocked returns up to 3 currently unreachable (non-healthy-direct)
+// active peers' control/LAN endpoints that may be stuck behind stale per-flow NAT [ASSURED]
+// conntrack entries even while 1-2 other peers still have working UDP/TLS sessions.
+func (e *Engine) collectPartialBlackholeTargetsLocked(now time.Time) ([]string, int) {
+	seen := make(map[string]struct{})
+	out := make([]string, 0, 3)
+	degradedCount := 0
+
+	add := func(ep string) {
+		if ep == "" || e.selfEndpoints[ep] {
+			return
+		}
+		if _, dup := seen[ep]; dup {
+			return
+		}
+		seen[ep] = struct{}{}
+		if len(out) < 3 {
+			out = append(out, ep)
+		}
+	}
+
+	for _, ps := range e.peers {
+		if ps == nil || ps.ip == "" {
+			continue
+		}
+		// Skip peers that are already healthy on direct UDP.
+		if ps.directSession != nil && ps.directSession.tlsChannelID == "" &&
+			now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4 {
+			continue
+		}
+		// Only count peers that are genuinely alive via relay (or recently seen) so offline nodes
+		// never trigger unnecessary partial-blackhole probes.
+		relayedAlive := e.isRelayedSessionHealthyLocked(ps, now)
+		if !relayedAlive {
+			continue
+		}
+		sameSite := e.observedEndpoint != "" && (samePublicIP(e.observedEndpoint, ps.wanEndpoint) || samePublicIP(e.observedEndpoint, ps.controlEndpoint))
+		isPublic := e.isPublicWANEndpoint(ps.controlEndpoint) || e.isPublicWANEndpoint(ps.wanEndpoint)
+		if !sameSite && !isPublic {
+			continue
+		}
+		degradedCount++
+		if sameSite && len(ps.lanEndpoints) > 0 {
+			add(ps.lanEndpoints[0])
+		} else if e.isPublicWANEndpoint(ps.controlEndpoint) {
+			add(ps.controlEndpoint)
+		} else if e.isPublicWANEndpoint(ps.wanEndpoint) {
+			add(ps.wanEndpoint)
+		} else if ps.controlEndpoint != "" {
+			add(ps.controlEndpoint)
+		}
+	}
+	return out, degradedCount
+}
+
 // collectCanaryTargetsLocked returns up to 3 distinct control endpoints (bootstrap peers first,
 // then known peer WAN/control endpoints) suitable for A/B NAT conntrack blackhole probing.
 func (e *Engine) collectCanaryTargetsLocked() []string {
@@ -159,32 +227,48 @@ func (e *Engine) maybeTriggerNATBlackholeCheck() {
 		e.mu.Unlock()
 		return
 	}
-	if e.healthyDirectPeerCountLocked(now) > 0 {
-		e.blackholeSince = time.Time{}
-		e.mu.Unlock()
-		return
+	healthyUDP := e.healthyDirectUDPPeerCountLocked(now)
+	partialMode := false
+	var targets []string
+	if healthyUDP == 0 {
+		targets = e.collectCanaryTargetsLocked()
+	} else {
+		var degradedCount int
+		targets, degradedCount = e.collectPartialBlackholeTargetsLocked(now)
+		if degradedCount >= 2 && len(targets) > 0 {
+			partialMode = true
+		} else {
+			targets = nil
+		}
 	}
-	targets := e.collectCanaryTargetsLocked()
 	if len(targets) == 0 {
 		e.blackholeSince = time.Time{}
 		e.mu.Unlock()
 		return
 	}
 
-	// Determine how long direct control RX has been completely silent.
-	lastRxNano := e.lastDirectCtrlRx.Load()
-	var silentSince time.Time
-	if lastRxNano > 0 {
-		silentSince = time.Unix(0, lastRxNano)
-	} else {
-		silentSince = e.startedAt
-	}
 	if e.blackholeSince.IsZero() {
 		e.blackholeSince = now
 	}
-	if now.Sub(silentSince) < blackholeTimeout {
-		e.mu.Unlock()
-		return
+	if !partialMode {
+		// Full UDP blackhole: require direct control RX silent for blackholeTimeout.
+		lastRxNano := e.lastDirectCtrlRx.Load()
+		var silentSince time.Time
+		if lastRxNano > 0 {
+			silentSince = time.Unix(0, lastRxNano)
+		} else {
+			silentSince = e.startedAt
+		}
+		if now.Sub(silentSince) < blackholeTimeout {
+			e.mu.Unlock()
+			return
+		}
+	} else {
+		// Partial stale-conntrack blackhole: require >=2 degraded same-site/public peers for blackholeTimeout.
+		if now.Sub(e.blackholeSince) < blackholeTimeout {
+			e.mu.Unlock()
+			return
+		}
 	}
 	if !e.lastNATRebindAttempt.IsZero() && now.Sub(e.lastNATRebindAttempt) < rebindCooldown {
 		e.mu.Unlock()
@@ -205,7 +289,7 @@ func (e *Engine) maybeTriggerNATBlackholeCheck() {
 	go func() {
 		defer e.hsWg.Done()
 		defer e.natCanaryRunning.Store(false)
-		e.runNATBlackholeCanary(ctx, targets)
+		e.runNATBlackholeCanaryWithMode(ctx, targets, partialMode)
 	}()
 }
 
@@ -227,9 +311,14 @@ type canaryProbeEntry struct {
 // promoted to replace e.udpConn. This cleanly separates NAT conntrack blackholes from true
 // offline periods or transient outages without port thrashing.
 func (e *Engine) runNATBlackholeCanary(ctx context.Context, targets []string) {
+	e.runNATBlackholeCanaryWithMode(ctx, targets, false)
+}
+
+func (e *Engine) runNATBlackholeCanaryWithMode(ctx context.Context, targets []string, partialMode bool) {
 	if ctx.Err() != nil {
 		return
 	}
+	probeStartedAt := time.Now()
 
 	// Resolve up to 3 probe targets (skipping any self endpoints).
 	resolved := make([]*net.UDPAddr, 0, len(targets))
@@ -345,7 +434,7 @@ func (e *Engine) runNATBlackholeCanary(ctx context.Context, targets []string) {
 			return
 		}
 		// Abort early if the old socket already recovered!
-		if e.lastDirectCtrlRx.Load() > oldRxBefore {
+		if !partialMode && e.lastDirectCtrlRx.Load() > oldRxBefore {
 			log.Printf("[nat] existing UDP :%d received authenticated reply during A/B probe; aborting rebind", oldPort)
 			return
 		}
@@ -438,18 +527,43 @@ func (e *Engine) runNATBlackholeCanary(ctx context.Context, targets []string) {
 	}
 
 	// Brief grace window (250ms) so simultaneous Probe A on oldConn has every chance to arrive if oldConn is merely slow.
+	oldSocketRecoveredForTarget := func() bool {
+		if !partialMode {
+			return e.lastDirectCtrlRx.Load() > oldRxBefore
+		}
+		if validatedSrc == nil {
+			return false
+		}
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		if validatedSess != nil {
+			if ps, ok := e.peers[validatedSess.RemotePub]; ok && ps != nil && ps.directSession != nil &&
+				ps.directSession.tlsChannelID == "" && !ps.lastDirectPong.Before(probeStartedAt) {
+				return true
+			}
+		}
+		for _, ps := range e.peers {
+			if ps != nil && ps.directSession != nil && ps.directSession.tlsChannelID == "" &&
+				ps.directSession.remoteAddr != nil && ps.directSession.remoteAddr.IP.Equal(validatedSrc.IP) &&
+				!ps.lastDirectPong.Before(probeStartedAt) {
+				return true
+			}
+		}
+		return false
+	}
+
 	graceEnd := time.Now().Add(250 * time.Millisecond)
 	for time.Now().Before(graceEnd) {
 		if ctx.Err() != nil {
 			return
 		}
-		if e.lastDirectCtrlRx.Load() > oldRxBefore {
+		if oldSocketRecoveredForTarget() {
 			log.Printf("[nat] existing UDP :%d also recovered within grace window; keeping control port :%d", oldPort, oldPort)
 			return
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	if e.lastDirectCtrlRx.Load() > oldRxBefore {
+	if oldSocketRecoveredForTarget() {
 		log.Printf("[nat] existing UDP :%d also recovered; keeping control port :%d", oldPort, oldPort)
 		return
 	}
@@ -457,8 +571,8 @@ func (e *Engine) runNATBlackholeCanary(ctx context.Context, targets []string) {
 	// Confirmed NAT conntrack blackhole on oldPort: atomically promote canaryConn!
 	_ = canaryConn.SetReadDeadline(time.Time{})
 	promoted = true
-	log.Printf("[nat] CONFIRMED NAT conntrack blackhole on UDP :%d (canary :%d received authenticated reply from %s); promoting canary socket",
-		oldPort, canaryPort, validatedSrc.String())
+	log.Printf("[nat] CONFIRMED NAT conntrack blackhole on UDP :%d (partial=%v, canary :%d received authenticated reply from %s); promoting canary socket",
+		oldPort, partialMode, canaryPort, validatedSrc.String())
 	e.promoteCanaryUDPConn(canaryConn, validatedSess, validatedSrc, validatedBootstrap, validatedNeedBoot)
 }
 

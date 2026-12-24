@@ -1341,7 +1341,7 @@ func (e *Engine) dialCandidateAddress(addrStr string, source string) {
 					minWait = 5 * time.Minute
 				}
 			} else {
-				maxWait = 180 * time.Second
+				maxWait = 15 * time.Second
 			}
 		}
 		if minWait > maxWait {
@@ -4335,8 +4335,12 @@ func (e *Engine) probeAndEvaluateLinks() {
 			recoveryShift = 5
 		}
 		recoveryIntv := (10 * time.Second) << recoveryShift
-		if recoveryIntv > 300*time.Second {
-			recoveryIntv = 300 * time.Second
+		maxRecoveryIntv := 300 * time.Second
+		if e.observedEndpoint != "" && (samePublicIP(e.observedEndpoint, ps.wanEndpoint) || samePublicIP(e.observedEndpoint, ps.controlEndpoint)) {
+			maxRecoveryIntv = 20 * time.Second
+		}
+		if recoveryIntv > maxRecoveryIntv {
+			recoveryIntv = maxRecoveryIntv
 		}
 		if !e.cfg.DisableDirect && (ps.linkMode == "relay" || !directCtrlHealthy) && (ps.controlEndpoint != "" || ps.wanEndpoint != "") &&
 			(ps.lastDirectAttempt.IsZero() || now.Sub(ps.lastDirectAttempt) >= recoveryIntv) {
@@ -4477,7 +4481,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 		if samePublicIP(e.observedEndpoint, ps.wanEndpoint) || samePublicIP(e.observedEndpoint, ps.controlEndpoint) {
 			lanProbeIntv = 10 * time.Second
 		}
-		if !e.cfg.DisableDirect && !directIsLAN && len(ps.lanEndpoints) > 0 && now.Sub(ps.lastLANProbe) > lanProbeIntv {
+		if !e.cfg.DisableDirect && !(directIsLAN && directCtrlHealthy) && len(ps.lanEndpoints) > 0 && now.Sub(ps.lastLANProbe) > lanProbeIntv {
 			ps.lastLANProbe = now
 			lanEPs := append([]string(nil), ps.lanEndpoints...)
 			e.mu.Unlock()
