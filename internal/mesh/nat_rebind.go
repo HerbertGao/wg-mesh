@@ -143,10 +143,12 @@ func (e *Engine) collectPartialBlackholeTargetsLocked(now time.Time) ([]string, 
 			now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4 {
 			continue
 		}
-		// Only count peers that are genuinely alive via relay (or recently seen) so offline nodes
-		// never trigger unnecessary partial-blackhole probes.
+		// Count peers that are either alive via relay OR were recently active (<30m), so truly
+		// long-offline peers never trigger spurious probes while peers cut off by stale per-flow
+		// conntrack (even before relayed sessions recover) ARE probed promptly.
 		relayedAlive := e.isRelayedSessionHealthyLocked(ps, now)
-		if !relayedAlive {
+		recentlyActive := !ps.lastSeen.IsZero() && now.Sub(ps.lastSeen) < 30*time.Minute
+		if !relayedAlive && !recentlyActive {
 			continue
 		}
 		sameSite := e.observedEndpoint != "" && (samePublicIP(e.observedEndpoint, ps.wanEndpoint) || samePublicIP(e.observedEndpoint, ps.controlEndpoint))
