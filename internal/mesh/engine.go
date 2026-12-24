@@ -278,10 +278,11 @@ type peerState struct {
 	lastRelayedAttempt  time.Time
 	relayedFailStreak   int
 	staleWGResyncStreak int
-	directEnteredAt     time.Time
-	directInitRx        uint64
-	directInitHS        time.Time
-	directWGFailedUntil time.Time
+	directEnteredAt      time.Time
+	directLastProgressAt time.Time
+	directInitRx         uint64
+	directInitHS         time.Time
+	directWGFailedUntil  time.Time
 
 	// Relay topology: relayPub -> reported 2nd-hop RTT ms (relay -> this peer)
 	relayCandidates map[crypto.Key]relayCandidate
@@ -2549,6 +2550,7 @@ func (e *Engine) installSessionWithModeOn(sess *crypto.TransportSession, src *ne
 					ps.activeRelay = crypto.Key{}
 					ps.activeEndpoint = lanDirectWGEP
 					ps.directEnteredAt = time.Now()
+					ps.directLastProgressAt = ps.directEnteredAt
 					ps.lastLinkSwitch = time.Now()
 					ps.linkSwitchCount++
 					peerIP = ps.ip
@@ -4494,30 +4496,13 @@ func (e *Engine) probeAndEvaluateLinks() {
 		}
 
 		// Detect whether native kernel WireGuard direct UDP (:51820) actually works!
-		// Use a 60s window (>= 2 full PersistentKeepalive=25s intervals) AND honor recent native handshakes (<150s)
-		// to prevent false-positive fallbacks on idle or roaming LAN/WSL2 links.
+		// Use a 60s grace window (>= 2 full PersistentKeepalive=25s intervals), continuously advance the
+		// RxBytes/LatestHandshake baseline on real progress, and require either a recent handshake (<150s)
+		// or recent Rx progress (<75s) so mid-session native UDP blackholes cannot stay stuck forever.
 		directWGBlocked := directIsTLS || nativeWGForcedBlocked || natWGUnreachable || now.Before(ps.directWGFailedUntil)
 		if !e.cfg.DryRunWG && !directWGBlocked && (ps.linkMode == "direct" || ps.linkMode == "") {
-			if ps.directEnteredAt.IsZero() {
-				ps.directEnteredAt = now
-				if hasWGStats {
-					ps.directInitRx = ws.RxBytes
-					ps.directInitHS = ws.LatestHandshake
-				}
-			} else if now.Sub(ps.directEnteredAt) >= 60*time.Second {
-				// Native direct WG only counts as alive if kernel WG's actual endpoint is NOT our local loopback proxy!
-				nativeEP := hasWGStats && ws.Endpoint != "" && !isLoopbackEndpoint(ws.Endpoint)
-				recentNativeHS := nativeEP && !ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < 150*time.Second
-				wgAlive := nativeEP && (ws.RxBytes > ps.directInitRx || (!ws.LatestHandshake.IsZero() && ws.LatestHandshake.After(ps.directInitHS)) || recentNativeHS)
-				if !wgAlive && (directCtrlHealthy || !bestRelay.IsZero()) {
-					backoff := 15 * time.Minute
-					if directIsLAN {
-						backoff = 60 * time.Second
-					}
-					ps.directWGFailedUntil = now.Add(backoff)
-					directWGBlocked = true
-					log.Printf("[link] peer=%s (%s) native direct WG UDP failed handshake/rx after 60s (wg_ep=%s); backing off native WG for %v", pk.Short(), ps.ip, ws.Endpoint, backoff)
-				}
+			if e.checkDirectWGStalledLocked(pk, ps, ws, hasWGStats, directIsLAN, directCtrlHealthy, !bestRelay.IsZero(), now) {
+				directWGBlocked = true
 			}
 		}
 
@@ -4632,6 +4617,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 						ps.lastLinkSwitch = now
 						ps.linkSwitchCount++
 						ps.directEnteredAt = now
+						ps.directLastProgressAt = now
 						if hasWGStats {
 							ps.directInitRx = ws.RxBytes
 							ps.directInitHS = ws.LatestHandshake
@@ -4691,6 +4677,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 					ps.lastLinkSwitch = now
 					ps.linkSwitchCount++
 					ps.directEnteredAt = now
+					ps.directLastProgressAt = now
 					if hasWGStats {
 						ps.directInitRx = ws.RxBytes
 						ps.directInitHS = ws.LatestHandshake
@@ -4843,6 +4830,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 					ps.lastLinkSwitch = now
 					ps.linkSwitchCount++
 					ps.directEnteredAt = now
+					ps.directLastProgressAt = now
 					if hasWGStats {
 						ps.directInitRx = ws.RxBytes
 						ps.directInitHS = ws.LatestHandshake
@@ -5609,6 +5597,64 @@ func (e *Engine) Status() StatusSnapshot {
 		snap.TLSDroppedStalePkts = ts.DroppedStalePkts
 	}
 	return snap
+}
+
+// checkDirectWGStalledLocked monitors whether a peer in native "direct" mode is actually making
+// WireGuard data-plane progress (RxBytes growth or fresh handshake on a non-loopback endpoint).
+// It continuously advances directInitRx/directInitHS/directLastProgressAt so that mid-session
+// native UDP blackholes are detected within ~150s instead of remaining permanently "alive" from
+// historic byte counters. Returns true when native direct WG is stalled and backed off.
+func (e *Engine) checkDirectWGStalledLocked(
+	pk crypto.Key,
+	ps *peerState,
+	ws wg.PeerRuntimeStats,
+	hasWGStats bool,
+	directIsLAN bool,
+	directCtrlHealthy bool,
+	hasRelay bool,
+	now time.Time,
+) bool {
+	if ps.directEnteredAt.IsZero() {
+		ps.directEnteredAt = now
+		ps.directLastProgressAt = now
+		if hasWGStats {
+			ps.directInitRx = ws.RxBytes
+			ps.directInitHS = ws.LatestHandshake
+		}
+		return false
+	}
+	if ps.directLastProgressAt.IsZero() {
+		ps.directLastProgressAt = ps.directEnteredAt
+	}
+	// Native direct WG only counts as alive if kernel WG's actual endpoint is NOT our local loopback proxy!
+	nativeEP := hasWGStats && ws.Endpoint != "" && !isLoopbackEndpoint(ws.Endpoint)
+	rxAdvanced := nativeEP && ws.RxBytes > ps.directInitRx
+	hsAdvanced := nativeEP && !ws.LatestHandshake.IsZero() && ws.LatestHandshake.After(ps.directInitHS)
+	if rxAdvanced || hsAdvanced {
+		ps.directInitRx = ws.RxBytes
+		ps.directInitHS = ws.LatestHandshake
+		ps.directLastProgressAt = now
+	}
+	if now.Sub(ps.directEnteredAt) < 60*time.Second {
+		return false
+	}
+	recentNativeHS := nativeEP && !ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < 150*time.Second
+	recentProgress := nativeEP && now.Sub(ps.directLastProgressAt) < 75*time.Second
+	wgAlive := nativeEP && (recentNativeHS || recentProgress)
+	if !wgAlive && (directCtrlHealthy || hasRelay) {
+		backoff := 15 * time.Minute
+		if directIsLAN {
+			backoff = 60 * time.Second
+		}
+		idleDur := now.Sub(ps.directLastProgressAt).Round(time.Second)
+		ps.directWGFailedUntil = now.Add(backoff)
+		ps.directEnteredAt = time.Time{}
+		ps.directLastProgressAt = time.Time{}
+		log.Printf("[link] peer=%s (%s) native direct WG UDP stalled (wg_ep=%s, last_hs=%v, idle=%v); backing off native WG for %v",
+			pk.Short(), ps.ip, ws.Endpoint, ws.LatestHandshake.Format(time.RFC3339), idleDur, backoff)
+		return true
+	}
+	return false
 }
 
 func (e *Engine) isLocalBehindNATLocked() bool {
