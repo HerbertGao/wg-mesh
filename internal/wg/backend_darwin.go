@@ -51,37 +51,70 @@ func configureDarwinInterfaceIP(iface, ipStr string, prefixBits, mtu int) error 
 	return nil
 }
 
-func configureDarwinMeshRoute(iface string, localIP netip.Addr, prefixBits int) error {
+func parseDarwinRouteGetInterface(routeGetOutput string) (string, bool) {
+	for _, line := range strings.Split(routeGetOutput, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "interface:") {
+			ifName := strings.TrimSpace(strings.TrimPrefix(line, "interface:"))
+			return ifName, ifName != ""
+		}
+	}
+	return "", false
+}
+
+func darwinRouteNetInterface(netAddr, maskStr string) (string, bool) {
+	out, err := exec.Command("route", "-n", "get", "-net", netAddr, "-netmask", maskStr).CombinedOutput()
+	if err != nil {
+		return "", false
+	}
+	return parseDarwinRouteGetInterface(string(out))
+}
+
+// installDarwinMeshRoute adds a mesh-CIDR route via iface. Returns owned=true only when wg-mesh may delete it on shutdown.
+func installDarwinMeshRoute(iface string, localIP netip.Addr, prefixBits int) (owned bool, err error) {
 	if !localIP.IsValid() {
-		return nil
+		return false, nil
 	}
 	pfx := netip.PrefixFrom(localIP, prefixBits).Masked()
 	if !pfx.IsValid() || !pfx.Addr().Is4() {
-		return nil
+		return false, nil
 	}
 	netAddr := pfx.Addr().String()
 	maskStr := prefixBitsToNetmask(prefixBits)
+
 	out, err := exec.Command("route", "-n", "add", "-net", netAddr, "-netmask", maskStr, "-interface", iface).CombinedOutput()
-	if err != nil {
-		msg := strings.TrimSpace(string(out))
-		if strings.Contains(strings.ToLower(msg), "file exists") {
-			return nil
-		}
-		return fmt.Errorf("route add -net %s/%d -interface %s: %w (%s)", netAddr, prefixBits, iface, err, msg)
+	if err == nil {
+		return true, nil
 	}
-	return nil
+	msg := strings.TrimSpace(string(out))
+	if strings.Contains(strings.ToLower(msg), "file exists") {
+		existing, ok := darwinRouteNetInterface(netAddr, maskStr)
+		if ok && existing == iface {
+			return true, nil
+		}
+		if ok {
+			return false, fmt.Errorf("mesh route %s/%d already exists via %s (conflicts with %s)", netAddr, prefixBits, existing, iface)
+		}
+		return false, fmt.Errorf("route add -net %s/%d -interface %s: %w (%s)", netAddr, prefixBits, iface, err, msg)
+	}
+	return false, fmt.Errorf("route add -net %s/%d -interface %s: %w (%s)", netAddr, prefixBits, iface, err, msg)
 }
 
-func deleteDarwinMeshRoute(localIP netip.Addr, prefixBits int) {
-	if !localIP.IsValid() {
+func deleteDarwinMeshRoute(localIP netip.Addr, prefixBits int, iface string) {
+	if !localIP.IsValid() || iface == "" {
 		return
 	}
 	pfx := netip.PrefixFrom(localIP, prefixBits).Masked()
 	if !pfx.IsValid() || !pfx.Addr().Is4() {
 		return
 	}
+	netAddr := pfx.Addr().String()
 	maskStr := prefixBitsToNetmask(prefixBits)
-	_, _ = exec.Command("route", "-n", "delete", "-net", pfx.Addr().String(), "-netmask", maskStr).CombinedOutput()
+	existing, ok := darwinRouteNetInterface(netAddr, maskStr)
+	if !ok || existing != iface {
+		return
+	}
+	_, _ = exec.Command("route", "-n", "delete", "-net", netAddr, "-netmask", maskStr, "-interface", iface).CombinedOutput()
 }
 
 func keyB64ToHex(b64 string) (string, error) {
@@ -124,10 +157,14 @@ func (m *Manager) Close() error {
 
 	m.mu.Lock()
 	routePfx := m.meshRoutePrefix
+	routeIface := m.meshRouteIface
+	owned := m.meshRouteOwned
 	m.meshRoutePrefix = netip.Prefix{}
+	m.meshRouteIface = ""
+	m.meshRouteOwned = false
 	m.mu.Unlock()
-	if routePfx.IsValid() {
-		deleteDarwinMeshRoute(routePfx.Addr(), routePfx.Bits())
+	if owned && routePfx.IsValid() {
+		deleteDarwinMeshRoute(routePfx.Addr(), routePfx.Bits(), routeIface)
 	}
 	return nil
 }
@@ -159,7 +196,8 @@ func (m *Manager) ensureInterfaceLocked() error {
 		m.ifaceCreated = true
 	}
 
-	if m.localIP.IsValid() && m.lastAppliedIP != m.localIP {
+	ipChanged := m.localIP.IsValid() && m.lastAppliedIP != m.localIP
+	if ipChanged {
 		if err := configureDarwinInterfaceIP(m.iface, m.localIP.String(), m.prefixBits, wgMeshDarwinMTU); err != nil {
 			return err
 		}
@@ -167,11 +205,16 @@ func (m *Manager) ensureInterfaceLocked() error {
 	}
 
 	wantRoute := netip.PrefixFrom(m.localIP, m.prefixBits).Masked()
-	if m.localIP.IsValid() && wantRoute.IsValid() && m.meshRoutePrefix != wantRoute {
-		if err := configureDarwinMeshRoute(m.iface, m.localIP, m.prefixBits); err != nil {
+	needRoute := m.localIP.IsValid() && wantRoute.IsValid() &&
+		(ipChanged || m.meshRoutePrefix != wantRoute || m.meshRouteIface != m.iface || !m.meshRouteOwned)
+	if needRoute {
+		owned, err := installDarwinMeshRoute(m.iface, m.localIP, m.prefixBits)
+		if err != nil {
 			return err
 		}
 		m.meshRoutePrefix = wantRoute
+		m.meshRouteIface = m.iface
+		m.meshRouteOwned = owned
 	}
 	return nil
 }

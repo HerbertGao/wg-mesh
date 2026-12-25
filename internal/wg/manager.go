@@ -144,7 +144,9 @@ type Manager struct {
 	ifaceCreated  bool
 	syncedOnce    bool
 	lastAppliedIP   netip.Addr
-	meshRoutePrefix netip.Prefix // set when OS mesh subnet route is installed (macOS)
+	meshRoutePrefix netip.Prefix // mesh subnet route prefix (macOS)
+	meshRouteOwned  bool         // true only when wg-mesh installed the mesh route
+	meshRouteIface  string       // utun interface the owned route targets
 	lastDiskConf    string
 	lastLiveConf  string
 	appliedPeers  map[string]PeerSpec
@@ -244,7 +246,11 @@ func (m *Manager) LocalIP() netip.Addr {
 	defer m.mu.Unlock()
 	return m.localIP
 }
-func (m *Manager) InterfaceName() string { return m.iface }
+func (m *Manager) InterfaceName() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.iface
+}
 func (m *Manager) ListenPort() uint16 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
