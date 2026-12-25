@@ -22,11 +22,14 @@ const (
 	largeProbeFailThreshold    = 2
 
 	// Flat (non-exponential) short cooldowns so UDP and TLS paths can rotate promptly without flapping.
-	directWGBackoffDuration    = 60 * time.Second
-	directTLSBackoffDuration   = 60 * time.Second
-	directUDPBackoffDuration   = 60 * time.Second
-	flatRelayedRetryInterval   = 15 * time.Second
-	flatDirectRecoveryInterval = 20 * time.Second
+	directWGBackoffDuration       = 120 * time.Second
+	directTLSBackoffDuration      = 60 * time.Second
+	directUDPBackoffDuration      = 60 * time.Second
+	flatRelayedRetryInterval      = 15 * time.Second
+	flatDirectRecoveryInterval    = 20 * time.Second
+	loopbackDataPlaneGrace        = 45 * time.Second
+	loopbackDataPlaneStaleHS      = 165 * time.Second
+	loopbackDataPlaneProgressIdle = 45 * time.Second
 )
 
 // sendLargeProbeOnSession immediately sends a random large-packet MsgPing over a specific direct activeSession

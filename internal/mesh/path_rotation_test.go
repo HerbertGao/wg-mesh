@@ -338,3 +338,143 @@ func TestTLSEndpointsExpirationAndAuthoritativeReplacement(t *testing.T) {
 		t.Fatalf("expected authoritative empty update to clear tlsEndpoints/SNI, got eps=%v sni=%q", ps.tlsEndpoints, ps.tlsSNI)
 	}
 }
+
+// TestSplitBrainConvergenceAndLoopbackStallDetection verifies:
+// 1. Rejected cross-transport handshakes return nil and delete the session from sessionsByIdx
+//    (preventing responder replies that would cause WGPairPSK split-brain).
+// 2. When kernel WG handshake is stale (>2m45s), isDirectWGDataPlaneHealthyLocked returns false,
+//    allowing immediate UDP <-> TLS convergence and aligning linkMode (direct-tls -> direct-nat).
+// 3. MsgLinkHint("direct-nat") over UDP never clobbers an active direct-tls session.
+// 4. checkLoopbackDataPlaneStalledLocked detects stalled WG data planes on direct-tls/direct-nat
+//    after 45s with no handshake or RxBytes progress, and stays healthy when progress advances.
+func TestSplitBrainConvergenceAndLoopbackStallDetection(t *testing.T) {
+	psk, err := crypto.GeneratePSK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := NewEngine(Config{
+		PSK:          psk,
+		Hostname:     "split-brain-test",
+		Subnet:       "192.168.37.0/24",
+		StateDir:     t.TempDir(),
+		DryRunWG:     false,
+		AllowRelay:   true,
+		PreferTLSWAN: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.relays.Close()
+
+	peerPub := makeTestKey(95)
+	peerPQ := makeTestKey(96)
+	wanUDP := &net.UDPAddr{IP: net.IPv4(74, 211, 104, 103), Port: 51831}
+	now := time.Now()
+
+	// Register peer in registry so MsgLinkHint accepts it if eligible.
+	_, _, err = eng.reg.Register("192.168.37.7", peerPub, "bandw", 51830, "74.211.104.103:51830", wanUDP.String(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eng.mu.Lock()
+	ps := eng.getOrCreatePeerLocked(peerPub)
+	ps.ip = "192.168.37.7"
+	ps.wanEndpoint = wanUDP.String()
+	ps.controlEndpoint = wanUDP.String()
+	ps.linkMode = "direct-tls"
+	ps.directSession = &activeSession{
+		sess:         &crypto.TransportSession{RemotePub: peerPub, RemotePQKeyID: peerPQ, LocalIndex: 10},
+		tlsChannelID: "in:deadbeef01020304",
+		isDirect:     true,
+		lastUsed:     now,
+	}
+	eng.tlsChanToPub["in:deadbeef01020304"] = peerPub
+	ps.lastDirectPong = now
+	ps.directFailStreak = 0
+	ps.directLargeOK = true
+	ps.directLargeFailStreak = 0
+	// Healthy fresh kernel WG handshake -> cross-transport UDP handshake must be rejected cleanly.
+	eng.wgStatsCache[peerPub.Base64()] = wg.PeerRuntimeStats{
+		PublicKey:       peerPub.Base64(),
+		Endpoint:        "127.0.0.1:48379",
+		LatestHandshake: now.Add(-30 * time.Second),
+		RxBytes:         1000,
+	}
+	eng.mu.Unlock()
+
+	rejectedUDP := &crypto.TransportSession{RemotePub: peerPub, RemotePQKeyID: peerPQ, LocalIndex: 11, IsPQFull: true}
+	if got := eng.installSessionWithModeOn(rejectedUDP, wanUDP, "", crypto.Key{}, false); got != nil {
+		t.Fatal("expected rejected cross-transport UDP session to return nil while direct-tls WG is healthy")
+	}
+	eng.mu.Lock()
+	if _, leaked := eng.sessionsByIdx[11]; leaked {
+		eng.mu.Unlock()
+		t.Fatal("rejected session must be removed from sessionsByIdx")
+	}
+	eng.mu.Unlock()
+
+	// MsgLinkHint("direct-nat") over UDP MUST NOT clobber direct-tls.
+	eng.handleControlMsgOn(peerPub, peerPQ, wanUDP, "", crypto.Key{}, &ControlMsg{
+		Type:     MsgLinkHint,
+		LinkMode: "direct-nat",
+	})
+	eng.mu.Lock()
+	if eng.peers[peerPub].linkMode != "direct-tls" {
+		mode := eng.peers[peerPub].linkMode
+		eng.mu.Unlock()
+		t.Fatalf("UDP MsgLinkHint clobbered direct-tls into %q", mode)
+	}
+
+	// Now simulate stale kernel WG handshake (5m ago, no Rx progress for 60s) while TLS pings still look alive.
+	staleStats := wg.PeerRuntimeStats{
+		PublicKey:       peerPub.Base64(),
+		Endpoint:        "127.0.0.1:48379",
+		LatestHandshake: now.Add(-5 * time.Minute),
+		RxBytes:         1000,
+	}
+	eng.wgStatsCache[peerPub.Base64()] = staleStats
+	ps.dataPlaneEnteredAt = now.Add(-60 * time.Second)
+	ps.dataPlaneLastProgressAt = now.Add(-60 * time.Second)
+	ps.dataPlaneInitRx = 1000
+	ps.dataPlaneInitHS = staleStats.LatestHandshake
+	ps.lastLinkSwitch = now.Add(-60 * time.Second)
+
+	if eng.isDirectWGDataPlaneHealthyLocked(peerPub, ps, now) {
+		eng.mu.Unlock()
+		t.Fatal("expected isDirectWGDataPlaneHealthyLocked=false when WG handshake is 5m stale")
+	}
+	if !eng.checkLoopbackDataPlaneStalledLocked(peerPub, ps, staleStats, true, now) {
+		eng.mu.Unlock()
+		t.Fatal("expected checkLoopbackDataPlaneStalledLocked=true after 60s without WG progress")
+	}
+
+	// Advancing RxBytes should mark data plane alive again.
+	progressed := staleStats
+	progressed.RxBytes = 2048
+	if eng.checkLoopbackDataPlaneStalledLocked(peerPub, ps, progressed, true, now) {
+		eng.mu.Unlock()
+		t.Fatal("expected checkLoopbackDataPlaneStalledLocked=false when RxBytes advanced")
+	}
+
+	// Reset back to stalled state and verify incoming UDP handshake NOW takes over and aligns linkMode!
+	ps.dataPlaneLastProgressAt = now.Add(-60 * time.Second)
+	ps.dataPlaneInitRx = 1000
+	eng.mu.Unlock()
+
+	alignedUDP := &crypto.TransportSession{RemotePub: peerPub, RemotePQKeyID: peerPQ, LocalIndex: 12, IsPQFull: true}
+	if got := eng.installSessionWithModeOn(alignedUDP, wanUDP, "", crypto.Key{}, false); got == nil {
+		t.Fatal("expected incoming UDP session to take over when direct-tls WG data plane is stale")
+	}
+	eng.mu.Lock()
+	defer eng.mu.Unlock()
+	if eng.peers[peerPub].directSession.tlsChannelID != "" {
+		t.Fatalf("expected directSession to converge to UDP, got tlsChannelID=%q", eng.peers[peerPub].directSession.tlsChannelID)
+	}
+	if eng.peers[peerPub].linkMode != "direct-nat" {
+		t.Fatalf("expected linkMode to align from direct-tls -> direct-nat, got %q", eng.peers[peerPub].linkMode)
+	}
+	if _, stillMapped := eng.tlsChanToPub["in:deadbeef01020304"]; stillMapped {
+		t.Fatal("expected stale tlsChanToPub entry to be cleaned up on TLS -> UDP convergence")
+	}
+}

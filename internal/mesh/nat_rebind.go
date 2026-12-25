@@ -671,12 +671,14 @@ func (e *Engine) promoteCanaryUDPConn(
 			e.installBootstrapSession(validatedSess, validatedSrc, crypto.Key{})
 		} else {
 			installed := e.installSessionWithMode(validatedSess, validatedSrc, crypto.Key{}, true)
-			if frame, err := encodeControlFrame(e.buildRegisterMsg(validatedSrc)); err == nil {
-				e.sendOnSession(installed, frame)
-			}
-			for _, px := range e.buildPeerExchangeBatches(validatedSrc) {
-				if frame, err := encodeControlFrame(px); err == nil {
+			if installed != nil {
+				if frame, err := encodeControlFrame(e.buildRegisterMsg(validatedSrc)); err == nil {
 					e.sendOnSession(installed, frame)
+				}
+				for _, px := range e.buildPeerExchangeBatches(validatedSrc) {
+					if frame, err := encodeControlFrame(px); err == nil {
+						e.sendOnSession(installed, frame)
+					}
 				}
 			}
 		}
