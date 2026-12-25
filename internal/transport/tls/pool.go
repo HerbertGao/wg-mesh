@@ -34,6 +34,12 @@ const (
 	defaultRotateBytesMax = 384 * 1024 * 1024 // 384 MiB
 	idleChannelTTL        = 5 * time.Minute
 	writeDeadlinePerFrame = 5 * time.Second
+
+	// Graduated lane hot-rotation: keep old lane alive until replacement lane proves
+	// sustained survival + data transfer (preventing premature cutover onto a dead/throttled TCP flow).
+	defaultLaneGraduateAge   = 15 * time.Second
+	defaultLaneGraduateBytes = 16 * 1024 // 16 KiB continuous TX+RX on replacement lane
+	defaultLaneDrainMaxWait  = 60 * time.Second
 )
 
 // PacketHandler receives complete wg-mesh datagrams (0x04..0x0C) arriving over an authenticated TLS channel.
@@ -56,8 +62,11 @@ type ManagerConfig struct {
 	ExtraPrivKeys []crypto.Key
 
 	// Data-plane tuning
-	DataLanes     int // default 2
-	ClientHelloID utls.ClientHelloID
+	DataLanes         int // default 2
+	ClientHelloID     utls.ClientHelloID
+	LaneGraduateAge   time.Duration // optional override (default 15s)
+	LaneGraduateBytes uint64        // optional override (default 16 KiB)
+	LaneDrainMaxWait  time.Duration // optional override (default 60s)
 
 	OnPacket PacketHandler
 }
@@ -95,6 +104,9 @@ type laneConn struct {
 	rotateAt  time.Time
 	rotateLim uint64
 	txBytes   atomic.Uint64
+	rxBytes   atomic.Uint64
+	txPkts    atomic.Uint64
+	rxPkts    atomic.Uint64
 
 	hiCh chan queuedPacket
 	loCh chan queuedPacket
@@ -193,6 +205,7 @@ func (lc *laneConn) writeLoop(mgr *Manager, onDead func(*laneConn)) {
 			return false
 		}
 		lc.txBytes.Add(uint64(len(qp.data)))
+		lc.txPkts.Add(1)
 		if lc.role == LaneRoleCtrl {
 			mgr.txCtrlPkts.Add(1)
 		} else {
@@ -308,6 +321,10 @@ type Manager struct {
 	mu       sync.RWMutex
 	channels map[string]*peerChannel
 
+	laneGradAge   time.Duration
+	laneGradBytes uint64
+	laneDrainMax  time.Duration
+
 	txCtrlPkts   atomic.Uint64
 	txDataPkts   atomic.Uint64
 	rxPkts       atomic.Uint64
@@ -327,12 +344,27 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		cfg.ClientHelloID = utls.HelloChrome_Auto
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	gradAge := cfg.LaneGraduateAge
+	if gradAge <= 0 {
+		gradAge = defaultLaneGraduateAge
+	}
+	gradBytes := cfg.LaneGraduateBytes
+	if gradBytes == 0 {
+		gradBytes = defaultLaneGraduateBytes
+	}
+	drainMax := cfg.LaneDrainMaxWait
+	if drainMax <= 0 {
+		drainMax = defaultLaneDrainMaxWait
+	}
 	m := &Manager{
-		cfg:       cfg,
-		dataLanes: cfg.DataLanes,
-		ctx:       ctx,
-		cancel:    cancel,
-		channels:  make(map[string]*peerChannel),
+		cfg:           cfg,
+		dataLanes:     cfg.DataLanes,
+		ctx:           ctx,
+		cancel:        cancel,
+		channels:      make(map[string]*peerChannel),
+		laneGradAge:   gradAge,
+		laneGradBytes: gradBytes,
+		laneDrainMax:  drainMax,
 	}
 
 	if cfg.ListenAddr != "" {
@@ -469,6 +501,48 @@ func (m *Manager) EnsureOutbound(ctx context.Context, serverAddr, sni string) (s
 		}
 	}
 	// Warm up primary data lane in background so data plane is instant when WG traffic starts.
+	m.ensureDataLanesAsync(ch, 1)
+	return chID, nil
+}
+
+// DialRedundantOutbound opens a brand-new, independent outbound TLS connection pool
+// (distinct random poolID -> distinct channelID "out:<addr>#<poolID[:4]>") to serverAddr,
+// allowing two nodes to hold multiple simultaneous TLS channels in parallel for redundancy
+// and gradual warmup before retiring an older unstable channel.
+func (m *Manager) DialRedundantOutbound(ctx context.Context, serverAddr, sni string) (string, error) {
+	if serverAddr == "" {
+		return "", errors.New("empty tls server addr")
+	}
+	if sni == "" {
+		sni = m.cfg.ServerName
+		if sni == "" {
+			if host, _, err := net.SplitHostPort(serverAddr); err == nil {
+				sni = host
+			}
+		}
+	}
+	var pid [8]byte
+	_, _ = rand.Read(pid[:])
+	chID := fmt.Sprintf("out:%s#%s", serverAddr, hex.EncodeToString(pid[:4]))
+
+	ch := &peerChannel{
+		id:          chID,
+		outbound:    true,
+		serverAddr:  serverAddr,
+		serverName:  sni,
+		poolID:      pid,
+		data:        make([]*laneConn, m.dataLanes),
+		dialingData: make([]bool, m.dataLanes),
+		lastActive:  time.Now(),
+	}
+	m.mu.Lock()
+	m.channels[chID] = ch
+	m.mu.Unlock()
+
+	if err := m.dialLane(ctx, ch, LaneRoleCtrl, 0); err != nil {
+		m.CloseChannel(chID)
+		return "", err
+	}
 	m.ensureDataLanesAsync(ch, 1)
 	return chID, nil
 }
@@ -752,14 +826,52 @@ func (m *Manager) dialLane(ctx context.Context, ch *peerChannel, role byte, lane
 	go lc.writeLoop(m, func(dead *laneConn) { m.onLaneDead(ch, dead) })
 	go m.readLoop(ch, lc)
 
-	// Graceful hot-rotation drain: keep old lane briefly to finish in-flight frames before closing.
+	// Graceful graduated hot-rotation: keep old lane alive until replacement lane proves
+	// sustained survival + data volume; if replacement dies early, seamlessly restore oldLane!
 	if oldLane != nil && oldLane != lc {
-		go func(old *laneConn) {
-			time.Sleep(3 * time.Second)
-			old.Close()
-		}(oldLane)
+		go m.retireOldLaneWhenProven(ch, role, laneIdx, oldLane, lc)
 	}
 	return nil
+}
+
+func (m *Manager) retireOldLaneWhenProven(ch *peerChannel, role byte, laneIdx int, oldLane, newLane *laneConn) {
+	if oldLane == nil || newLane == nil || oldLane == newLane {
+		return
+	}
+	deadline := time.Now().Add(m.laneDrainMax)
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-m.ctx.Done():
+			oldLane.Close()
+			return
+		case <-oldLane.doneCh:
+			return
+		case <-newLane.doneCh:
+			// Replacement lane died before graduating! Restore oldLane if it is still alive.
+			if !oldLane.closed.Load() {
+				ch.mu.Lock()
+				if !ch.closed {
+					if role == LaneRoleCtrl && (ch.ctrl == nil || ch.ctrl == newLane) {
+						ch.ctrl = oldLane
+					} else if role == LaneRoleData && laneIdx >= 0 && laneIdx < len(ch.data) && (ch.data[laneIdx] == nil || ch.data[laneIdx] == newLane) {
+						ch.data[laneIdx] = oldLane
+					}
+				}
+				ch.mu.Unlock()
+			}
+			return
+		case now := <-ticker.C:
+			provenAge := now.Sub(newLane.createdAt) >= m.laneGradAge
+			provenBytes := newLane.txBytes.Load()+newLane.rxBytes.Load() >= m.laneGradBytes
+			if (provenAge && provenBytes) || now.After(deadline) {
+				oldLane.Close()
+				return
+			}
+		}
+	}
 }
 
 func (m *Manager) acceptLoop() {
@@ -848,10 +960,7 @@ func (m *Manager) handleInboundConn(ac *AuthenticatedConn) {
 	go lc.writeLoop(m, func(dead *laneConn) { m.onLaneDead(ch, dead) })
 
 	if oldLane != nil && oldLane != lc {
-		go func(old *laneConn) {
-			time.Sleep(3 * time.Second)
-			old.Close()
-		}(oldLane)
+		go m.retireOldLaneWhenProven(ch, role, laneIdx, oldLane, lc)
 	}
 
 	if len(earlyPayload) > 0 && m.cfg.OnPacket != nil {
@@ -884,6 +993,8 @@ func (m *Manager) readLoop(ch *peerChannel, lc *laneConn) {
 		remote := ch.remoteAddr
 		ch.mu.Unlock()
 
+		lc.rxBytes.Add(uint64(len(payload)))
+		lc.rxPkts.Add(1)
 		m.rxPkts.Add(1)
 		if m.cfg.OnPacket != nil {
 			// Pass a copy because Engine may dispatch PQ handshakes asynchronously.

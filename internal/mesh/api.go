@@ -53,19 +53,37 @@ type StatusSnapshot struct {
 	Conflicts          int          `json:"conflicts"`
 }
 
+type DirectPathStatus struct {
+	Key             string `json:"key"`
+	Transport       string `json:"transport"` // "udp" or "tls"
+	Endpoint        string `json:"endpoint"`
+	Primary         bool   `json:"primary"`
+	Proven          bool   `json:"proven"`
+	Unstable        bool   `json:"unstable,omitempty"`
+	LargeOK         bool   `json:"large_ok"`
+	AgeSeconds      int64  `json:"age_seconds"`
+	RTTMs           int64  `json:"rtt_ms"`
+	TxBytes         uint64 `json:"tx_bytes"`
+	RxBytes         uint64 `json:"rx_bytes"`
+	ConsecDataBytes uint64 `json:"consec_data_bytes"`
+	ConsecDataPkts  uint64 `json:"consec_data_pkts"`
+	FailStreak      int    `json:"fail_streak,omitempty"`
+}
+
 type PeerStatus struct {
-	PublicKey       string `json:"public_key"`
-	PQKeyID         string `json:"pq_key_id,omitempty"`
-	PQState         string `json:"pq_state,omitempty"` // "pq-1rtt", "bootstrap", or "pending"
-	PQHandshakes    int    `json:"pq_handshakes,omitempty"`
-	IP              string `json:"ip"`
-	Hostname        string `json:"hostname,omitempty"`
-	LinkMode        string   `json:"link_mode"` // "direct", "direct-nat", "direct-tls", "relay:<path>", or "relay-tls:<path>"
-	ActiveEndpoint  string   `json:"active_endpoint,omitempty"`
-	DirectEndpoint  string   `json:"direct_endpoint,omitempty"`
-	ControlEndpoint string   `json:"control_endpoint,omitempty"`
-	TLSEndpoints    []string `json:"tls_endpoints,omitempty"`
-	TLSSNI          string   `json:"tls_sni,omitempty"`
+	PublicKey       string             `json:"public_key"`
+	PQKeyID         string             `json:"pq_key_id,omitempty"`
+	PQState         string             `json:"pq_state,omitempty"` // "pq-1rtt", "bootstrap", or "pending"
+	PQHandshakes    int                `json:"pq_handshakes,omitempty"`
+	IP              string             `json:"ip"`
+	Hostname        string             `json:"hostname,omitempty"`
+	LinkMode        string             `json:"link_mode"` // "direct", "direct-nat", "direct-tls", "relay:<path>", or "relay-tls:<path>"
+	ActiveEndpoint  string             `json:"active_endpoint,omitempty"`
+	DirectEndpoint  string             `json:"direct_endpoint,omitempty"`
+	ControlEndpoint string             `json:"control_endpoint,omitempty"`
+	TLSEndpoints    []string           `json:"tls_endpoints,omitempty"`
+	TLSSNI          string             `json:"tls_sni,omitempty"`
+	DirectPaths     []DirectPathStatus `json:"direct_paths,omitempty"`
 	DirectReachable bool     `json:"direct_reachable"`
 	DirectRTTMs     int64    `json:"direct_rtt_ms"`
 	RelayVia        string   `json:"relay_via,omitempty"`

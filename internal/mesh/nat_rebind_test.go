@@ -234,9 +234,12 @@ func TestNATBlackholeCanaryRebindsSocketAndSelfHeals(t *testing.T) {
 
 	// nodeB must detect the blackhole, verify via A/B canary, atomically rebind UDP socket,
 	// rotate WG ListenPort (+ sync RelayProxyManager), and restore direct PQ-1RTT connectivity!
-	waitUntil(t, 10*time.Second, "nodeB auto-rebinds UDP socket & recovers", func() bool {
+	waitUntil(t, 10*time.Second, "nodeB auto-rebinds UDP socket, rotates WG port & recovers", func() bool {
 		st := nodeB.Status()
 		if st.ControlPort == origCtrlPort || st.UDPRebinds < 1 {
+			return false
+		}
+		if st.WGPort == origWGPort || st.WGPortRotations < 1 {
 			return false
 		}
 		for _, p := range st.Peers {

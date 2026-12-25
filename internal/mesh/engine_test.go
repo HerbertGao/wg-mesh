@@ -948,6 +948,7 @@ func TestLinkRecoveryRegressions_DefectsAtoE(t *testing.T) {
 	// --- Defect C: WAN peer with peerBehindNAT=true must NEVER blindly upgrade direct-nat -> :51820 ---
 	nodeB.mu.Lock()
 	psA = nodeB.peers[nodeA.PublicKey()]
+	psA.directPaths = nil
 	psA.linkMode = "direct-nat"
 	psA.peerBehindNAT = true
 	psA.directWGFailedUntil = time.Time{} // backoff expired
@@ -2066,6 +2067,12 @@ func TestSecurityHardening_ReauditRound1Fixes(t *testing.T) {
 	copy(forgedPQResp2[len(forgedPQResp2)-crypto.MAC1Size:], macFull[:])
 
 	nodeA.mu.Lock()
+	if psB := nodeA.peers[nodeB.PublicKey()]; psB != nil && psB.directSession != nil && psB.directSession.remoteAddr != nil {
+		realSrcB = &net.UDPAddr{
+			IP:   append(net.IP(nil), psB.directSession.remoteAddr.IP...),
+			Port: psB.directSession.remoteAddr.Port,
+		}
+	}
 	nodeA.pendingPQFull[993001] = &pendingPQHandshake{
 		hs:         hsA,
 		remoteAddr: realSrcB,
@@ -2272,6 +2279,7 @@ func TestTransportAndDiscoveryOptimizations_P0P1P2(t *testing.T) {
 	//    and failing over from dead fakeRelay1 -> healthy fakeRelay2 MUST clear stale relayedSession on fakeRelay1!
 	nodeA.mu.Lock()
 	psB = nodeA.peers[nodeB.PublicKey()]
+	psB.directPaths = nil
 	psB.lastDirectPong = now.Add(-30 * time.Second)
 	psB.directFailStreak = 5
 	psB.relayedSession = &activeSession{
