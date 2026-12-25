@@ -457,6 +457,9 @@ func TestAutomaticLinkSwitchDirectToRelayAndBack(t *testing.T) {
 	psC.lastDirectPong = time.Now().Add(-30 * time.Second)
 	psC.directFailStreak = 4
 	psC.directOKStreak = 0
+	psC.directLargeFailStreak = largeProbeFailThreshold
+	// probeAndEvaluateLinks pings live directPaths; on fast CI LAN that revives health before the relay switch.
+	psC.directPaths = nil
 	// Ensure relay candidate A is fresh
 	psC.relayCandidates[nodeA.PublicKey()] = relayCandidate{rttMs: 10, lastSeen: time.Now()}
 	nodeB.mu.Unlock()
