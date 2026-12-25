@@ -141,6 +141,7 @@ type Manager struct {
 	localIP       netip.Addr
 	wgPSK         crypto.Key
 	dryRun        bool
+	closed        bool
 	ifaceCreated  bool
 	syncedOnce    bool
 	lastAppliedIP   netip.Addr

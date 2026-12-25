@@ -24,6 +24,11 @@ const (
 // Close shuts down the embedded wireguard-go device and destroys its TUN adapter cleanly.
 func (m *Manager) Close() error {
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil
+	}
+	m.closed = true
 	dev := m.backend.dev
 	tunDev := m.backend.tunDev
 	routePfx := m.meshRoutePrefix
@@ -144,6 +149,9 @@ func (m *Manager) RotateListenPort() (uint16, error) {
 func (m *Manager) Sync(peers []PeerSpec) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return nil
+	}
 
 	sort.Slice(peers, func(i, j int) bool {
 		return peers[i].AllowedIP < peers[j].AllowedIP
