@@ -961,6 +961,8 @@ func TestLinkRecoveryRegressions_DefectsAtoE(t *testing.T) {
 	nodeB.mu.Lock()
 	psA = nodeB.peers[nodeA.PublicKey()]
 	psA.directPaths = nil
+	psA.directSession.remoteAddr = wanAddr
+	psA.controlEndpoint = wanAddr.String()
 	psA.linkMode = "direct-nat"
 	psA.peerBehindNAT = true
 	psA.directWGFailedUntil = time.Time{} // backoff expired
@@ -968,6 +970,10 @@ func TestLinkRecoveryRegressions_DefectsAtoE(t *testing.T) {
 	psA.lastDirectPong = time.Now()
 	psA.directFailStreak = 0
 	psA.lastLinkSwitch = time.Now().Add(-1 * time.Minute)
+	psA.observedWGEP = ""
+	psA.observedWGEPBy = make(map[crypto.Key]observedWGEPEntry)
+	psA.wgSymmetricNAT = true
+	nodeB.selfWGSymmetricNAT = true
 	nodeB.mu.Unlock()
 
 	nodeB.probeAndEvaluateLinks()
