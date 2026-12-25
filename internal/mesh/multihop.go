@@ -612,16 +612,31 @@ func (e *Engine) selectBestRelayPathLocked(targetPub crypto.Key, now time.Time) 
 		}
 	}
 
-	// Fallback 2: active relayedSession first hop if healthy.
-	if ps != nil && ps.relayedSession != nil && !ps.relayedSession.viaRelay.IsZero() {
+	// Fallback 2: recently active relayedSession first hop if healthy AND relay still has fresh evidence
+	// of reaching targetPub (never resurrect 1-hour-dead offline peers into permanent fake relay loops!).
+	if ps != nil && ps.relayedSession != nil && !ps.relayedSession.viaRelay.IsZero() &&
+		now.Sub(ps.relayedSession.lastUsed) <= lsaTTL {
 		rp := ps.relayedSession.viaRelay
 		if rps, ok := e.peers[rp]; ok && rps.directSession != nil && !rps.directSession.sess.IsExpired() && now.Sub(rps.lastDirectPong) < 25*time.Second {
-			rtt := rps.directRTTMs + 20
-			score := rtt
-			if e.isRelayPenalizedLocked(ps, rp, now) {
-				score += relayBreakerPenaltyMs
+			relayReachesTarget := false
+			if rc, okRC := ps.relayCandidates[rp]; okRC && now.Sub(rc.lastSeen) <= lsaTTL {
+				relayReachesTarget = true
+			} else if lsa, okL := e.lsas[rp]; okL && lsa != nil && now.Sub(lsa.receivedAt) <= lsaTTL && lsa.allowRelay {
+				for _, ed := range lsa.edges {
+					if ed.peerPub == targetPub {
+						relayReachesTarget = true
+						break
+					}
+				}
 			}
-			return []crypto.Key{rp}, score, rtt
+			if relayReachesTarget {
+				rtt := rps.directRTTMs + 20
+				score := rtt
+				if e.isRelayPenalizedLocked(ps, rp, now) {
+					score += relayBreakerPenaltyMs
+				}
+				return []crypto.Key{rp}, score, rtt
+			}
 		}
 	}
 	return nil, 0, 0

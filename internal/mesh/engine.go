@@ -285,10 +285,12 @@ type peerState struct {
 	directEnteredAt         time.Time
 	directLastProgressAt    time.Time
 	directInitRx            uint64
+	directInitTx            uint64
 	directInitHS            time.Time
 	dataPlaneEnteredAt      time.Time
 	dataPlaneLastProgressAt time.Time
 	dataPlaneInitRx         uint64
+	dataPlaneInitTx         uint64
 	dataPlaneInitHS         time.Time
 	directWGFailedAt        time.Time
 	directWGFailedUntil     time.Time
@@ -358,6 +360,7 @@ type Engine struct {
 	lastWGPortRotate     time.Time
 	hasPublicIPv4Fn      func() bool // test hook; nil uses live net.Interfaces()
 	lastDirectCtrlRx     atomic.Int64
+	lastDirectUDPRxByIP  map[string]time.Time // remote IPv4 -> last authenticated direct UDP rx (for NAT canary)
 	natCanaryRunning     atomic.Bool
 	remoteOccupied    map[string]map[crypto.Key]time.Time // subnet IP -> reporting peer pubkey -> last seen
 	discoveredCh      chan struct{}
@@ -495,6 +498,7 @@ func NewEngine(cfg Config) (*Engine, error) {
 		selfObservedWGEPs:      make(map[crypto.Key]observedWGEPEntry),
 		observedPublicIPByPeer: make(map[crypto.Key]observedWGEPEntry),
 		recentObservedPubIPs:   make(map[string]time.Time),
+		lastDirectUDPRxByIP:    make(map[string]time.Time),
 		wgStatsCache:       make(map[string]wg.PeerRuntimeStats),
 		candidates:         make(map[string]time.Time),
 		candidateFails:     make(map[string]int),
@@ -2092,8 +2096,8 @@ func (e *Engine) handleNoisePacketOrigin(src *net.UDPAddr, tlsChanID string, via
 			}
 			return
 		}
-		if viaRelay.IsZero() {
-			e.markDirectCtrlRx()
+		if viaRelay.IsZero() && tlsChanID == "" {
+			e.markDirectUDPCtrlRx(src)
 		}
 		e.installBootstrapSessionOn(bootSess, src, tlsChanID, viaRelay)
 		replyFn(msg2)
@@ -2137,8 +2141,8 @@ func (e *Engine) handleNoisePacketOrigin(src *net.UDPAddr, tlsChanID string, via
 			}
 			return
 		}
-		if viaRelay.IsZero() {
-			e.markDirectCtrlRx()
+		if viaRelay.IsZero() && tlsChanID == "" {
+			e.markDirectUDPCtrlRx(src)
 		}
 		e.installBootstrapSessionOn(bootSess, src, tlsChanID, viaRelay)
 
@@ -2199,8 +2203,8 @@ func (e *Engine) handleNoisePacketOrigin(src *net.UDPAddr, tlsChanID string, via
 		// WireGuard §6.1 two-stage activation: stage responder session for RX without overwriting
 		// active TX session or kernel WGPairPSK until the Initiator proves receipt of PacketPQResp
 		// by sending its first authenticated PacketTransportData frame!
-		if viaRelay.IsZero() {
-			e.markDirectCtrlRx()
+		if viaRelay.IsZero() && tlsChanID == "" {
+			e.markDirectUDPCtrlRx(src)
 		}
 		e.stageResponderSessionOn(sess, src, tlsChanID, viaRelay, initTS)
 		replyFn(msg2)
@@ -2240,8 +2244,8 @@ func (e *Engine) handleNoisePacketOrigin(src *net.UDPAddr, tlsChanID string, via
 			}
 			return
 		}
-		if viaRelay.IsZero() {
-			e.markDirectCtrlRx()
+		if viaRelay.IsZero() && tlsChanID == "" {
+			e.markDirectUDPCtrlRx(src)
 		}
 		installed := e.installSessionWithModeOn(sess, src, tlsChanID, viaRelay, true)
 		if installed != nil {
@@ -2294,8 +2298,8 @@ func (e *Engine) handleNoisePacketOrigin(src *net.UDPAddr, tlsChanID string, via
 		e.needBootstrapRate[pf.targetPub] = now
 		delete(e.pendingPQFull, initIdx)
 		e.mu.Unlock()
-		if viaRelay.IsZero() {
-			e.markDirectCtrlRx()
+		if viaRelay.IsZero() && tlsChanID == "" {
+			e.markDirectUDPCtrlRx(src)
 		}
 		e.initiatePQBootstrapOn(pf.remoteAddr, pf.tlsChannelID, pf.viaRelay, pf.targetPub)
 
@@ -2315,8 +2319,8 @@ func (e *Engine) handleNoisePacketOrigin(src *net.UDPAddr, tlsChanID string, via
 			}
 			return // silent drop
 		}
-		if as.isDirect && viaRelay.IsZero() {
-			e.markDirectCtrlRx()
+		if as.isDirect && viaRelay.IsZero() && tlsChanID == "" {
+			e.markDirectUDPCtrlRx(src)
 		}
 
 		promoted := false
@@ -2572,11 +2576,17 @@ func (e *Engine) installSessionWithModeOn(sess *crypto.TransportSession, src *ne
 			}
 		}
 		applyPQPSK()
+		wasDirectStale := ps.directSession == nil || now.Sub(ps.lastDirectPong) > 25*time.Second || !sameTransportChan
 		ps.directSession = as
 		ps.lastDirectPong = now
 		ps.directFailStreak = 0
 		ps.directOKStreak++
 		ps.directRecoveryFails = 0
+		if wasDirectStale {
+			// Clear stale/polluted historical RTT (e.g. 3000-10000ms cellular outage spikes) so
+			// fresh direct sessions immediately adopt real measured RTT and exit relay promptly!
+			ps.directRTTMs = 0
+		}
 		if !sameTransportChan {
 			ps.directLargeOK = false
 			ps.directLargeFailStreak = 0
@@ -3765,12 +3775,13 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 					if rtt < 1 {
 						rtt = 1
 					}
-					if ps.directRTTMs == 0 {
+					nowPong := time.Now()
+					if ps.directRTTMs == 0 || nowPong.Sub(ps.lastDirectPong) > 25*time.Second ||
+						(ps.directRTTMs > 500 && rtt*3 < ps.directRTTMs) {
 						ps.directRTTMs = rtt
 					} else {
 						ps.directRTTMs = (ps.directRTTMs*7 + rtt*3) / 10
 					}
-					nowPong := time.Now()
 					ps.lastDirectPong = nowPong
 					ps.directFailStreak = 0
 					ps.directOKStreak++
@@ -3785,13 +3796,15 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 					if rtt < 1 {
 						rtt = 1
 					}
-					if ps.directRTTMs == 0 {
+					nowPong := time.Now()
+					if ps.directRTTMs == 0 || nowPong.Sub(ps.lastDirectPong) > 25*time.Second ||
+						(ps.directRTTMs > 500 && rtt*3 < ps.directRTTMs) {
 						ps.directRTTMs = rtt
 					} else {
 						// Smooth EWMA (70% old, 30% new)
 						ps.directRTTMs = (ps.directRTTMs*7 + rtt*3) / 10
 					}
-					ps.lastDirectPong = time.Now()
+					ps.lastDirectPong = nowPong
 					ps.directFailStreak = 0
 					if ps.directLargeFailStreak < largeProbeFailThreshold {
 						ps.directOKStreak++
@@ -4848,6 +4861,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 						ps.directLastProgressAt = now
 						if hasWGStats {
 							ps.directInitRx = ws.RxBytes
+							ps.directInitTx = ws.TxBytes
 							ps.directInitHS = ws.LatestHandshake
 						}
 						log.Printf("[link] peer=%s (%s) SWITCH direct-tls -> direct UDP (endpoint=%s, rtt=%dms)",
@@ -5020,6 +5034,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 					ps.directLastProgressAt = now
 					if hasWGStats {
 						ps.directInitRx = ws.RxBytes
+						ps.directInitTx = ws.TxBytes
 						ps.directInitHS = ws.LatestHandshake
 					}
 					log.Printf("[link] peer=%s (%s) SWITCH direct-nat -> direct (endpoint=%s, direct_rtt=%dms, roaming=%v)",
@@ -5188,6 +5203,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 					ps.directLastProgressAt = now
 					if hasWGStats {
 						ps.directInitRx = ws.RxBytes
+						ps.directInitTx = ws.TxBytes
 						ps.directInitHS = ws.LatestHandshake
 					}
 					log.Printf("[link] peer=%s (%s) SWITCH relay -> direct (endpoint=%s, direct_rtt=%dms, roaming=%v)",
@@ -5225,6 +5241,23 @@ func (e *Engine) probeAndEvaluateLinks() {
 				e.mu.Unlock()
 				e.requestRelayCircuitPath(pathToBuild, pk)
 				needSync = true
+				continue
+			} else if !directCtrlHealthy && !curRelayHealthy && !relayAvailable && !relayedCtrlHealthy &&
+				(ps.lastSeen.IsZero() || now.Sub(ps.lastSeen) >= relayOfflineDropGrace) {
+				// Neither direct nor ANY relay path is alive (e.g. local node is offline or peer went offline):
+				// clear dead relay state instead of staying permanently frozen in "relay:..." across status/topology!
+				oldPathStr := formatRelayPathShort(curPath)
+				ps.linkMode = "direct"
+				ps.activeRelay = crypto.Key{}
+				ps.activeRelayPath = nil
+				ps.relayedSession = nil
+				ps.relayEnteredAt = time.Time{}
+				ps.directEnteredAt = time.Time{}
+				ps.directLastProgressAt = time.Time{}
+				ps.lastLinkSwitch = now
+				ps.linkSwitchCount++
+				log.Printf("[link] peer=%s (%s) EXIT dead relay:%s (no healthy direct or relay path)", pk.Short(), ps.ip, oldPathStr)
+				e.mu.Unlock()
 				continue
 			}
 		}
@@ -5453,6 +5486,11 @@ func (e *Engine) cleanupExpired() {
 	for ipStr, ts := range e.recentObservedPubIPs {
 		if now.Sub(ts) > 10*time.Minute {
 			delete(e.recentObservedPubIPs, ipStr)
+		}
+	}
+	for ipStr, ts := range e.lastDirectUDPRxByIP {
+		if now.Sub(ts) > 10*time.Minute {
+			delete(e.lastDirectUDPRxByIP, ipStr)
 		}
 	}
 	for ep, ts := range e.candidates {
@@ -5972,18 +6010,20 @@ func (e *Engine) resetDataPlaneProgressLocked(ps *peerState, ws wg.PeerRuntimeSt
 	ps.dataPlaneLastProgressAt = now
 	if hasWGStats {
 		ps.dataPlaneInitRx = ws.RxBytes
+		ps.dataPlaneInitTx = ws.TxBytes
 		ps.dataPlaneInitHS = ws.LatestHandshake
 	} else {
 		ps.dataPlaneInitRx = 0
+		ps.dataPlaneInitTx = 0
 		ps.dataPlaneInitHS = time.Time{}
 	}
 }
 
 // isDirectWGDataPlaneHealthyLocked reports whether the peer's kernel WireGuard data plane
 // is healthy enough to justify rejecting an incoming cross-transport (UDP <-> TLS) handshake.
-// When kernel WG has gone stale (>2m45s without handshake and >45s without Rx progress),
-// returning false lets the peer's incoming transport handshake take over immediately and break
-// any asymmetric UDP <-> TLS split-brain deadlock!
+// Idle tunnels wait until >3m35s (above WG REJECT_AFTER_TIME=180s + keepalive) before being
+// declared stale, while active-traffic blackholes (TxBytes advancing with 0 Rx/HS progress for 45s)
+// allow immediate cross-transport convergence to break any UDP <-> TLS split-brain deadlock!
 func (e *Engine) isDirectWGDataPlaneHealthyLocked(pk crypto.Key, ps *peerState, now time.Time) bool {
 	if e.cfg.DryRunWG || ps == nil || ps.ip == "" {
 		return true
@@ -5992,7 +6032,7 @@ func (e *Engine) isDirectWGDataPlaneHealthyLocked(pk crypto.Key, ps *peerState, 
 	if !hasWG {
 		return true
 	}
-	if !ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < loopbackDataPlaneStaleHS {
+	if !ps.lastLinkSwitch.IsZero() && now.Sub(ps.lastLinkSwitch) < loopbackDataPlaneGrace {
 		return true
 	}
 	if !ps.dataPlaneLastProgressAt.IsZero() && now.Sub(ps.dataPlaneLastProgressAt) < loopbackDataPlaneProgressIdle {
@@ -6001,7 +6041,12 @@ func (e *Engine) isDirectWGDataPlaneHealthyLocked(pk crypto.Key, ps *peerState, 
 	if !ps.directLastProgressAt.IsZero() && now.Sub(ps.directLastProgressAt) < loopbackDataPlaneProgressIdle {
 		return true
 	}
-	if !ps.lastLinkSwitch.IsZero() && now.Sub(ps.lastLinkSwitch) < loopbackDataPlaneGrace {
+	// Active traffic blackhole: local WG is sending real payload bytes (TxBytes grew) yet Rx/HS are stuck for >=45s.
+	activeTxStall := ps.dataPlaneInitTx > 0 && ws.TxBytes > ps.dataPlaneInitTx+activeTxStallThresholdBytes
+	if activeTxStall {
+		return false
+	}
+	if !ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < loopbackDataPlaneStaleHS {
 		return true
 	}
 	return false
@@ -6009,8 +6054,10 @@ func (e *Engine) isDirectWGDataPlaneHealthyLocked(pk crypto.Key, ps *peerState, 
 
 // checkLoopbackDataPlaneStalledLocked monitors kernel WireGuard data-plane progress (RxBytes growth
 // or fresh handshake) while operating in loopback-proxied direct-tls or direct-nat mode.
-// Returns true if the mode has been active for >=45s with neither a recent WG handshake (<2m45s)
-// nor any Rx progress in the last 45s.
+// Distinguishes genuine blackholes from healthy idle tunnels (where 0-byte PersistentKeepalive does
+// not increment RxBytes/TxBytes and WireGuard naturally rekeys around REJECT_AFTER_TIME=180s):
+//   - Active traffic (TxBytes advancing >256B with 0 RxBytes/HS progress for >=45s) -> stalled in 45s!
+//   - Idle tunnel (no TxBytes growth) -> stalled only when handshake exceeds 215s (3m35s) or never existed.
 func (e *Engine) checkLoopbackDataPlaneStalledLocked(
 	pk crypto.Key,
 	ps *peerState,
@@ -6032,28 +6079,34 @@ func (e *Engine) checkLoopbackDataPlaneStalledLocked(
 	hsAdvanced := !ws.LatestHandshake.IsZero() && ws.LatestHandshake.After(ps.dataPlaneInitHS)
 	if rxAdvanced || hsAdvanced {
 		ps.dataPlaneInitRx = ws.RxBytes
+		ps.dataPlaneInitTx = ws.TxBytes
 		ps.dataPlaneInitHS = ws.LatestHandshake
 		ps.dataPlaneLastProgressAt = now
 	}
 	if now.Sub(ps.dataPlaneEnteredAt) < loopbackDataPlaneGrace {
 		return false
 	}
-	recentHS := !ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < loopbackDataPlaneStaleHS
 	recentProgress := now.Sub(ps.dataPlaneLastProgressAt) < loopbackDataPlaneProgressIdle
-	if recentHS || recentProgress {
+	if recentProgress {
+		return false
+	}
+	activeTxStall := ws.TxBytes > ps.dataPlaneInitTx+activeTxStallThresholdBytes
+	recentHS := !ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < loopbackDataPlaneStaleHS
+	if recentHS && !activeTxStall {
 		return false
 	}
 	idleDur := now.Sub(ps.dataPlaneLastProgressAt).Round(time.Second)
-	log.Printf("[link] peer=%s (%s) %s WG data plane stalled (wg_ep=%s, last_hs=%v, idle=%v)",
-		pk.Short(), ps.ip, ps.linkMode, ws.Endpoint, ws.LatestHandshake.Format(time.RFC3339), idleDur)
+	log.Printf("[link] peer=%s (%s) %s WG data plane stalled (wg_ep=%s, last_hs=%v, idle=%v, tx_delta=%d)",
+		pk.Short(), ps.ip, ps.linkMode, ws.Endpoint, ws.LatestHandshake.Format(time.RFC3339), idleDur,
+		ws.TxBytes-ps.dataPlaneInitTx)
 	return true
 }
 
 // checkDirectWGStalledLocked monitors whether a peer in native "direct" mode is actually making
 // WireGuard data-plane progress (RxBytes growth or fresh handshake on a non-loopback endpoint).
-// It continuously advances directInitRx/directInitHS/directLastProgressAt so that mid-session
-// native UDP blackholes are detected within ~150s instead of remaining permanently "alive" from
-// historic byte counters. Returns true when native direct WG is stalled and backed off.
+// Uses 215s (3m35s) for idle tunnels so WireGuard's natural 180s REJECT_AFTER_TIME idle rekey is
+// never falsely treated as a stall, while active-traffic blackholes (TxBytes advancing with 0 Rx/HS
+// progress) or loopback-stuck endpoints still fail over promptly.
 func (e *Engine) checkDirectWGStalledLocked(
 	pk crypto.Key,
 	ps *peerState,
@@ -6069,6 +6122,7 @@ func (e *Engine) checkDirectWGStalledLocked(
 		ps.directLastProgressAt = now
 		if hasWGStats {
 			ps.directInitRx = ws.RxBytes
+			ps.directInitTx = ws.TxBytes
 			ps.directInitHS = ws.LatestHandshake
 		}
 		return false
@@ -6082,15 +6136,17 @@ func (e *Engine) checkDirectWGStalledLocked(
 	hsAdvanced := nativeEP && !ws.LatestHandshake.IsZero() && ws.LatestHandshake.After(ps.directInitHS)
 	if rxAdvanced || hsAdvanced {
 		ps.directInitRx = ws.RxBytes
+		ps.directInitTx = ws.TxBytes
 		ps.directInitHS = ws.LatestHandshake
 		ps.directLastProgressAt = now
 	}
 	if now.Sub(ps.directEnteredAt) < 60*time.Second {
 		return false
 	}
-	recentNativeHS := nativeEP && !ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < 150*time.Second
 	recentProgress := nativeEP && now.Sub(ps.directLastProgressAt) < 75*time.Second
-	wgAlive := nativeEP && (recentNativeHS || recentProgress)
+	activeTxStall := nativeEP && ws.TxBytes > ps.directInitTx+activeTxStallThresholdBytes
+	recentNativeHS := nativeEP && !ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < nativeDirectWGStaleHS
+	wgAlive := nativeEP && (recentProgress || (recentNativeHS && !activeTxStall))
 	if !wgAlive && (directCtrlHealthy || hasRelay) {
 		backoff := directWGBackoffDuration
 		idleDur := now.Sub(ps.directLastProgressAt).Round(time.Second)

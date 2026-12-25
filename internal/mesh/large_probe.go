@@ -28,8 +28,15 @@ const (
 	flatRelayedRetryInterval      = 15 * time.Second
 	flatDirectRecoveryInterval    = 20 * time.Second
 	loopbackDataPlaneGrace        = 45 * time.Second
-	loopbackDataPlaneStaleHS      = 165 * time.Second
+	// WireGuard idle tunnels (PersistentKeepalive=25s sends 0-byte frames that do NOT increment RxBytes/TxBytes)
+	// naturally wait until REJECT_AFTER_TIME (180s) before re-handshaking (often 180s-205s).
+	// Use 215s (3m35s) for idle tunnels so healthy idle peers are never falsely killed, while active-traffic
+	// blackholes (TxBytes advancing with 0 RxBytes/handshake progress) are still caught in 45s!
+	loopbackDataPlaneStaleHS      = 215 * time.Second
+	nativeDirectWGStaleHS         = 215 * time.Second
 	loopbackDataPlaneProgressIdle = 45 * time.Second
+	activeTxStallThresholdBytes   = 256
+	relayOfflineDropGrace         = 45 * time.Second
 )
 
 // sendLargeProbeOnSession immediately sends a random large-packet MsgPing over a specific direct activeSession

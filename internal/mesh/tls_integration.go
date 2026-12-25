@@ -193,13 +193,26 @@ func (e *Engine) pruneTLSEndpointsLocked(ps *peerState, now time.Time) {
 		ep   string
 		seen time.Time
 	}
+	// When completely offline (0 healthy direct peers), never prune a peer's LAST known TLS endpoint(s)
+	// to empty so known :443 REALITY endpoints remain available for instant recovery when connectivity returns.
+	// Still prune older stale endpoints (e.g. deprecated :8443) whenever fresher endpoints exist!
+	offline := e.healthyDirectPeerCountLocked(now) == 0
 	kept := make([]epEntry, 0, len(ps.tlsEndpointSeen))
+	var expired []epEntry
 	for ep, seen := range ps.tlsEndpointSeen {
 		if now.Sub(seen) > tlsEndpointTTL {
-			delete(ps.tlsEndpointSeen, ep)
+			expired = append(expired, epEntry{ep: ep, seen: seen})
 			continue
 		}
 		kept = append(kept, epEntry{ep: ep, seen: seen})
+	}
+	if len(kept) > 0 || !offline {
+		for _, drop := range expired {
+			delete(ps.tlsEndpointSeen, drop.ep)
+		}
+	} else if len(expired) > 0 {
+		// Offline and every endpoint exceeded TTL -> retain the freshest endpoint(s) until back online.
+		kept = append(kept, expired...)
 	}
 	sort.Slice(kept, func(i, j int) bool {
 		if !kept[i].seen.Equal(kept[j].seen) {

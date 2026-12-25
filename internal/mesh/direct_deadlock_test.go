@@ -73,17 +73,24 @@ func TestNativeDirectWGStaleDeadlockFallback(t *testing.T) {
 		t.Fatal("must not false-positive stall while handshake is 60s old")
 	}
 
-	// T+160s (130s after last progress, handshake 130s old < 150s): still within 150s WG handshake window.
+	// T+160s (130s after last progress, handshake 130s old, idle Tx): still healthy idle WG tunnel.
 	t3 := t0.Add(160 * time.Second)
 	if stalled := eng.checkDirectWGStalledLocked(pk, ps, ws1, true, false, true, false, t3); stalled {
-		t.Fatal("must not false-positive stall while handshake is still < 150s old")
+		t.Fatal("must not false-positive stall while idle handshake is < 215s old")
 	}
 
-	// T+185s (155s after last progress AND 155s since last handshake >= 150s):
+	// T+205s (175s after last progress, handshake 175s old < 180s WG REJECT_AFTER_TIME, idle Tx):
+	// WireGuard idle keepalives are 0-byte and do not rekey until ~180s -> must NOT false-positive!
+	t3b := t0.Add(205 * time.Second)
+	if stalled := eng.checkDirectWGStalledLocked(pk, ps, ws1, true, false, true, false, t3b); stalled {
+		t.Fatal("must not false-positive stall on idle tunnel at 175s (before WG 180s REJECT_AFTER_TIME rekey)")
+	}
+
+	// T+250s (220s after last progress AND 220s since last handshake >= 215s):
 	// Native UDP is now undeniably dead -> MUST detect stall and set flat short cooldown!
-	t4 := t0.Add(185 * time.Second)
+	t4 := t0.Add(250 * time.Second)
 	if stalled := eng.checkDirectWGStalledLocked(pk, ps, ws1, true, false, true, false, t4); !stalled {
-		t.Fatal("expected native direct WG stall detection once handshake >= 150s and progress >= 75s stale")
+		t.Fatal("expected native direct WG stall detection once idle handshake >= 215s and progress >= 75s stale")
 	}
 	if !ps.directWGFailedUntil.Equal(t4.Add(directWGBackoffDuration)) || !ps.directWGFailedAt.Equal(t4) {
 		t.Fatalf("expected flat %v cooldown with directWGFailedAt=t4, got until=%v at=%v",
@@ -91,5 +98,27 @@ func TestNativeDirectWGStaleDeadlockFallback(t *testing.T) {
 	}
 	if !ps.directEnteredAt.IsZero() || !ps.directLastProgressAt.IsZero() {
 		t.Fatalf("expected directEnteredAt and directLastProgressAt cleared after backoff")
+	}
+
+	// Active-traffic blackhole test: when TxBytes grows (>256B) with 0 Rx/HS progress for >=75s,
+	// detect stall promptly even while handshake is only 80s old!
+	ps.directWGFailedAt = time.Time{}
+	ps.directWGFailedUntil = time.Time{}
+	t5 := t4.Add(10 * time.Second)
+	wsActive0 := wg.PeerRuntimeStats{
+		PublicKey:       pk.Base64(),
+		Endpoint:        "101.32.101.46:51830",
+		LatestHandshake: t5,
+		RxBytes:         5000,
+		TxBytes:         5000,
+	}
+	if stalled := eng.checkDirectWGStalledLocked(pk, ps, wsActive0, true, false, true, false, t5); stalled {
+		t.Fatal("must not stall immediately upon re-entering direct mode")
+	}
+	t6 := t5.Add(80 * time.Second)
+	wsActiveStall := wsActive0
+	wsActiveStall.TxBytes = 6024
+	if stalled := eng.checkDirectWGStalledLocked(pk, ps, wsActiveStall, true, false, true, false, t6); !stalled {
+		t.Fatal("expected active-TX native WG blackhole (TxBytes +1024B, 0 Rx/HS for 80s) to trigger stall immediately")
 	}
 }

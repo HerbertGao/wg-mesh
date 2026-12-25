@@ -478,3 +478,160 @@ func TestSplitBrainConvergenceAndLoopbackStallDetection(t *testing.T) {
 		t.Fatal("expected stale tlsChanToPub entry to be cleaned up on TLS -> UDP convergence")
 	}
 }
+
+// TestAllRelayPrevention_NATCanaryTLS_IdleWG_OfflineExit_RTTReset_OfflineTLSEndpoints verifies:
+// 1. Healthy direct-tls peers are NEVER counted as degraded UDP NAT blackhole targets.
+// 2. Idle tunnels at 2m55s (175s < 215s, 0 TxBytes growth) are NOT falsely marked WG-stalled,
+//    while active-TX blackholes (TxBytes +1024B, 0 Rx/HS progress for 45s) ARE detected in 45s.
+// 3. Stale (>90s) relayedSessions are NOT resurrected by selectBestRelayPathLocked Fallback 2.
+// 4. Polluted cellular RTT (9000ms) resets cleanly on fresh direct session / fast recovery pong.
+// 5. Offline nodes (0 healthy direct peers) retain known :443 tlsEndpoints past 15m TTL.
+func TestAllRelayPrevention_NATCanaryTLS_IdleWG_OfflineExit_RTTReset_OfflineTLSEndpoints(t *testing.T) {
+	psk, err := crypto.GeneratePSK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := NewEngine(Config{
+		PSK:          psk,
+		Hostname:     "all-relay-guard-test",
+		Subnet:       "192.168.37.0/24",
+		StateDir:     t.TempDir(),
+		DryRunWG:     false,
+		AllowRelay:   true,
+		PreferTLSWAN: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.relays.Close()
+
+	now := time.Now()
+	tlsPeer := makeTestKey(101)
+	relayPeer := makeTestKey(102)
+	offlinePeer := makeTestKey(103)
+	healthyRelay := makeTestKey(104)
+
+	eng.mu.Lock()
+	// 1. Healthy direct-tls peer + 1 relayed peer must NOT trigger partial NAT blackhole (>=2 degraded).
+	psTLS := eng.getOrCreatePeerLocked(tlsPeer)
+	psTLS.ip = "192.168.37.31"
+	psTLS.controlEndpoint = "198.51.100.31:51831"
+	psTLS.wanEndpoint = "198.51.100.31:51831"
+	psTLS.linkMode = "direct-tls"
+	psTLS.lastSeen = now
+	psTLS.lastDirectPong = now
+	psTLS.directFailStreak = 0
+	psTLS.directSession = &activeSession{
+		sess:         &crypto.TransportSession{RemotePub: tlsPeer, LocalIndex: 101},
+		tlsChannelID: "out:198.51.100.31:443",
+		isDirect:     true,
+		lastUsed:     now,
+	}
+
+	psRel := eng.getOrCreatePeerLocked(relayPeer)
+	psRel.ip = "192.168.37.23"
+	psRel.controlEndpoint = "198.51.100.23:51831"
+	psRel.wanEndpoint = "198.51.100.23:51831"
+	psRel.linkMode = "relay"
+	psRel.lastSeen = now
+
+	targets, degradedCount := eng.collectPartialBlackholeTargetsLocked(now)
+	if degradedCount != 1 {
+		eng.mu.Unlock()
+		t.Fatalf("expected healthy direct-tls peer to be skipped (degradedCount=1), got degradedCount=%d targets=%v", degradedCount, targets)
+	}
+	for _, ep := range targets {
+		if ep == "198.51.100.31:51831" {
+			eng.mu.Unlock()
+			t.Fatalf("healthy direct-tls peer must never appear in partial NAT blackhole targets: %v", targets)
+		}
+	}
+
+	// 2. Idle direct-nat tunnel at 2m55s (175s < 215s, no TxBytes growth) must NOT be declared stalled.
+	idleStats := wg.PeerRuntimeStats{
+		PublicKey:       tlsPeer.Base64(),
+		Endpoint:        "127.0.0.1:45001",
+		LatestHandshake: now.Add(-175 * time.Second),
+		RxBytes:         5000,
+		TxBytes:         5000,
+	}
+	psTLS.linkMode = "direct-nat"
+	psTLS.dataPlaneEnteredAt = now.Add(-90 * time.Second)
+	psTLS.dataPlaneLastProgressAt = now.Add(-90 * time.Second)
+	psTLS.dataPlaneInitRx = 5000
+	psTLS.dataPlaneInitTx = 5000
+	psTLS.dataPlaneInitHS = idleStats.LatestHandshake
+	if eng.checkLoopbackDataPlaneStalledLocked(tlsPeer, psTLS, idleStats, true, now) {
+		eng.mu.Unlock()
+		t.Fatal("healthy idle tunnel at 175s (below 180s WG REJECT_AFTER_TIME) must NOT be falsely marked stalled")
+	}
+
+	// Active-traffic blackhole (TxBytes grew by 1024B with 0 Rx/HS progress for 90s) MUST be caught even at HS=60s!
+	activeBlackhole := idleStats
+	activeBlackhole.LatestHandshake = now.Add(-60 * time.Second)
+	activeBlackhole.TxBytes = 6024
+	psTLS.dataPlaneInitHS = activeBlackhole.LatestHandshake
+	if !eng.checkLoopbackDataPlaneStalledLocked(tlsPeer, psTLS, activeBlackhole, true, now) {
+		eng.mu.Unlock()
+		t.Fatal("expected active-TX blackhole (TxBytes +1024B, 0 Rx/HS for 90s) to be detected promptly")
+	}
+
+	// 3. Stale (>90s) relayedSession for a 1-hour-offline peer must NOT be resurrected by Fallback 2.
+	psHR := eng.getOrCreatePeerLocked(healthyRelay)
+	psHR.ip = "192.168.37.9"
+	psHR.directSession = &activeSession{
+		sess:       &crypto.TransportSession{RemotePub: healthyRelay, LocalIndex: 104},
+		remoteAddr: &net.UDPAddr{IP: net.IPv4(198, 51, 100, 9), Port: 51831},
+		isDirect:   true,
+		lastUsed:   now,
+	}
+	psHR.lastDirectPong = now
+	psHR.directRTTMs = 30
+
+	psOff := eng.getOrCreatePeerLocked(offlinePeer)
+	psOff.ip = "192.168.37.25"
+	psOff.lastSeen = now.Add(-1 * time.Hour)
+	psOff.relayedSession = &activeSession{
+		sess:     &crypto.TransportSession{RemotePub: offlinePeer, LocalIndex: 103},
+		viaRelay: healthyRelay,
+		lastUsed: now.Add(-1 * time.Hour),
+	}
+	if path, _, _ := eng.selectBestRelayPathLocked(offlinePeer, now); len(path) != 0 {
+		eng.mu.Unlock()
+		t.Fatalf("expected no relay path for 1h-offline peer with stale relayedSession, got %v", path)
+	}
+
+	// 4. Polluted historical directRTTMs (9000ms) resets cleanly when installing a fresh direct session after >25s idle.
+	psRel.directRTTMs = 9000
+	psRel.lastDirectPong = now.Add(-2 * time.Minute)
+	eng.mu.Unlock()
+
+	freshSess := &crypto.TransportSession{
+		RemotePub:     relayPeer,
+		RemotePQKeyID: makeTestKey(105),
+		LocalIndex:    106,
+		IsPQFull:      true,
+	}
+	eng.installSessionWithModeOn(freshSess, &net.UDPAddr{IP: net.IPv4(198, 51, 100, 23), Port: 51831}, "", crypto.Key{}, true)
+	eng.mu.Lock()
+	if eng.peers[relayPeer].directRTTMs != 0 {
+		got := eng.peers[relayPeer].directRTTMs
+		eng.mu.Unlock()
+		t.Fatalf("expected stale polluted directRTTMs (9000ms) to reset to 0 on fresh direct session, got %d", got)
+	}
+
+	// 5. Offline node (0 healthy direct peers) retains known :443 tlsEndpoints past 15m TTL.
+	for _, ps := range eng.peers {
+		ps.directSession = nil
+		ps.lastDirectPong = now.Add(-20 * time.Minute)
+	}
+	psTLS.tlsEndpoints = []string{"198.51.100.31:443"}
+	psTLS.tlsEndpointSeen = map[string]time.Time{"198.51.100.31:443": now.Add(-30 * time.Minute)}
+	eng.pruneTLSEndpointsLocked(psTLS, now)
+	if len(psTLS.tlsEndpoints) != 1 || psTLS.tlsEndpoints[0] != "198.51.100.31:443" {
+		got := append([]string(nil), psTLS.tlsEndpoints...)
+		eng.mu.Unlock()
+		t.Fatalf("expected offline node to retain known :443 tlsEndpoints past 15m TTL, got %v", got)
+	}
+	eng.mu.Unlock()
+}
