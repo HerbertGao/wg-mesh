@@ -2541,22 +2541,36 @@ func TestPQStormPreventionBackoffAndRelayStability(t *testing.T) {
 
 	// 5. Cross-site private RFC1918 LAN IP (outside local subnets and different public IP) MUST be skipped
 	//    with zero PQ handshake attempts when AllowPrivateDiscovery is false.
-	cancel()
-	time.Sleep(200 * time.Millisecond)
-	nodeA.mu.Lock()
-	nodeA.cfg.AllowPrivateDiscovery = false
-	nodeA.localLANPrefixes = []netip.Prefix{netip.MustParsePrefix("10.99.0.0/24")}
-	nodeA.observedEndpoint = "203.0.113.9:51821"
-	pendingBeforeCrossLAN := len(nodeA.pendingPQFull) + len(nodeA.pendingPQBoot)
-	nodeA.mu.Unlock()
+	// Use a quiescent engine (no Run goroutines) so background probes cannot race this assertion.
+	crossLANLab, err := NewEngine(Config{
+		PSK:                   psk,
+		Hostname:              "opt-crosslan-lab",
+		StateDir:              t.TempDir(),
+		ControlPort:           0,
+		WGPort:                56899,
+		PinnedIP:              "192.168.38.99",
+		EnableDHT:             false,
+		EnableTracker:         false,
+		EnableLANDiscovery:    false,
+		DryRunWG:              true,
+		AllowPrivateDiscovery: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	crossLANLab.mu.Lock()
+	crossLANLab.localLANPrefixes = []netip.Prefix{netip.MustParsePrefix("10.99.0.0/24")}
+	crossLANLab.observedEndpoint = "203.0.113.9:51821"
+	pendingBeforeCrossLAN := len(crossLANLab.pendingPQFull) + len(crossLANLab.pendingPQBoot)
+	crossLANLab.mu.Unlock()
 
-	nodeA.dialCandidateAddress("192.168.1.4:51821", "gossip")
-	nodeA.dialCandidateAddress("192.168.1.8:51821", "lan-probe")
+	crossLANLab.dialCandidateAddress("192.168.1.4:51821", "gossip")
+	crossLANLab.dialCandidateAddress("192.168.1.8:51821", "lan-probe")
 
-	nodeA.mu.Lock()
-	pendingAfterCrossLAN := len(nodeA.pendingPQFull) + len(nodeA.pendingPQBoot)
-	_, crossLANTouched := nodeA.candidates["192.168.1.4:51821"]
-	nodeA.mu.Unlock()
+	crossLANLab.mu.Lock()
+	pendingAfterCrossLAN := len(crossLANLab.pendingPQFull) + len(crossLANLab.pendingPQBoot)
+	_, crossLANTouched := crossLANLab.candidates["192.168.1.4:51821"]
+	crossLANLab.mu.Unlock()
 	if pendingAfterCrossLAN != pendingBeforeCrossLAN || crossLANTouched {
 		t.Fatalf("expected cross-site private LAN IP to be skipped completely (pending %d->%d, touched=%v)",
 			pendingBeforeCrossLAN, pendingAfterCrossLAN, crossLANTouched)
