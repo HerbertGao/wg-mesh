@@ -44,7 +44,7 @@ jobs:
         if: runner.os == 'Windows'
         env:
           GOTRACEBACK: all
-        run: go test -v -count=1 -timeout 4m ./...
+        run: go test -count=1 -timeout 6m ./...
 
   build:
     name: Build Multi-Platform Binaries

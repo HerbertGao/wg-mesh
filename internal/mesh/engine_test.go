@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1444,15 +1445,17 @@ func TestSecurityHardening_AllAuditFixes(t *testing.T) {
 		return false
 	})
 
-	// --- P3 #11: Verify StateDir 0700 and Unix socket 0600 ---
-	if stDir, err := os.Stat(dirA); err == nil {
-		if stDir.Mode().Perm() != 0o700 {
-			t.Fatalf("expected StateDir mode 0700, got %o", stDir.Mode().Perm())
+	// --- P3 #11: Verify StateDir 0700 and Unix socket 0600 (POSIX filesystems) ---
+	if runtime.GOOS != "windows" {
+		if stDir, err := os.Stat(dirA); err == nil {
+			if stDir.Mode().Perm() != 0o700 {
+				t.Fatalf("expected StateDir mode 0700, got %o", stDir.Mode().Perm())
+			}
 		}
-	}
-	if stSock, err := os.Stat(dirA + "/wg-mesh.sock"); err == nil {
-		if stSock.Mode().Perm() != 0o600 {
-			t.Fatalf("expected socket mode 0600, got %o", stSock.Mode().Perm())
+		if stSock, err := os.Stat(dirA + "/wg-mesh.sock"); err == nil {
+			if stSock.Mode().Perm() != 0o600 {
+				t.Fatalf("expected socket mode 0600, got %o", stSock.Mode().Perm())
+			}
 		}
 	}
 
