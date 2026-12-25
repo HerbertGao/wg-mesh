@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -19,6 +20,12 @@ import (
 	"github.com/vincent-163/wg-mesh/internal/mesh"
 	tlstransport "github.com/vincent-163/wg-mesh/internal/transport/tls"
 	"github.com/vincent-163/wg-mesh/internal/wg"
+)
+
+var (
+	version   = "dev"
+	commit    = "unknown"
+	buildDate = "unknown"
 )
 
 func main() {
@@ -40,6 +47,9 @@ func main() {
 		cmdRegistry(os.Args[2:])
 	case "tls-probe":
 		cmdTLSProbe(os.Args[2:])
+	case "version", "-v", "--version":
+		fmt.Printf("wg-mesh %s (commit=%s built=%s %s/%s %s)\n",
+			version, commit, buildDate, runtime.GOOS, runtime.GOARCH, runtime.Version())
 	default:
 		fmt.Fprintf(os.Stderr, "Unknown command: %s\n", os.Args[1])
 		usage()
@@ -72,6 +82,9 @@ Usage:
   wg-mesh tls-probe [--sni <hostname>] [--json] <dest:443> [dest2:443 ...]
       Probe candidate REALITY fallback destinations from this host using Chrome uTLS
       (measures TCP/TLS RTT, TLS 1.3, h2 ALPN, X25519MLKEM768, and certificate chain).
+
+  wg-mesh version
+      Print build version, commit, and target platform.
 `)
 }
 

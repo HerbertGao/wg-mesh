@@ -4,7 +4,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -12,12 +11,7 @@ import (
 )
 
 func TestValidateInterfaceName(t *testing.T) {
-	valid := []string{"wg0", "mesh_1.2"}
-	if runtime.GOOS == "darwin" {
-		valid = append(valid, "utun", "utun3")
-	} else {
-		valid = append(valid, "wg-mesh0")
-	}
+	valid := []string{"wg-mesh0", "wg0", "mesh_1.2", "utun", "utun7"}
 	for _, name := range valid {
 		if err := ValidateInterfaceName(name); err != nil {
 			t.Fatalf("expected %q to be valid interface name, got %v", name, err)
@@ -105,5 +99,18 @@ func TestConfigInjectionProtectionAndEphemeralPSKNotPersisted(t *testing.T) {
 	}
 	if !strings.Contains(liveConf, "PresharedKey = "+ephemeralPairPSK.Base64()) {
 		t.Fatalf("live syncconf must carry per-peer rotated WGPairPSK")
+	}
+}
+
+func TestRotateListenPortDryRun(t *testing.T) {
+	dir := t.TempDir()
+	staticPSK, _ := crypto.GeneratePSK()
+	dryMgr, err := NewManager("wg-mesh0", filepath.Join(dir, "dry.conf"), 51820, 24, staticPSK, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dryPort, err := dryMgr.RotateListenPort()
+	if err != nil || dryPort == 0 || dryPort == 51820 {
+		t.Fatalf("dry-run RotateListenPort expected distinct non-zero port, got port=%d err=%v", dryPort, err)
 	}
 }

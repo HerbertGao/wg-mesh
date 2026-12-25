@@ -11,12 +11,18 @@ import (
 
 const (
 	// DefaultTCPNotSentLowat limits unsent bytes queued in the Linux kernel TCP send buffer
-	// so outer TCP congestion backpressure reaches the userspace Tail-Drop queue immediately,
-	// eliminating kernel bufferbloat and TCP-over-TCP meltdown.
-	DefaultTCPNotSentLowat = 24 * 1024 // 24 KiB
+	// so outer TCP congestion backpressure reaches the userspace Tail-Drop queue promptly
+	// without starving 150-400ms cross-border/cellular BDP.
+	DefaultTCPNotSentLowat = 48 * 1024 // 48 KiB
 
 	// DefaultTCPSockBuf caps kernel send/recv buffers to avoid multi-megabyte autotuning bloat.
 	DefaultTCPSockBuf = 256 * 1024 // 256 KiB
+
+	// DefaultTCPUserTimeout fails silently blackholed/half-open TCP lanes in 12s instead of 15m.
+	DefaultTCPUserTimeout = 12000 // 12 seconds in milliseconds
+	defaultTCPKeepIdle    = 15    // start keepalive probes after 15s idle
+	defaultTCPKeepIntvl   = 5     // probe every 5s
+	defaultTCPKeepCnt     = 3     // fail after 3 missed probes (~30s max idle detect)
 )
 
 func tuneTCPConn(conn net.Conn) {
@@ -35,6 +41,10 @@ func tuneTCPConn(conn net.Conn) {
 	}
 	_ = rc.Control(func(fd uintptr) {
 		_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, DefaultTCPNotSentLowat)
+		_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_USER_TIMEOUT, DefaultTCPUserTimeout)
+		_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_KEEPIDLE, defaultTCPKeepIdle)
+		_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_KEEPINTVL, defaultTCPKeepIntvl)
+		_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_KEEPCNT, defaultTCPKeepCnt)
 		_ = unix.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, DefaultTCPSockBuf)
 	})
 }

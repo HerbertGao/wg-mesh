@@ -75,13 +75,21 @@ func (b *LANBeacon) joinMulticastOnLANInterfaces(conn *net.UDPConn) {
 				if v4 == nil || !b.isLANIPAllowed(v4) {
 					continue
 				}
-				mreq := &unix.IPMreqn{
+				mreqn := &unix.IPMreqn{
 					Ifindex: int32(ifi.Index),
 				}
-				copy(mreq.Multiaddr[:], group4)
-				copy(mreq.Address[:], v4)
-				if err := unix.SetsockoptIPMreqn(int(fd), unix.IPPROTO_IP, unix.IP_ADD_MEMBERSHIP, mreq); err == nil {
+				copy(mreqn.Multiaddr[:], group4)
+				copy(mreqn.Address[:], v4)
+				if err := unix.SetsockoptIPMreqn(int(fd), unix.IPPROTO_IP, unix.IP_ADD_MEMBERSHIP, mreqn); err == nil {
 					joinedAny = true
+				} else {
+					// macOS/BSD IP_ADD_MEMBERSHIP expects struct ip_mreq (8 bytes) instead of Linux ip_mreqn.
+					mreq := &unix.IPMreq{}
+					copy(mreq.Multiaddr[:], group4)
+					copy(mreq.Interface[:], v4)
+					if err2 := unix.SetsockoptIPMreq(int(fd), unix.IPPROTO_IP, unix.IP_ADD_MEMBERSHIP, mreq); err2 == nil {
+						joinedAny = true
+					}
 				}
 				break
 			}

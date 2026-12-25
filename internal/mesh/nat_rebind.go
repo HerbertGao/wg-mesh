@@ -34,9 +34,27 @@ func (e *Engine) writeUDP(data []byte, addr *net.UDPAddr) (int, error) {
 	return conn.WriteToUDP(data, addr)
 }
 
-// markDirectCtrlRx records the receipt of a cryptographically authenticated direct control/handshake packet.
+// markDirectCtrlRx records the receipt of a cryptographically authenticated direct UDP control/handshake packet.
 func (e *Engine) markDirectCtrlRx() {
 	e.lastDirectCtrlRx.Store(time.Now().UnixNano())
+}
+
+// markDirectUDPCtrlRx records an authenticated direct UDP packet from src (even if session
+// installation is later declined to protect a healthy direct-tls or LAN session), so the
+// NAT blackhole A/B canary accurately sees that the existing UDP socket IS working!
+func (e *Engine) markDirectUDPCtrlRx(src *net.UDPAddr) {
+	now := time.Now()
+	e.lastDirectCtrlRx.Store(now.UnixNano())
+	if src == nil || src.IP == nil {
+		return
+	}
+	ipStr := src.IP.String()
+	e.mu.Lock()
+	if e.lastDirectUDPRxByIP == nil {
+		e.lastDirectUDPRxByIP = make(map[string]time.Time)
+	}
+	e.lastDirectUDPRxByIP[ipStr] = now
+	e.mu.Unlock()
 }
 
 // localHasPublicIPv4 reports whether any UP non-overlay host interface holds a global public IPv4 address.
@@ -113,6 +131,32 @@ func (e *Engine) healthyDirectUDPPeerCountLocked(now time.Time) int {
 	return cnt
 }
 
+// healthyDirectPublicWANUDPPeerCountLocked counts peers with a healthy direct UDP control session
+// over a global public WAN IP (excluding LAN/private peers and same-site peers sharing our own public IP).
+// When >= 1 public WAN UDP peer (e.g. a domestic relay) is healthy on the active UDP socket, our local
+// NAT egress mapping is provably alive — degraded overseas WAN peers reflect remote/cross-border UDP QoS
+// rather than a local NAT conntrack blackhole, so global UDP socket & WG ListenPort rotation MUST NOT fire.
+func (e *Engine) healthyDirectPublicWANUDPPeerCountLocked(now time.Time) int {
+	cnt := 0
+	for _, ps := range e.peers {
+		if ps == nil || ps.directSession == nil || ps.directSession.tlsChannelID != "" || ps.directSession.remoteAddr == nil {
+			continue
+		}
+		if now.Sub(ps.lastDirectPong) >= 20*time.Second || ps.directFailStreak >= 4 {
+			continue
+		}
+		ep := ps.directSession.remoteAddr.String()
+		if !e.isPublicWANEndpoint(ep) {
+			continue
+		}
+		if e.observedEndpoint != "" && samePublicIP(e.observedEndpoint, ep) {
+			continue
+		}
+		cnt++
+	}
+	return cnt
+}
+
 // collectPartialBlackholeTargetsLocked returns up to 3 currently unreachable (non-healthy-direct)
 // active peers' control/LAN endpoints that may be stuck behind stale per-flow NAT [ASSURED]
 // conntrack entries even while 1-2 other peers still have working UDP/TLS sessions.
@@ -134,13 +178,25 @@ func (e *Engine) collectPartialBlackholeTargetsLocked(now time.Time) ([]string, 
 		}
 	}
 
+	tlsMgr := e.tlsMgr.Load()
 	for _, ps := range e.peers {
 		if ps == nil || ps.ip == "" {
 			continue
 		}
-		// Skip peers that are already healthy on direct UDP.
-		if ps.directSession != nil && ps.directSession.tlsChannelID == "" &&
-			now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4 {
+		// Skip peers that ALREADY have a healthy direct session over EITHER UDP or active REALITY-PSK TLS!
+		// Treating a healthy direct-tls peer as a "degraded UDP blackhole target" causes false partial=true
+		// NAT rebinds because Probe A's UDP reply is intentionally declined to protect the healthy TLS session
+		// while Probe B's canary socket accepts it.
+		if ps.directSession != nil && now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4 {
+			if ps.directSession.tlsChannelID == "" {
+				continue
+			}
+			if tlsMgr == nil || tlsMgr.HasActiveChannel(ps.directSession.tlsChannelID) {
+				continue
+			}
+		}
+		// Skip peers currently in intentional UDP cooldown (e.g. rotated onto TLS/relay after large-probe failure).
+		if now.Before(ps.directUDPFailedUntil) {
 			continue
 		}
 		// Count peers that are either alive via relay OR were recently active (<30m), so truly
@@ -230,11 +286,16 @@ func (e *Engine) maybeTriggerNATBlackholeCheck() {
 		return
 	}
 	healthyUDP := e.healthyDirectUDPPeerCountLocked(now)
+	healthyPublicWANUDP := e.healthyDirectPublicWANUDPPeerCountLocked(now)
 	partialMode := false
 	var targets []string
 	if healthyUDP == 0 {
 		targets = e.collectCanaryTargetsLocked()
-	} else {
+	} else if healthyPublicWANUDP == 0 {
+		// LAN/same-site UDP peers are alive, but ZERO public WAN UDP peers are healthy (classic stale
+		// router NAT conntrack after WAN PPPoE/egress IP drift). Probe degraded public WAN targets.
+		// Conversely, if >= 1 public WAN UDP peer IS healthy, our NAT egress works and any degraded
+		// overseas peers are suffering cross-border UDP loss — never rotate global ports & wreck LAN!
 		var degradedCount int
 		targets, degradedCount = e.collectPartialBlackholeTargetsLocked(now)
 		if degradedCount >= 2 && len(targets) > 0 {
@@ -410,8 +471,20 @@ func (e *Engine) runNATBlackholeCanaryWithMode(ctx context.Context, targets []st
 	}
 
 	// Simultaneous A/B fire: Probe A on existing socket, Probe B on canary socket.
+	// In partialMode, send a quick second Probe A 150ms later so random single-packet WAN loss
+	// cannot cause a false positive promotion over a healthy UDP socket.
 	for _, ua := range resolved {
 		e.initiateHandshake(ua, crypto.Key{})
+	}
+	if partialMode {
+		time.AfterFunc(150*time.Millisecond, func() {
+			if ctx.Err() != nil {
+				return
+			}
+			for _, ua := range resolved {
+				e.initiateHandshake(ua, crypto.Key{})
+			}
+		})
 	}
 	for _, pe := range probes {
 		_, _ = canaryConn.WriteToUDP(pe.msg1, pe.addr)
@@ -538,6 +611,11 @@ func (e *Engine) runNATBlackholeCanaryWithMode(ctx context.Context, targets []st
 		}
 		e.mu.Lock()
 		defer e.mu.Unlock()
+		if validatedSrc.IP != nil {
+			if ts, ok := e.lastDirectUDPRxByIP[validatedSrc.IP.String()]; ok && !ts.Before(probeStartedAt) {
+				return true
+			}
+		}
 		if validatedSess != nil {
 			if ps, ok := e.peers[validatedSess.RemotePub]; ok && ps != nil && ps.directSession != nil &&
 				ps.directSession.tlsChannelID == "" && !ps.lastDirectPong.Before(probeStartedAt) {
@@ -554,7 +632,11 @@ func (e *Engine) runNATBlackholeCanaryWithMode(ctx context.Context, targets []st
 		return false
 	}
 
-	graceEnd := time.Now().Add(250 * time.Millisecond)
+	graceDur := 250 * time.Millisecond
+	if partialMode {
+		graceDur = 400 * time.Millisecond
+	}
+	graceEnd := time.Now().Add(graceDur)
 	for time.Now().Before(graceEnd) {
 		if ctx.Err() != nil {
 			return
@@ -671,12 +753,14 @@ func (e *Engine) promoteCanaryUDPConn(
 			e.installBootstrapSession(validatedSess, validatedSrc, crypto.Key{})
 		} else {
 			installed := e.installSessionWithMode(validatedSess, validatedSrc, crypto.Key{}, true)
-			if frame, err := encodeControlFrame(e.buildRegisterMsg(validatedSrc)); err == nil {
-				e.sendOnSession(installed, frame)
-			}
-			for _, px := range e.buildPeerExchangeBatches(validatedSrc) {
-				if frame, err := encodeControlFrame(px); err == nil {
+			if installed != nil {
+				if frame, err := encodeControlFrame(e.buildRegisterMsg(validatedSrc)); err == nil {
 					e.sendOnSession(installed, frame)
+				}
+				for _, px := range e.buildPeerExchangeBatches(validatedSrc) {
+					if frame, err := encodeControlFrame(px); err == nil {
+						e.sendOnSession(installed, frame)
+					}
 				}
 			}
 		}

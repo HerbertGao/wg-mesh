@@ -24,10 +24,10 @@ const (
 	framePoolBindLen      = 1 + 8 + 1 + 1
 
 	DefaultDataLanes      = 2
-	ctrlQueueCap          = 64
-	dataHiQueueCap        = 32
-	dataLoQueueCap        = 48
-	dataMaxQueueAge       = 150 * time.Millisecond
+	ctrlQueueCap          = 320
+	dataHiQueueCap        = 64
+	dataLoQueueCap        = 128
+	dataMaxQueueAge       = 450 * time.Millisecond
 	defaultRotateAgeMin   = 20 * time.Minute
 	defaultRotateAgeMax   = 30 * time.Minute
 	defaultRotateBytesMin = 256 * 1024 * 1024 // 256 MiB
@@ -489,6 +489,24 @@ func (m *Manager) HasActiveChannel(channelID string) bool {
 	return ch.activeConnCountLocked() > 0
 }
 
+// CloseChannel closes all TCP/TLS lanes belonging to channelID and removes it from the manager.
+// Used when failing over away from a degraded/stalled TLS path so the remote peer receives an
+// immediate FIN/EOF instead of remaining pinned to a zombie inbound TLS channel.
+func (m *Manager) CloseChannel(channelID string) {
+	if m == nil || channelID == "" {
+		return
+	}
+	m.mu.Lock()
+	ch := m.channels[channelID]
+	if ch != nil {
+		delete(m.channels, channelID)
+	}
+	m.mu.Unlock()
+	if ch != nil {
+		ch.closeAll()
+	}
+}
+
 // RemoteAddr returns the remote TCP address of channelID if known.
 func (m *Manager) RemoteAddr(channelID string) net.Addr {
 	if m == nil || channelID == "" {
@@ -589,7 +607,11 @@ func (m *Manager) SendData(channelID string, flowHash uint32, payload []byte) bo
 			}
 		}
 	}
-	// While data lanes are warming up, allow WG handshakes (or early packets) onto ctrl lane for 0ms startup delay!
+	// While data lanes are warming up (or if chosen data lane's high-priority queue is full for a WG handshake),
+	// allow WG handshakes onto ctrl lane so WireGuard rekeys never stall behind a congested/blackholed data lane!
+	if highPrio && chosen != nil && len(chosen.hiCh) >= cap(chosen.hiCh) && ch.ctrl != nil && !ch.ctrl.closed.Load() {
+		chosen = ch.ctrl
+	}
 	if chosen == nil && ch.ctrl != nil && !ch.ctrl.closed.Load() {
 		chosen = ch.ctrl
 	}

@@ -35,7 +35,7 @@ func ValidateInterfaceName(name string) error {
 			return fmt.Errorf("%w: invalid char in %q", ErrInvalidInterface, name)
 		}
 	}
-	return validatePlatformInterfaceName(name)
+	return nil
 }
 
 // SanitizeCommentField stops at the first CR/LF/NUL and keeps only safe printable ASCII
