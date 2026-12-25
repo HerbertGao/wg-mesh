@@ -889,6 +889,7 @@ func TestLinkRecoveryRegressions_DefectsAtoE(t *testing.T) {
 	nodeB.mu.Lock()
 	psA := nodeB.peers[nodeA.PublicKey()]
 	oldIdx := psA.directSession.sess.LocalIndex
+	psA.directPaths = nil
 	psA.directSession.remoteAddr = &net.UDPAddr{IP: net.ParseIP("198.51.100.1"), Port: 44444}
 	psA.controlEndpoint = "198.51.100.1:44444"
 	psA.wanEndpoint = "198.51.100.1:44444"
@@ -1422,7 +1423,9 @@ func TestSecurityHardening_AllAuditFixes(t *testing.T) {
 	})
 	addrA := fmt.Sprintf("127.0.0.1:%d", nodeA.ActualControlPort())
 
-	nodeB := startNode(t, ctx, Config{
+	nodeBCtx, cancelNodeB := context.WithCancel(ctx)
+	defer cancelNodeB()
+	nodeB := startNode(t, nodeBCtx, Config{
 		PSK:            psk,
 		Hostname:       "sec-b",
 		StateDir:       t.TempDir(),
@@ -1445,6 +1448,10 @@ func TestSecurityHardening_AllAuditFixes(t *testing.T) {
 		}
 		return false
 	})
+	// Stop nodeB after initial handshake so background MsgRegister/MsgPong packets cannot race
+	// the deterministic spoofed-raw-WG lastSeen invariance check below.
+	cancelNodeB()
+	time.Sleep(150 * time.Millisecond)
 
 	// --- P3 #11: Verify StateDir 0700 and Unix socket 0600 (POSIX filesystems) ---
 	if runtime.GOOS != "windows" {
