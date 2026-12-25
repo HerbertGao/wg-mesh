@@ -93,15 +93,13 @@ func installDarwinMeshRoute(iface string, localIP netip.Addr, prefixBits int) (o
 		return true, nil
 	}
 	msg := strings.TrimSpace(string(out))
-	if strings.Contains(strings.ToLower(msg), "file exists") {
-		existing, ok := darwinExactNetRoute(netAddr, maskStr)
-		if ok && existing == iface {
-			return true, nil
-		}
-		if ok {
-			return false, fmt.Errorf("mesh route %s/%d already exists via %s (conflicts with %s)", netAddr, prefixBits, existing, iface)
-		}
-		return false, fmt.Errorf("route add -net %s/%d -interface %s: %w (%s)", netAddr, prefixBits, iface, err, msg)
+	// route add failure text is localized; rely on exact route get instead of English "file exists".
+	existing, ok := darwinExactNetRoute(netAddr, maskStr)
+	if ok && existing == iface {
+		return true, nil
+	}
+	if ok {
+		return false, fmt.Errorf("mesh route %s/%d already exists via %s (conflicts with %s)", netAddr, prefixBits, existing, iface)
 	}
 	return false, fmt.Errorf("route add -net %s/%d -interface %s: %w (%s)", netAddr, prefixBits, iface, err, msg)
 }
