@@ -1445,7 +1445,11 @@ func TestSecurityHardening_AllAuditFixes(t *testing.T) {
 		return false
 	})
 
+<<<<<<< HEAD
 	// --- P3 #11: Verify StateDir 0700 and Unix socket 0600 (Unix only; Windows temp dirs ignore POSIX modes) ---
+=======
+	// --- P3 #11: Verify StateDir 0700 and Unix socket 0600 (POSIX filesystems) ---
+>>>>>>> origin/main
 	if runtime.GOOS != "windows" {
 		if stDir, err := os.Stat(dirA); err == nil {
 			if stDir.Mode().Perm() != 0o700 {
