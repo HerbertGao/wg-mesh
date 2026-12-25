@@ -1815,7 +1815,7 @@ func TestSecurityHardening_ReauditRound1Fixes(t *testing.T) {
 		EnableTracker: false,
 		DryRunWG:      true,
 		AllowRelay:    true,
-		LinkProbeIntv: 500 * time.Millisecond,
+		LinkProbeIntv: time.Hour, // lab inject races with probe/LAN refresh if probes run frequently
 	})
 	addrA := fmt.Sprintf("127.0.0.1:%d", nodeA.ActualControlPort())
 
@@ -1831,7 +1831,7 @@ func TestSecurityHardening_ReauditRound1Fixes(t *testing.T) {
 		BootstrapPeers: []string{addrA},
 		DryRunWG:       true,
 		AllowRelay:     true,
-		LinkProbeIntv:  500 * time.Millisecond,
+		LinkProbeIntv:  time.Hour,
 	})
 	waitUntil(t, 12*time.Second, "ra-a and ra-b complete PQ-1RTT handshake", func() bool {
 		aOK, bOK := false, false
@@ -2093,6 +2093,18 @@ func TestSecurityHardening_ReauditRound1Fixes(t *testing.T) {
 	}
 
 	// 3b. Phase 1 (pendingPQFull)
+	invalidateDirectHealthForLab := func() {
+		nodeA.mu.Lock()
+		if ps := nodeA.peers[nodeB.PublicKey()]; ps != nil {
+			ps.lastDirectPong = time.Now().Add(-time.Hour)
+			ps.directFailStreak = 1
+			ps.directLargeFailStreak = 0
+		}
+		nodeA.mu.Unlock()
+	}
+	// Non-LAN lab source: healthy LAN primary rejects installSessionWithModeOn for WAN-looking paths.
+	labSrcB := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 50), Port: int(nodeB.ActualControlPort())}
+
 	hsA, pqInit2, err := crypto.NewPQInitiatorHandshake(nodeA.pqID, cachedBOnA, nodeA.netKeys, 993001)
 	if err != nil {
 		t.Fatal(err)
@@ -2106,22 +2118,18 @@ func TestSecurityHardening_ReauditRound1Fixes(t *testing.T) {
 	macFull := crypto.ComputePQMAC1(nodeA.netKeys.MAC1Key, forgedPQResp2[:len(forgedPQResp2)-crypto.MAC1Size])
 	copy(forgedPQResp2[len(forgedPQResp2)-crypto.MAC1Size:], macFull[:])
 
+	invalidateDirectHealthForLab()
 	nodeA.mu.Lock()
-	if psB := nodeA.peers[nodeB.PublicKey()]; psB != nil && psB.directSession != nil && psB.directSession.remoteAddr != nil {
-		realSrcB = &net.UDPAddr{
-			IP:   append(net.IP(nil), psB.directSession.remoteAddr.IP...),
-			Port: psB.directSession.remoteAddr.Port,
-		}
-	}
 	nodeA.pendingPQFull[993001] = &pendingPQHandshake{
 		hs:         hsA,
-		remoteAddr: realSrcB,
+		remoteAddr: labSrcB,
 		targetPub:  nodeB.PublicKey(),
 		createdAt:  time.Now(),
 	}
 	nodeA.mu.Unlock()
 	// Forged response arrives first -> must NOT delete or corrupt pendingPQFull[993001]
-	nodeA.handleNoisePacket(realSrcB, crypto.Key{}, crypto.Key{}, forgedPQResp2)
+	invalidateDirectHealthForLab()
+	nodeA.handleNoisePacket(labSrcB, crypto.Key{}, crypto.Key{}, forgedPQResp2)
 	nodeA.mu.Lock()
 	_, fullStillPending := nodeA.pendingPQFull[993001]
 	nodeA.mu.Unlock()
@@ -2129,7 +2137,8 @@ func TestSecurityHardening_ReauditRound1Fixes(t *testing.T) {
 		t.Fatalf("P2 #3 regression: forged MAC1-valid PacketPQResp deleted pendingPQFull entry!")
 	}
 	// Real response arrives next -> must succeed and install session!
-	nodeA.handleNoisePacket(realSrcB, crypto.Key{}, crypto.Key{}, realPQResp2)
+	invalidateDirectHealthForLab()
+	nodeA.handleNoisePacket(labSrcB, crypto.Key{}, crypto.Key{}, realPQResp2)
 	nodeA.mu.Lock()
 	_, fullAfterReal := nodeA.pendingPQFull[993001]
 	_, hasSession := nodeA.sessionsByIdx[993001]
