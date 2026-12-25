@@ -428,6 +428,15 @@ type Engine struct {
 	pathMinSurvivalAge    time.Duration
 	unstablePathMaxRetain time.Duration
 
+	// Network-switch & roaming recovery state
+	localNetFingerprint     string
+	localNetFingerprintFn   func() string // optional test hook
+	lastNetworkSwitchAt     time.Time
+	lastNetworkSwitchEgress bool
+	allPeersOfflineSince    time.Time
+	tlsEndpointBackoff      map[string]time.Time
+	networkSwitches         atomic.Uint64
+
 	syncCh chan struct{}
 }
 
@@ -531,6 +540,7 @@ func NewEngine(cfg Config) (*Engine, error) {
 		pathMinProvenPkts:     defaultPathMinProvenPkts,
 		pathMinSurvivalAge:    defaultPathMinSurvivalAge,
 		unstablePathMaxRetain: defaultUnstablePathMaxRetain,
+		tlsEndpointBackoff:    make(map[string]time.Time),
 		syncCh:                make(chan struct{}, 1),
 	}
 
@@ -688,6 +698,11 @@ func (e *Engine) Run(ctx context.Context) error {
 	e.selfEndpoints[fmt.Sprintf("127.0.0.1:%d", actualPort)] = true
 	e.refreshSelfEndpointsLocked()
 	e.mu.Unlock()
+	if initFP := e.currentLocalNetFingerprint(); initFP != "" {
+		e.mu.Lock()
+		e.localNetFingerprint = initFP
+		e.mu.Unlock()
+	}
 	defer func() {
 		if c := e.udpConn.Swap(nil); c != nil {
 			_ = c.Close()
@@ -3024,12 +3039,15 @@ func (e *Engine) handleControlMsg(fromPub crypto.Key, fromPQID crypto.Key, src *
 }
 
 func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src *net.UDPAddr, tlsChanID string, viaRelay crypto.Key, msg *ControlMsg) {
-	// Accept ObservedAddress ONLY from a direct non-LAN peer and strictly validated via netip.ParseAddrPort!
-	// Track public egress IP PER observer peer (and remember coexisting egress IPs across peers for 10m)
-	// so routers with policy-based routing / split domestic-vs-overseas egress NEVER trigger false 30s WG
-	// ListenPort rotation loops! Only a genuinely new public IP reported by the SAME observer rotates WG port.
+	// Accept ObservedAddress ONLY from a direct non-LAN peer (over UDP or direct REALITY-PSK TLS)
+	// and strictly validated via netip.ParseAddrPort!
+	// Track public egress IP PER observer peer so routers with policy-based routing (where peer A
+	// sees ISP-1 and peer B sees ISP-2 simultaneously) NEVER trigger false rotations, while a real
+	// network switch (including Wi-Fi -> 5G -> Wi-Fi returning to a recently seen IP) ALWAYS triggers
+	// when the SAME observer reports a different egress IP!
 	publicIPChanged := false
-	if msg.ObservedAddress != "" && viaRelay.IsZero() && src != nil && !e.isPrivateLANIP(src.IP) {
+	directNonLAN := viaRelay.IsZero() && ((src != nil && !e.isPrivateLANIP(src.IP)) || tlsChanID != "")
+	if msg.ObservedAddress != "" && directNonLAN {
 		if cleanObs, ok := registry.ValidateEndpoint(msg.ObservedAddress); ok {
 			if ap, err := netip.ParseAddrPort(cleanObs); err == nil && (isPublicGlobalIPv4(ap.Addr()) || e.cfg.AllowPrivateDiscovery) {
 				newPubIP := ap.Addr().Unmap().String()
@@ -3052,13 +3070,6 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 					log.Printf("[nat] detected public egress IP change via peer=%s: %s -> %s (observed=%s)",
 						fromPub.Short(), prevByPeer.ep, newPubIP, cleanObs)
 					publicIPChanged = true
-					// Network egress changed (e.g. cellular <-> Wi-Fi): clear dial backoffs so LAN & direct peers redial immediately.
-					e.candidateFails = make(map[string]int)
-					for _, ps := range e.peers {
-						ps.directRecoveryFails = 0
-						ps.lastDirectAttempt = time.Time{}
-						ps.lastLANProbe = time.Time{}
-					}
 				}
 				e.observedPublicIPByPeer[fromPub] = observedWGEPEntry{ep: newPubIP, seenAt: nowObs}
 				e.recentObservedPubIPs[newPubIP] = nowObs
@@ -3067,7 +3078,7 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 		}
 	}
 	if publicIPChanged {
-		go e.maybeRotateWGListenPort("public-ip-changed")
+		go e.handleNetworkSwitch("public-ip-changed", true)
 	}
 
 	// Merge any reported occupied IPs (strictly validated within subnet, per-peer bounded) for smallest-free-IP discovery
@@ -4483,14 +4494,18 @@ func (e *Engine) maintenanceLoop(ctx context.Context) {
 	probeTicker := time.NewTicker(e.cfg.LinkProbeIntv)
 	gossipTicker := time.NewTicker(10 * time.Second)
 	cleanupTicker := time.NewTicker(30 * time.Second)
+	netWatchTicker := time.NewTicker(networkMonitorInterval)
 	defer probeTicker.Stop()
 	defer gossipTicker.Stop()
 	defer cleanupTicker.Stop()
+	defer netWatchTicker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-netWatchTicker.C:
+			e.checkLocalNetworkChange()
 		case <-probeTicker.C:
 			e.probeAndEvaluateLinks()
 		case <-gossipTicker.C:
@@ -4509,6 +4524,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 	if wgStats != nil {
 		e.wgStatsCache = wgStats
 	}
+	uplinkRecovered, offlineDur := e.trackUplinkOfflineStateLocked(now)
 	localPublicNow := !e.isLocalBehindNATLocked()
 	peerPubs := make([]crypto.Key, 0, len(e.peers))
 	for pk, ps := range e.peers {
@@ -4521,6 +4537,10 @@ func (e *Engine) probeAndEvaluateLinks() {
 		}
 	}
 	e.mu.Unlock()
+	if uplinkRecovered {
+		log.Printf("[roam] uplink recovered after %v total offline; clearing stale backoffs & stall timers", offlineDur.Round(time.Second))
+		go e.handleNetworkSwitch("uplink-recovered", false)
+	}
 
 	needSync := false
 
@@ -6520,6 +6540,16 @@ func (e *Engine) checkDirectWGStalledLocked(
 	hasRelay bool,
 	now time.Time,
 ) bool {
+	if !directCtrlHealthy && !hasRelay {
+		// Peer is completely unreachable (or local uplink is offline): never arm or age
+		// directEnteredAt/directLastProgressAt during an outage, otherwise the moment connectivity
+		// returns every peer immediately hits a false 2m native-WG backoff (idle=28m)!
+		ps.directEnteredAt = time.Time{}
+		ps.directLastProgressAt = time.Time{}
+		ps.directActiveTxSince = time.Time{}
+		ps.directLoopbackSince = time.Time{}
+		return false
+	}
 	if ps.directEnteredAt.IsZero() {
 		ps.directEnteredAt = now
 		ps.directLastProgressAt = now

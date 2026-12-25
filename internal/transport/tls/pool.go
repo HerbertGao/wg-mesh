@@ -581,6 +581,29 @@ func (m *Manager) CloseChannel(channelID string) {
 	}
 }
 
+// CloseAllOutbound closes all outbound TCP/TLS channels and removes them from the manager.
+// Used when the local host switches networks or changes public egress IP so dead half-open
+// TCP sockets from the old uplink are torn down immediately rather than waiting 12-30s for
+// TCP_USER_TIMEOUT before reconnecting on the new uplink.
+func (m *Manager) CloseAllOutbound() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	var toClose []*peerChannel
+	for id, ch := range m.channels {
+		if ch != nil && ch.outbound {
+			delete(m.channels, id)
+			toClose = append(toClose, ch)
+		}
+	}
+	m.mu.Unlock()
+	for _, ch := range toClose {
+		ch.closeAll()
+	}
+	return len(toClose)
+}
+
 // RemoteAddr returns the remote TCP address of channelID if known.
 func (m *Manager) RemoteAddr(channelID string) net.Addr {
 	if m == nil || channelID == "" {

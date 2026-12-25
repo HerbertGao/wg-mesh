@@ -399,6 +399,11 @@ func (e *Engine) dialTLSEndpoint(serverAddr, sni, source string) {
 			return
 		}
 	}
+	// Respect per-endpoint backoff for wrong-plane / connection-refused TLS endpoints.
+	if until, ok := e.tlsEndpointBackoff[norm]; ok && now.Before(until) {
+		e.mu.Unlock()
+		return
+	}
 	// Rate-limit TLS dials per endpoint.
 	tlsKey := "tls:" + norm
 	lastDial := e.candidates[tlsKey]
@@ -436,8 +441,17 @@ func (e *Engine) dialTLSEndpoint(serverAddr, sni, source string) {
 	outChID, err := m.EnsureOutbound(dialCtx, norm, sni)
 	if err != nil {
 		log.Printf("[tls] dial %s (sni=%s, src=%s) failed: %v", norm, sni, source, err)
+		errStr := err.Error()
+		if strings.Contains(errStr, "certificate binding verification failed") {
+			e.recordTLSEndpointBackoff(norm, tlsCertBindingBackoff, true)
+		} else if strings.Contains(errStr, "connection refused") {
+			e.recordTLSEndpointBackoff(norm, tlsConnRefusedBackoff, false)
+		}
 		return
 	}
+	e.mu.Lock()
+	delete(e.tlsEndpointBackoff, norm)
+	e.mu.Unlock()
 	if !matchedPub.IsZero() {
 		if cached, ok := e.pqStore.GetByWGPub(matchedPub); ok {
 			e.initiatePQHandshakeOn(cached, nil, outChID, crypto.Key{})
@@ -445,6 +459,43 @@ func (e *Engine) dialTLSEndpoint(serverAddr, sni, source string) {
 		}
 	}
 	e.initiatePQBootstrapOn(nil, outChID, crypto.Key{}, crypto.Key{})
+}
+
+func (e *Engine) recordTLSEndpointBackoff(norm string, dur time.Duration, pruneNonAuth bool) {
+	now := time.Now()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.tlsEndpointBackoff == nil {
+		e.tlsEndpointBackoff = make(map[string]time.Time)
+	}
+	e.tlsEndpointBackoff[norm] = now.Add(dur)
+	if !pruneNonAuth {
+		return
+	}
+	// If a remote endpoint failed REALITY certificate HMAC binding (e.g. different PSK plane),
+	// prune it from peers that haven't freshly authoritatively advertised it.
+	for _, ps := range e.peers {
+		if ps == nil || len(ps.tlsEndpoints) == 0 {
+			continue
+		}
+		if !ps.tlsEndpointsAuthAt.IsZero() && now.Sub(ps.tlsEndpointsAuthAt) <= tlsAuthHoldWindow {
+			continue
+		}
+		if ps.tlsEndpointSeen != nil {
+			delete(ps.tlsEndpointSeen, norm)
+		}
+		filtered := ps.tlsEndpoints[:0]
+		for _, ep := range ps.tlsEndpoints {
+			if ep != norm {
+				filtered = append(filtered, ep)
+			}
+		}
+		if len(filtered) == 0 {
+			ps.tlsEndpoints = nil
+		} else {
+			ps.tlsEndpoints = filtered
+		}
+	}
 }
 
 func (e *Engine) lookupCachedPQPeerByTLSChannel(tlsChanID string) *crypto.CachedPQPeer {

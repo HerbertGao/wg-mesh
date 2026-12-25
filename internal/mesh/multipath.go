@@ -675,6 +675,10 @@ func (e *Engine) dialRedundantTLSEndpoint(serverAddr, sni, source string) {
 	now := time.Now()
 
 	e.mu.Lock()
+	if until, ok := e.tlsEndpointBackoff[norm]; ok && now.Before(until) {
+		e.mu.Unlock()
+		return
+	}
 	redKey := "tls-red:" + norm
 	if last := e.candidates[redKey]; !last.IsZero() && now.Sub(last) < defaultRedundantDialInterval {
 		e.mu.Unlock()
