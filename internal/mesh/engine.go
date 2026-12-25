@@ -284,11 +284,14 @@ type peerState struct {
 	staleWGResyncStreak   int
 	directEnteredAt         time.Time
 	directLastProgressAt    time.Time
+	directActiveTxSince     time.Time
+	directLoopbackSince     time.Time
 	directInitRx            uint64
 	directInitTx            uint64
 	directInitHS            time.Time
 	dataPlaneEnteredAt      time.Time
 	dataPlaneLastProgressAt time.Time
+	dataPlaneActiveTxSince  time.Time
 	dataPlaneInitRx         uint64
 	dataPlaneInitTx         uint64
 	dataPlaneInitHS         time.Time
@@ -6008,6 +6011,7 @@ func (e *Engine) resetDataPlaneProgressLocked(ps *peerState, ws wg.PeerRuntimeSt
 	}
 	ps.dataPlaneEnteredAt = now
 	ps.dataPlaneLastProgressAt = now
+	ps.dataPlaneActiveTxSince = time.Time{}
 	if hasWGStats {
 		ps.dataPlaneInitRx = ws.RxBytes
 		ps.dataPlaneInitTx = ws.TxBytes
@@ -6022,8 +6026,8 @@ func (e *Engine) resetDataPlaneProgressLocked(ps *peerState, ws wg.PeerRuntimeSt
 // isDirectWGDataPlaneHealthyLocked reports whether the peer's kernel WireGuard data plane
 // is healthy enough to justify rejecting an incoming cross-transport (UDP <-> TLS) handshake.
 // Idle tunnels wait until >3m35s (above WG REJECT_AFTER_TIME=180s + keepalive) before being
-// declared stale, while active-traffic blackholes (TxBytes advancing with 0 Rx/HS progress for 45s)
-// allow immediate cross-transport convergence to break any UDP <-> TLS split-brain deadlock!
+// declared stale, while sustained active-traffic blackholes (TxBytes advancing >1536B with 0 Rx/HS
+// progress for >=45s) allow immediate cross-transport convergence to break any UDP <-> TLS split-brain!
 func (e *Engine) isDirectWGDataPlaneHealthyLocked(pk crypto.Key, ps *peerState, now time.Time) bool {
 	if e.cfg.DryRunWG || ps == nil || ps.ip == "" {
 		return true
@@ -6041,8 +6045,12 @@ func (e *Engine) isDirectWGDataPlaneHealthyLocked(pk crypto.Key, ps *peerState, 
 	if !ps.directLastProgressAt.IsZero() && now.Sub(ps.directLastProgressAt) < loopbackDataPlaneProgressIdle {
 		return true
 	}
-	// Active traffic blackhole: local WG is sending real payload bytes (TxBytes grew) yet Rx/HS are stuck for >=45s.
-	activeTxStall := ps.dataPlaneInitTx > 0 && ws.TxBytes > ps.dataPlaneInitTx+activeTxStallThresholdBytes
+	// Active traffic blackhole: local WG is sending sustained real payload bytes (>1536B for >=45s)
+	// yet Rx/HS are stuck. Pure WG keepalive+rekey overhead (~276-308B) stays well below this threshold.
+	activeTxStall := ps.dataPlaneInitTx > 0 &&
+		ws.TxBytes > ps.dataPlaneInitTx+activeTxStallThresholdBytes &&
+		!ps.dataPlaneActiveTxSince.IsZero() &&
+		now.Sub(ps.dataPlaneActiveTxSince) >= activeTxStallConfirmDuration
 	if activeTxStall {
 		return false
 	}
@@ -6054,10 +6062,10 @@ func (e *Engine) isDirectWGDataPlaneHealthyLocked(pk crypto.Key, ps *peerState, 
 
 // checkLoopbackDataPlaneStalledLocked monitors kernel WireGuard data-plane progress (RxBytes growth
 // or fresh handshake) while operating in loopback-proxied direct-tls or direct-nat mode.
-// Distinguishes genuine blackholes from healthy idle tunnels (where 0-byte PersistentKeepalive does
-// not increment RxBytes/TxBytes and WireGuard naturally rekeys around REJECT_AFTER_TIME=180s):
-//   - Active traffic (TxBytes advancing >256B with 0 RxBytes/HS progress for >=45s) -> stalled in 45s!
-//   - Idle tunnel (no TxBytes growth) -> stalled only when handshake exceeds 215s (3m35s) or never existed.
+// Distinguishes genuine blackholes from healthy idle tunnels (where 32B PersistentKeepalive frames
+// plus 148B REKEY_AFTER_TIME=120s handshake initiations add ~276-308B to TxBytes):
+//   - Active traffic (TxBytes advancing >1536B sustained for >=45s with 0 RxBytes/HS progress) -> stalled!
+//   - Idle tunnel (no real user traffic) -> stalled only when handshake exceeds 215s (3m35s) or never existed.
 func (e *Engine) checkLoopbackDataPlaneStalledLocked(
 	pk crypto.Key,
 	ps *peerState,
@@ -6082,6 +6090,14 @@ func (e *Engine) checkLoopbackDataPlaneStalledLocked(
 		ps.dataPlaneInitTx = ws.TxBytes
 		ps.dataPlaneInitHS = ws.LatestHandshake
 		ps.dataPlaneLastProgressAt = now
+		ps.dataPlaneActiveTxSince = time.Time{}
+	}
+	if ws.TxBytes > ps.dataPlaneInitTx+activeTxStallThresholdBytes {
+		if ps.dataPlaneActiveTxSince.IsZero() {
+			ps.dataPlaneActiveTxSince = now
+		}
+	} else {
+		ps.dataPlaneActiveTxSince = time.Time{}
 	}
 	if now.Sub(ps.dataPlaneEnteredAt) < loopbackDataPlaneGrace {
 		return false
@@ -6090,7 +6106,7 @@ func (e *Engine) checkLoopbackDataPlaneStalledLocked(
 	if recentProgress {
 		return false
 	}
-	activeTxStall := ws.TxBytes > ps.dataPlaneInitTx+activeTxStallThresholdBytes
+	activeTxStall := !ps.dataPlaneActiveTxSince.IsZero() && now.Sub(ps.dataPlaneActiveTxSince) >= activeTxStallConfirmDuration
 	recentHS := !ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < loopbackDataPlaneStaleHS
 	if recentHS && !activeTxStall {
 		return false
@@ -6104,9 +6120,10 @@ func (e *Engine) checkLoopbackDataPlaneStalledLocked(
 
 // checkDirectWGStalledLocked monitors whether a peer in native "direct" mode is actually making
 // WireGuard data-plane progress (RxBytes growth or fresh handshake on a non-loopback endpoint).
-// Uses 215s (3m35s) for idle tunnels so WireGuard's natural 180s REJECT_AFTER_TIME idle rekey is
-// never falsely treated as a stall, while active-traffic blackholes (TxBytes advancing with 0 Rx/HS
-// progress) or loopback-stuck endpoints still fail over promptly.
+// Uses 215s (3m35s) for idle tunnels so WireGuard's natural 120s-180s keepalive/rekey overhead
+// (~276-308B) is never falsely treated as a stall, requires >1536B sustained TxBytes growth for 45s
+// before declaring an active-traffic blackhole, and applies a 30s grace window if kernel WG
+// transiently roams to a local loopback proxy endpoint.
 func (e *Engine) checkDirectWGStalledLocked(
 	pk crypto.Key,
 	ps *peerState,
@@ -6120,6 +6137,8 @@ func (e *Engine) checkDirectWGStalledLocked(
 	if ps.directEnteredAt.IsZero() {
 		ps.directEnteredAt = now
 		ps.directLastProgressAt = now
+		ps.directActiveTxSince = time.Time{}
+		ps.directLoopbackSince = time.Time{}
 		if hasWGStats {
 			ps.directInitRx = ws.RxBytes
 			ps.directInitTx = ws.TxBytes
@@ -6131,7 +6150,16 @@ func (e *Engine) checkDirectWGStalledLocked(
 		ps.directLastProgressAt = ps.directEnteredAt
 	}
 	// Native direct WG only counts as alive if kernel WG's actual endpoint is NOT our local loopback proxy!
+	// However, a stray packet arriving over loopback can momentarily roam ws.Endpoint to 127.0.0.1:xxxx;
+	// grant a 30s grace window before declaring native direct stalled so transient roams don't kill at idle=8s.
 	nativeEP := hasWGStats && ws.Endpoint != "" && !isLoopbackEndpoint(ws.Endpoint)
+	if nativeEP {
+		ps.directLoopbackSince = time.Time{}
+	} else if hasWGStats && isLoopbackEndpoint(ws.Endpoint) {
+		if ps.directLoopbackSince.IsZero() {
+			ps.directLoopbackSince = now
+		}
+	}
 	rxAdvanced := nativeEP && ws.RxBytes > ps.directInitRx
 	hsAdvanced := nativeEP && !ws.LatestHandshake.IsZero() && ws.LatestHandshake.After(ps.directInitHS)
 	if rxAdvanced || hsAdvanced {
@@ -6139,12 +6167,23 @@ func (e *Engine) checkDirectWGStalledLocked(
 		ps.directInitTx = ws.TxBytes
 		ps.directInitHS = ws.LatestHandshake
 		ps.directLastProgressAt = now
+		ps.directActiveTxSince = time.Time{}
+	}
+	if nativeEP && ws.TxBytes > ps.directInitTx+activeTxStallThresholdBytes {
+		if ps.directActiveTxSince.IsZero() {
+			ps.directActiveTxSince = now
+		}
+	} else {
+		ps.directActiveTxSince = time.Time{}
 	}
 	if now.Sub(ps.directEnteredAt) < 60*time.Second {
 		return false
 	}
+	if !nativeEP && !ps.directLoopbackSince.IsZero() && now.Sub(ps.directLoopbackSince) < directLoopbackGrace && now.Sub(ps.directLastProgressAt) < 75*time.Second {
+		return false
+	}
 	recentProgress := nativeEP && now.Sub(ps.directLastProgressAt) < 75*time.Second
-	activeTxStall := nativeEP && ws.TxBytes > ps.directInitTx+activeTxStallThresholdBytes
+	activeTxStall := nativeEP && !ps.directActiveTxSince.IsZero() && now.Sub(ps.directActiveTxSince) >= activeTxStallConfirmDuration
 	recentNativeHS := nativeEP && !ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < nativeDirectWGStaleHS
 	wgAlive := nativeEP && (recentProgress || (recentNativeHS && !activeTxStall))
 	if !wgAlive && (directCtrlHealthy || hasRelay) {
@@ -6154,6 +6193,8 @@ func (e *Engine) checkDirectWGStalledLocked(
 		ps.directWGFailedUntil = now.Add(backoff)
 		ps.directEnteredAt = time.Time{}
 		ps.directLastProgressAt = time.Time{}
+		ps.directActiveTxSince = time.Time{}
+		ps.directLoopbackSince = time.Time{}
 		log.Printf("[link] peer=%s (%s) native direct WG UDP stalled (wg_ep=%s, last_hs=%v, idle=%v); backing off native WG for %v",
 			pk.Short(), ps.ip, ws.Endpoint, ws.LatestHandshake.Format(time.RFC3339), idleDur, backoff)
 		return true

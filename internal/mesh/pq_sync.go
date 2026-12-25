@@ -209,7 +209,7 @@ func (e *Engine) activePKTransferCountLocked() int {
 func (e *Engine) watchPKReceive(bootIdx uint32, wantPQID crypto.Key, as *activeSession) {
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
-	deadline := time.Now().Add(8 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		<-ticker.C
 		if e.pqStore.HasPQID(wantPQID) {
@@ -304,7 +304,11 @@ func (e *Engine) runPKSender(bootIdx uint32, as *activeSession, ackCh chan pqAck
 			frame := encodePQPubKeyChunk(e.pqID.PQKeyID, idx, pkBytes)
 			e.sendOnSession(as, frame)
 			if (n+1)%16 == 0 {
-				time.Sleep(2 * time.Millisecond)
+				if as.tlsChannelID != "" {
+					time.Sleep(4 * time.Millisecond)
+				} else {
+					time.Sleep(2 * time.Millisecond)
+				}
 			}
 		}
 	}

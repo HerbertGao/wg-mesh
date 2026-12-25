@@ -28,14 +28,17 @@ const (
 	flatRelayedRetryInterval      = 15 * time.Second
 	flatDirectRecoveryInterval    = 20 * time.Second
 	loopbackDataPlaneGrace        = 45 * time.Second
-	// WireGuard idle tunnels (PersistentKeepalive=25s sends 0-byte frames that do NOT increment RxBytes/TxBytes)
-	// naturally wait until REJECT_AFTER_TIME (180s) before re-handshaking (often 180s-205s).
-	// Use 215s (3m35s) for idle tunnels so healthy idle peers are never falsely killed, while active-traffic
-	// blackholes (TxBytes advancing with 0 RxBytes/handshake progress) are still caught in 45s!
+	// WireGuard idle tunnels send 32B PersistentKeepalive frames every 25s plus 148B handshake initiations
+	// at REKEY_AFTER_TIME (120s), totaling ~276-308B of pure protocol overhead over ~2 minutes (which DOES
+	// increment Linux kernel TxBytes!). Use 215s (3m35s) for idle tunnels so healthy idle peers are never
+	// falsely killed, and require >1536B TxBytes growth sustained for 45s with 0 Rx/HS progress before
+	// declaring an active-traffic blackhole.
 	loopbackDataPlaneStaleHS      = 215 * time.Second
 	nativeDirectWGStaleHS         = 215 * time.Second
 	loopbackDataPlaneProgressIdle = 45 * time.Second
-	activeTxStallThresholdBytes   = 256
+	activeTxStallThresholdBytes   = 1536
+	activeTxStallConfirmDuration  = 45 * time.Second
+	directLoopbackGrace           = 30 * time.Second
 	relayOfflineDropGrace         = 45 * time.Second
 )
 

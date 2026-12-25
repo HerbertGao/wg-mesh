@@ -131,6 +131,32 @@ func (e *Engine) healthyDirectUDPPeerCountLocked(now time.Time) int {
 	return cnt
 }
 
+// healthyDirectPublicWANUDPPeerCountLocked counts peers with a healthy direct UDP control session
+// over a global public WAN IP (excluding LAN/private peers and same-site peers sharing our own public IP).
+// When >= 1 public WAN UDP peer (e.g. a domestic relay) is healthy on the active UDP socket, our local
+// NAT egress mapping is provably alive — degraded overseas WAN peers reflect remote/cross-border UDP QoS
+// rather than a local NAT conntrack blackhole, so global UDP socket & WG ListenPort rotation MUST NOT fire.
+func (e *Engine) healthyDirectPublicWANUDPPeerCountLocked(now time.Time) int {
+	cnt := 0
+	for _, ps := range e.peers {
+		if ps == nil || ps.directSession == nil || ps.directSession.tlsChannelID != "" || ps.directSession.remoteAddr == nil {
+			continue
+		}
+		if now.Sub(ps.lastDirectPong) >= 20*time.Second || ps.directFailStreak >= 4 {
+			continue
+		}
+		ep := ps.directSession.remoteAddr.String()
+		if !e.isPublicWANEndpoint(ep) {
+			continue
+		}
+		if e.observedEndpoint != "" && samePublicIP(e.observedEndpoint, ep) {
+			continue
+		}
+		cnt++
+	}
+	return cnt
+}
+
 // collectPartialBlackholeTargetsLocked returns up to 3 currently unreachable (non-healthy-direct)
 // active peers' control/LAN endpoints that may be stuck behind stale per-flow NAT [ASSURED]
 // conntrack entries even while 1-2 other peers still have working UDP/TLS sessions.
@@ -260,11 +286,16 @@ func (e *Engine) maybeTriggerNATBlackholeCheck() {
 		return
 	}
 	healthyUDP := e.healthyDirectUDPPeerCountLocked(now)
+	healthyPublicWANUDP := e.healthyDirectPublicWANUDPPeerCountLocked(now)
 	partialMode := false
 	var targets []string
 	if healthyUDP == 0 {
 		targets = e.collectCanaryTargetsLocked()
-	} else {
+	} else if healthyPublicWANUDP == 0 {
+		// LAN/same-site UDP peers are alive, but ZERO public WAN UDP peers are healthy (classic stale
+		// router NAT conntrack after WAN PPPoE/egress IP drift). Probe degraded public WAN targets.
+		// Conversely, if >= 1 public WAN UDP peer IS healthy, our NAT egress works and any degraded
+		// overseas peers are suffering cross-border UDP loss — never rotate global ports & wreck LAN!
 		var degradedCount int
 		targets, degradedCount = e.collectPartialBlackholeTargetsLocked(now)
 		if degradedCount >= 2 && len(targets) > 0 {
@@ -440,8 +471,20 @@ func (e *Engine) runNATBlackholeCanaryWithMode(ctx context.Context, targets []st
 	}
 
 	// Simultaneous A/B fire: Probe A on existing socket, Probe B on canary socket.
+	// In partialMode, send a quick second Probe A 150ms later so random single-packet WAN loss
+	// cannot cause a false positive promotion over a healthy UDP socket.
 	for _, ua := range resolved {
 		e.initiateHandshake(ua, crypto.Key{})
+	}
+	if partialMode {
+		time.AfterFunc(150*time.Millisecond, func() {
+			if ctx.Err() != nil {
+				return
+			}
+			for _, ua := range resolved {
+				e.initiateHandshake(ua, crypto.Key{})
+			}
+		})
 	}
 	for _, pe := range probes {
 		_, _ = canaryConn.WriteToUDP(pe.msg1, pe.addr)
@@ -589,7 +632,11 @@ func (e *Engine) runNATBlackholeCanaryWithMode(ctx context.Context, targets []st
 		return false
 	}
 
-	graceEnd := time.Now().Add(250 * time.Millisecond)
+	graceDur := 250 * time.Millisecond
+	if partialMode {
+		graceDur = 400 * time.Millisecond
+	}
+	graceEnd := time.Now().Add(graceDur)
 	for time.Now().Before(graceEnd) {
 		if ctx.Err() != nil {
 			return

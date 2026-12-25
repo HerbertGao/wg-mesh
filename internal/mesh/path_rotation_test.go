@@ -547,33 +547,64 @@ func TestAllRelayPrevention_NATCanaryTLS_IdleWG_OfflineExit_RTTReset_OfflineTLSE
 		}
 	}
 
-	// 2. Idle direct-nat tunnel at 2m55s (175s < 215s, no TxBytes growth) must NOT be declared stalled.
+	// 2. Idle direct-nat tunnel at 2m4s with 308B keepalive+rekey overhead (and at 2m55s < 215s)
+	// must NOT be declared stalled.
 	idleStats := wg.PeerRuntimeStats{
 		PublicKey:       tlsPeer.Base64(),
 		Endpoint:        "127.0.0.1:45001",
-		LatestHandshake: now.Add(-175 * time.Second),
+		LatestHandshake: now.Add(-124 * time.Second),
 		RxBytes:         5000,
-		TxBytes:         5000,
+		TxBytes:         5308, // +308B: 5x32B keepalive + 148B REKEY_AFTER_TIME=120s initiation
 	}
 	psTLS.linkMode = "direct-nat"
-	psTLS.dataPlaneEnteredAt = now.Add(-90 * time.Second)
-	psTLS.dataPlaneLastProgressAt = now.Add(-90 * time.Second)
+	psTLS.dataPlaneEnteredAt = now.Add(-124 * time.Second)
+	psTLS.dataPlaneLastProgressAt = now.Add(-124 * time.Second)
+	psTLS.dataPlaneActiveTxSince = time.Time{}
 	psTLS.dataPlaneInitRx = 5000
 	psTLS.dataPlaneInitTx = 5000
 	psTLS.dataPlaneInitHS = idleStats.LatestHandshake
 	if eng.checkLoopbackDataPlaneStalledLocked(tlsPeer, psTLS, idleStats, true, now) {
 		eng.mu.Unlock()
+		t.Fatal("healthy idle tunnel at 2m4s with 308B keepalive+rekey overhead must NOT be falsely marked stalled")
+	}
+	idleStats175 := idleStats
+	idleStats175.LatestHandshake = now.Add(-175 * time.Second)
+	psTLS.dataPlaneInitHS = idleStats175.LatestHandshake
+	if eng.checkLoopbackDataPlaneStalledLocked(tlsPeer, psTLS, idleStats175, true, now) {
+		eng.mu.Unlock()
 		t.Fatal("healthy idle tunnel at 175s (below 180s WG REJECT_AFTER_TIME) must NOT be falsely marked stalled")
 	}
 
-	// Active-traffic blackhole (TxBytes grew by 1024B with 0 Rx/HS progress for 90s) MUST be caught even at HS=60s!
+	// Active-traffic blackhole (TxBytes grew by +2048B > 1536B and stayed stuck for >=45s) MUST be caught even at HS=110s!
 	activeBlackhole := idleStats
 	activeBlackhole.LatestHandshake = now.Add(-60 * time.Second)
-	activeBlackhole.TxBytes = 6024
+	activeBlackhole.TxBytes = 7048
 	psTLS.dataPlaneInitHS = activeBlackhole.LatestHandshake
-	if !eng.checkLoopbackDataPlaneStalledLocked(tlsPeer, psTLS, activeBlackhole, true, now) {
+	// First tick arms dataPlaneActiveTxSince; must NOT kill instantaneously in 4s.
+	if eng.checkLoopbackDataPlaneStalledLocked(tlsPeer, psTLS, activeBlackhole, true, now) {
 		eng.mu.Unlock()
-		t.Fatal("expected active-TX blackhole (TxBytes +1024B, 0 Rx/HS for 90s) to be detected promptly")
+		t.Fatal("must wait activeTxStallConfirmDuration (45s) after crossing 1536B before declaring active loopback stall")
+	}
+	if !eng.checkLoopbackDataPlaneStalledLocked(tlsPeer, psTLS, activeBlackhole, true, now.Add(46*time.Second)) {
+		eng.mu.Unlock()
+		t.Fatal("expected sustained active-TX blackhole (TxBytes +2048B, 0 Rx/HS for 46s) to be detected promptly")
+	}
+
+	// 2b. healthyDirectPublicWANUDPPeerCountLocked: healthy LAN peer does NOT count as public WAN,
+	// whereas healthy public WAN UDP peer (e.g. domestic ali) DOES count and suppresses false partial NAT rebinds!
+	lanPeer := makeTestKey(109)
+	psLAN := eng.getOrCreatePeerLocked(lanPeer)
+	psLAN.ip = "192.168.37.2"
+	psLAN.directSession = &activeSession{
+		sess:       &crypto.TransportSession{RemotePub: lanPeer, LocalIndex: 109},
+		remoteAddr: &net.UDPAddr{IP: net.IPv4(192, 168, 1, 10), Port: 51831},
+		isDirect:   true,
+		lastUsed:   now,
+	}
+	psLAN.lastDirectPong = now
+	if got := eng.healthyDirectPublicWANUDPPeerCountLocked(now); got != 0 {
+		eng.mu.Unlock()
+		t.Fatalf("LAN peer must not count as public WAN UDP peer, got %d", got)
 	}
 
 	// 3. Stale (>90s) relayedSession for a 1-hour-offline peer must NOT be resurrected by Fallback 2.
@@ -587,6 +618,10 @@ func TestAllRelayPrevention_NATCanaryTLS_IdleWG_OfflineExit_RTTReset_OfflineTLSE
 	}
 	psHR.lastDirectPong = now
 	psHR.directRTTMs = 30
+	if got := eng.healthyDirectPublicWANUDPPeerCountLocked(now); got != 1 {
+		eng.mu.Unlock()
+		t.Fatalf("expected healthy public WAN UDP peer (ali) to be counted (1), got %d", got)
+	}
 
 	psOff := eng.getOrCreatePeerLocked(offlinePeer)
 	psOff.ip = "192.168.37.25"

@@ -24,7 +24,7 @@ const (
 	framePoolBindLen      = 1 + 8 + 1 + 1
 
 	DefaultDataLanes      = 2
-	ctrlQueueCap          = 64
+	ctrlQueueCap          = 320
 	dataHiQueueCap        = 64
 	dataLoQueueCap        = 128
 	dataMaxQueueAge       = 450 * time.Millisecond
