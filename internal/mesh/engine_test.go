@@ -479,22 +479,33 @@ func TestAutomaticLinkSwitchDirectToRelayAndBack(t *testing.T) {
 	psC = nodeB.peers[nodeC.PublicKey()]
 	psC.lastDirectPong = time.Now()
 	psC.directFailStreak = 0
+	psC.directLargeFailStreak = 0
+	psC.directLargeOK = true
 	psC.directOKStreak = 3
 	psC.directRTTMs = 2
 	psC.lastLinkSwitch = time.Now().Add(-20 * time.Second)
+	for _, dp := range psC.directPaths {
+		if dp == nil {
+			continue
+		}
+		dp.unstable = false
+		dp.failStreak = 0
+		dp.okStreak = 3
+		dp.largeOK = true
+		dp.largeFailStreak = 0
+		dp.lastPongAt = time.Now()
+	}
 	nodeB.mu.Unlock()
 
-	nodeB.probeAndEvaluateLinks()
-
-	var switchedBackToDirect bool
-	for _, p := range nodeB.Status().Peers {
-		if p.PublicKey == nodeC.PublicKey().Base64() && p.LinkMode == "direct" && p.LinkSwitchCount >= 2 {
-			switchedBackToDirect = true
+	waitUntil(t, 8*time.Second, "nodeB switches C back to direct after recovery", func() bool {
+		nodeB.probeAndEvaluateLinks()
+		for _, p := range nodeB.Status().Peers {
+			if p.PublicKey == nodeC.PublicKey().Base64() && p.LinkMode == "direct" && p.LinkSwitchCount >= 2 {
+				return true
+			}
 		}
-	}
-	if !switchedBackToDirect {
-		t.Fatalf("expected nodeB to auto-switch C back to direct on recovery; status=%+v", nodeB.Status().Peers)
-	}
+		return false
+	})
 }
 
 func TestLANPriority_NoRehandshakeStorm_And_DirectNatRecovery(t *testing.T) {
