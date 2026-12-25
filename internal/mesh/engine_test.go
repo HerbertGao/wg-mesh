@@ -1417,7 +1417,8 @@ func TestSecurityHardening_AllAuditFixes(t *testing.T) {
 		EnableTracker: false,
 		DryRunWG:      true,
 		AllowRelay:    true,
-		LinkProbeIntv: 500 * time.Millisecond,
+		// Long interval so P1 #3 spoof checks are not racy with link probes (notably on Windows CI).
+		LinkProbeIntv: time.Hour,
 	})
 	addrA := fmt.Sprintf("127.0.0.1:%d", nodeA.ActualControlPort())
 
@@ -1433,7 +1434,7 @@ func TestSecurityHardening_AllAuditFixes(t *testing.T) {
 		BootstrapPeers: []string{addrA},
 		DryRunWG:       true,
 		AllowRelay:     true,
-		LinkProbeIntv:  500 * time.Millisecond,
+		LinkProbeIntv:  time.Hour,
 	})
 
 	waitUntil(t, 10*time.Second, "sec-a and sec-b complete PQ-1RTT handshake", func() bool {
