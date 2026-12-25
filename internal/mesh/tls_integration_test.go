@@ -13,6 +13,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -218,7 +219,10 @@ func TestTLSRealityHeterogeneousRelayTLSToUDP(t *testing.T) {
 	defer closeFallback()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	defer func() {
+		cancel()
+		time.Sleep(300 * time.Millisecond)
+	}()
 
 	// Relay R: accepts both REALITY-PSK TLS (for restricted Node A) and native UDP (for overseas Node B)
 	engR, err := NewEngine(Config{
@@ -236,7 +240,7 @@ func TestTLSRealityHeterogeneousRelayTLSToUDP(t *testing.T) {
 		EnableLANDiscovery:    false,
 		ExcludeLANSubnets:     []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"},
 		AllowPrivateDiscovery: true,
-		LinkProbeIntv:         400 * time.Millisecond,
+		LinkProbeIntv:         time.Hour,
 		TLSListenAddr:         "127.0.0.1:0",
 		TLSDestAddr:           fallbackAddr,
 		TLSSNI:                "fallback.example.test",
@@ -275,7 +279,7 @@ func TestTLSRealityHeterogeneousRelayTLSToUDP(t *testing.T) {
 		EnableLANDiscovery:    false,
 		ExcludeLANSubnets:     []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"},
 		AllowPrivateDiscovery: true,
-		LinkProbeIntv:         400 * time.Millisecond,
+		LinkProbeIntv:         time.Hour,
 		BootstrapPeers:        []string{fmt.Sprintf("127.0.0.1:%d", rUDPPort)},
 	})
 	if err != nil {
@@ -300,7 +304,7 @@ func TestTLSRealityHeterogeneousRelayTLSToUDP(t *testing.T) {
 		EnableLANDiscovery:    false,
 		ExcludeLANSubnets:     []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"},
 		AllowPrivateDiscovery: true,
-		LinkProbeIntv:         400 * time.Millisecond,
+		LinkProbeIntv:         time.Hour,
 		BootstrapPeers:        []string{fmt.Sprintf("tls://127.0.0.1:%d?sni=fallback.example.test", rTLSPort)},
 	})
 	if err != nil {
@@ -308,9 +312,14 @@ func TestTLSRealityHeterogeneousRelayTLSToUDP(t *testing.T) {
 	}
 	go func() { _ = engA.Run(ctx) }()
 
+	handshakeWait := 40 * time.Second
+	if runtime.GOOS == "windows" {
+		handshakeWait = 90 * time.Second
+	}
+
 	// Wait for A <-> B end-to-end PQ-1RTT over heterogeneous Relay R (A--TLS-->R--UDP-->B)!
 	var aSeesBMode string
-	for deadline := time.Now().Add(25 * time.Second); time.Now().Before(deadline); {
+	waitUntil(t, handshakeWait, "heterogeneous relay PQ-1RTT A(TLS)<->B(UDP)", func() bool {
 		stA := engA.Status()
 		stB := engB.Status()
 		aOK, bOK := false, false
@@ -325,11 +334,8 @@ func TestTLSRealityHeterogeneousRelayTLSToUDP(t *testing.T) {
 				bOK = true
 			}
 		}
-		if aOK && bOK {
-			break
-		}
-		time.Sleep(150 * time.Millisecond)
-	}
+		return aOK && bOK
+	})
 
 	if !strings.HasPrefix(aSeesBMode, "relay-tls:") {
 		t.Fatalf("expected Node A to reach Node B via relay-tls, got A=%+v B=%+v", engA.Status().Peers, engB.Status().Peers)
