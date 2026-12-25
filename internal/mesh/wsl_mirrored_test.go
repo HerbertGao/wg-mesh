@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/vincent-163/wg-mesh/internal/crypto"
+	"github.com/vincent-163/wg-mesh/internal/wg"
 )
 
 func TestIsLoopbackEndpoint(t *testing.T) {
@@ -165,7 +166,7 @@ func TestWSL2MirroredDirectNATAndLoopbackProxy(t *testing.T) {
 	engA, err := NewEngine(Config{
 		PSK:                      psk,
 		Subnet:                   "192.168.88.0/24",
-		Interface:                "wg-wsl-a",
+		Interface:                wg.SanitizeTestInterfaceName("wg-wsl-a"),
 		StateDir:                 dirA,
 		Hostname:                 "wsl2-mirrored-node",
 		ControlPort:              0,
@@ -198,7 +199,7 @@ func TestWSL2MirroredDirectNATAndLoopbackProxy(t *testing.T) {
 	engB, err := NewEngine(Config{
 		PSK:                   psk,
 		Subnet:                "192.168.88.0/24",
-		Interface:             "wg-peer-b",
+		Interface:             wg.SanitizeTestInterfaceName("wg-peer-b"),
 		StateDir:              dirB,
 		Hostname:              "lan-peer-node",
 		ControlPort:           0,

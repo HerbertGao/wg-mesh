@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -21,13 +20,6 @@ import (
 	tlstransport "github.com/vincent-163/wg-mesh/internal/transport/tls"
 	"github.com/vincent-163/wg-mesh/internal/wg"
 )
-
-func defaultWireGuardIface() string {
-	if runtime.GOOS == "darwin" {
-		return "utun"
-	}
-	return "wg-mesh0"
-}
 
 func main() {
 	if len(os.Args) < 2 {
@@ -150,7 +142,7 @@ func cmdRun(args []string) {
 	pskStr := fs.String("psk", "", "Master PSK (base64 or hex; or set WG_MESH_PSK)")
 	pskFile := fs.String("psk-file", "", "Path to file containing master PSK (e.g. /etc/wg-mesh/psk.key)")
 	subnet := fs.String("subnet", "192.168.38.0/24", "Mesh IPv4 CIDR subnet")
-	iface := fs.String("iface", defaultWireGuardIface(), "WireGuard network interface name")
+	iface := fs.String("iface", wg.DefaultInterfaceName(), "WireGuard network interface name")
 	stateDir := fs.String("state-dir", defaultCLIStateDir(), "State directory for wireguard.conf, ip-registry.json, socket")
 	logFile := fs.String("log-file", "", "Optional log file path (useful when running as a Windows Service)")
 	hostname := fs.String("hostname", "", "Node hostname (default: system hostname)")

@@ -143,8 +143,9 @@ type Manager struct {
 	dryRun        bool
 	ifaceCreated  bool
 	syncedOnce    bool
-	lastAppliedIP netip.Addr
-	lastDiskConf  string
+	lastAppliedIP   netip.Addr
+	meshRoutePrefix netip.Prefix // set when OS mesh subnet route is installed (macOS)
+	lastDiskConf    string
 	lastLiveConf  string
 	appliedPeers  map[string]PeerSpec
 	execWG        func(args []string, stdin string) ([]byte, error)

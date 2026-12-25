@@ -106,7 +106,7 @@ func (c *Config) applyDefaults() {
 		c.Subnet = "192.168.38.0/24"
 	}
 	if c.Interface == "" {
-		c.Interface = "wg-mesh0"
+		c.Interface = wg.DefaultInterfaceName()
 	}
 	if c.StateDir == "" {
 		c.StateDir = defaultStateDir()
@@ -5679,7 +5679,7 @@ func (e *Engine) Status() StatusSnapshot {
 
 	snap := StatusSnapshot{
 		Hostname:           e.cfg.Hostname,
-		Interface:          e.cfg.Interface,
+		Interface:          e.wgMgr.InterfaceName(),
 		Subnet:             e.cfg.Subnet,
 		LocalIP:            localIPStr,
 		PublicKey:          localPubB64,

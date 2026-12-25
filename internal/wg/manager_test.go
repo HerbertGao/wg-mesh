@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -11,7 +12,12 @@ import (
 )
 
 func TestValidateInterfaceName(t *testing.T) {
-	valid := []string{"wg-mesh0", "wg0", "mesh_1.2"}
+	valid := []string{"wg0", "mesh_1.2"}
+	if runtime.GOOS == "darwin" {
+		valid = append(valid, "utun", "utun3")
+	} else {
+		valid = append(valid, "wg-mesh0")
+	}
 	for _, name := range valid {
 		if err := ValidateInterfaceName(name); err != nil {
 			t.Fatalf("expected %q to be valid interface name, got %v", name, err)
@@ -33,7 +39,7 @@ func TestConfigInjectionProtectionAndEphemeralPSKNotPersisted(t *testing.T) {
 	_, validPeerPub, _ := crypto.GenerateKeyPair()
 	_, evilPeerPub, _ := crypto.GenerateKeyPair()
 
-	mgr, err := NewManager("wg-mesh0", confPath, 51820, 24, staticPSK, true)
+	mgr, err := NewManager(DefaultInterfaceName(), confPath, 51820, 24, staticPSK, true)
 	if err != nil {
 		t.Fatal(err)
 	}

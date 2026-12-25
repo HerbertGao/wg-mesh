@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"sort"
@@ -50,6 +51,39 @@ func configureDarwinInterfaceIP(iface, ipStr string, prefixBits, mtu int) error 
 	return nil
 }
 
+func configureDarwinMeshRoute(iface string, localIP netip.Addr, prefixBits int) error {
+	if !localIP.IsValid() {
+		return nil
+	}
+	pfx := netip.PrefixFrom(localIP, prefixBits).Masked()
+	if !pfx.IsValid() || !pfx.Addr().Is4() {
+		return nil
+	}
+	netAddr := pfx.Addr().String()
+	maskStr := prefixBitsToNetmask(prefixBits)
+	out, err := exec.Command("route", "-n", "add", "-net", netAddr, "-netmask", maskStr, "-interface", iface).CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if strings.Contains(strings.ToLower(msg), "file exists") {
+			return nil
+		}
+		return fmt.Errorf("route add -net %s/%d -interface %s: %w (%s)", netAddr, prefixBits, iface, err, msg)
+	}
+	return nil
+}
+
+func deleteDarwinMeshRoute(localIP netip.Addr, prefixBits int) {
+	if !localIP.IsValid() {
+		return
+	}
+	pfx := netip.PrefixFrom(localIP, prefixBits).Masked()
+	if !pfx.IsValid() || !pfx.Addr().Is4() {
+		return
+	}
+	maskStr := prefixBitsToNetmask(prefixBits)
+	_, _ = exec.Command("route", "-n", "delete", "-net", pfx.Addr().String(), "-netmask", maskStr).CombinedOutput()
+}
+
 func keyB64ToHex(b64 string) (string, error) {
 	k, err := crypto.ParseKey(b64)
 	if err != nil {
@@ -87,6 +121,14 @@ func (m *Manager) Close() error {
 	if tunDev != nil {
 		_ = tunDev.Close()
 	}
+
+	m.mu.Lock()
+	routePfx := m.meshRoutePrefix
+	m.meshRoutePrefix = netip.Prefix{}
+	m.mu.Unlock()
+	if routePfx.IsValid() {
+		deleteDarwinMeshRoute(routePfx.Addr(), routePfx.Bits())
+	}
 	return nil
 }
 
@@ -122,6 +164,14 @@ func (m *Manager) ensureInterfaceLocked() error {
 			return err
 		}
 		m.lastAppliedIP = m.localIP
+	}
+
+	wantRoute := netip.PrefixFrom(m.localIP, m.prefixBits).Masked()
+	if m.localIP.IsValid() && wantRoute.IsValid() && m.meshRoutePrefix != wantRoute {
+		if err := configureDarwinMeshRoute(m.iface, m.localIP, m.prefixBits); err != nil {
+			return err
+		}
+		m.meshRoutePrefix = wantRoute
 	}
 	return nil
 }
@@ -303,15 +353,18 @@ func (m *Manager) ipcApplyFullLocked(orderedKeys []string, desired map[string]Pe
 
 func (m *Manager) ipcApplyIncrementalLocked(orderedKeys []string, desired map[string]PeerSpec) error {
 	var uapi strings.Builder
+	var removePKs []string
+
 	for pk := range m.appliedPeers {
 		if _, keep := desired[pk]; !keep {
 			if pkHex, err := keyB64ToHex(pk); err == nil {
 				fmt.Fprintf(&uapi, "public_key=%s\nremove=true\n", pkHex)
+				removePKs = append(removePKs, pk)
 			}
-			delete(m.appliedPeers, pk)
 		}
 	}
 
+	updates := make(map[string]PeerSpec)
 	for _, pk := range orderedKeys {
 		spec := desired[pk]
 		prev, existed := m.appliedPeers[pk]
@@ -350,14 +403,20 @@ func (m *Manager) ipcApplyIncrementalLocked(orderedKeys []string, desired map[st
 			}
 			fmt.Fprintf(&uapi, "public_key=%s\n", pkHex)
 			uapi.WriteString(peerBuf.String())
+			updates[pk] = spec
 		}
-		m.appliedPeers[pk] = spec
 	}
 
 	if uapi.Len() > 0 {
 		if err := m.backend.dev.IpcSet(uapi.String()); err != nil {
 			return fmt.Errorf("wireguard-go incremental IpcSet(%s): %w", m.iface, err)
 		}
+	}
+	for _, pk := range removePKs {
+		delete(m.appliedPeers, pk)
+	}
+	for pk, spec := range updates {
+		m.appliedPeers[pk] = spec
 	}
 	return nil
 }

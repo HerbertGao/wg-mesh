@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/vincent-163/wg-mesh/internal/crypto"
+	"github.com/vincent-163/wg-mesh/internal/wg"
 )
 
 // simulatedNATBlackholeProxy forwards UDP datagrams between a NAT client (nodeB) and a
@@ -149,7 +150,7 @@ func TestNATBlackholeCanaryRebindsSocketAndSelfHeals(t *testing.T) {
 	nodeA := startNATTestEngine(t, Config{
 		PSK:                   psk,
 		Subnet:                "192.168.92.0/24",
-		Interface:             "wg-nat-a",
+		Interface:             wg.SanitizeTestInterfaceName("wg-nat-a"),
 		StateDir:              t.TempDir(),
 		Hostname:              "node-a",
 		ControlPort:           0,
@@ -171,7 +172,7 @@ func TestNATBlackholeCanaryRebindsSocketAndSelfHeals(t *testing.T) {
 	nodeB := startNATTestEngine(t, Config{
 		PSK:                   psk,
 		Subnet:                "192.168.92.0/24",
-		Interface:             "wg-nat-b",
+		Interface:             wg.SanitizeTestInterfaceName("wg-nat-b"),
 		StateDir:              t.TempDir(),
 		Hostname:              "node-b",
 		ControlPort:           0,
@@ -271,7 +272,7 @@ func TestNATBlackholeCanaryAbortsWhenOldSocketStillAlive(t *testing.T) {
 	nodeA := startNATTestEngine(t, Config{
 		PSK:                   psk,
 		Subnet:                "192.168.93.0/24",
-		Interface:             "wg-abort-a",
+		Interface:             wg.SanitizeTestInterfaceName("wg-abort-a"),
 		StateDir:              t.TempDir(),
 		Hostname:              "node-a",
 		ControlPort:           0,
@@ -289,7 +290,7 @@ func TestNATBlackholeCanaryAbortsWhenOldSocketStillAlive(t *testing.T) {
 	nodeB := startNATTestEngine(t, Config{
 		PSK:                   psk,
 		Subnet:                "192.168.93.0/24",
-		Interface:             "wg-abort-b",
+		Interface:             wg.SanitizeTestInterfaceName("wg-abort-b"),
 		StateDir:              t.TempDir(),
 		Hostname:              "node-b",
 		ControlPort:           0,
@@ -344,7 +345,7 @@ func TestNATBlackholeCanaryDoesNotThrashWhenOffline(t *testing.T) {
 	nodeB := startNATTestEngine(t, Config{
 		PSK:                   psk,
 		Subnet:                "192.168.94.0/24",
-		Interface:             "wg-off-b",
+		Interface:             wg.SanitizeTestInterfaceName("wg-off-b"),
 		StateDir:              t.TempDir(),
 		Hostname:              "node-offline",
 		ControlPort:           0,
@@ -381,7 +382,7 @@ func TestPublicAndStaticPortNodesNeverAutoRebind(t *testing.T) {
 	staticNode := startNATTestEngine(t, Config{
 		PSK:                   psk,
 		Subnet:                "192.168.95.0/24",
-		Interface:             "wg-stat",
+		Interface:             wg.SanitizeTestInterfaceName("wg-stat"),
 		StateDir:              t.TempDir(),
 		Hostname:              "static-bootstrap",
 		ControlPort:           0,
@@ -411,7 +412,7 @@ func TestPublicAndStaticPortNodesNeverAutoRebind(t *testing.T) {
 	pubNode := startNATTestEngine(t, Config{
 		PSK:                   psk,
 		Subnet:                "192.168.95.0/24",
-		Interface:             "wg-pub",
+		Interface:             wg.SanitizeTestInterfaceName("wg-pub"),
 		StateDir:              t.TempDir(),
 		Hostname:              "public-vps",
 		ControlPort:           0,
@@ -447,7 +448,7 @@ func TestPublicIPChangeRotatesWGListenPortAndClearsStaleWGEP(t *testing.T) {
 	node := startNATTestEngine(t, Config{
 		PSK:                  psk,
 		Subnet:               "192.168.96.0/24",
-		Interface:            "wg-ipdrift",
+		Interface:            wg.SanitizeTestInterfaceName("wg-ipdrift"),
 		StateDir:             t.TempDir(),
 		Hostname:             "nat-phone",
 		ControlPort:          0,
@@ -520,7 +521,7 @@ func TestMultiEgressPolicyRoutingDoesNotRotateWGListenPort(t *testing.T) {
 	node := startNATTestEngine(t, Config{
 		PSK:                  psk,
 		Subnet:               "192.168.97.0/24",
-		Interface:            "wg-pbr",
+		Interface:            wg.SanitizeTestInterfaceName("wg-pbr"),
 		StateDir:             t.TempDir(),
 		Hostname:             "nat-pbr-lan",
 		ControlPort:          0,
