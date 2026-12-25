@@ -2009,14 +2009,19 @@ func TestSecurityHardening_ReauditRound1Fixes(t *testing.T) {
 	//    first MUST NOT delete pendingPQFull/pendingPQBoot or break the real response,
 	//    and cleanupExpired() MUST Zero() timed-out pending handshakes!
 	// =========================================================================
-	realSrcB := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(nodeB.ActualControlPort())}
-	// If nodeA already upgraded nodeB to a healthy LAN endpoint, reuse that endpoint so
-	// installSessionWithModeOn does not legitimately reject a LAN->loopback downgrade.
 	nodeA.mu.Lock()
-	if psB := nodeA.peers[nodeB.PublicKey()]; psB != nil && psB.directSession != nil && psB.directSession.remoteAddr != nil {
+	if ps := nodeA.peers[nodeB.PublicKey()]; ps != nil {
+		// Lab injects parallel PQ responses while pq-1rtt is already up; clear direct health so
+		// installSessionWithModeOn accepts them (macOS runners upgrade to LAN quickly).
+		ps.lastDirectPong = time.Time{}
+		ps.directFailStreak = 0
+		ps.directLargeFailStreak = 0
+	}
+	realSrcB := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(nodeB.ActualControlPort())}
+	if ps := nodeA.peers[nodeB.PublicKey()]; ps != nil && ps.directSession != nil && ps.directSession.remoteAddr != nil {
 		realSrcB = &net.UDPAddr{
-			IP:   append(net.IP(nil), psB.directSession.remoteAddr.IP...),
-			Port: psB.directSession.remoteAddr.Port,
+			IP:   append(net.IP(nil), ps.directSession.remoteAddr.IP...),
+			Port: ps.directSession.remoteAddr.Port,
 		}
 	}
 	nodeA.mu.Unlock()
