@@ -51,23 +51,16 @@ func configureDarwinInterfaceIP(iface, ipStr string, prefixBits, mtu int) error 
 	return nil
 }
 
-func parseDarwinRouteGetInterface(routeGetOutput string) (string, bool) {
-	for _, line := range strings.Split(routeGetOutput, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "interface:") {
-			ifName := strings.TrimSpace(strings.TrimPrefix(line, "interface:"))
-			return ifName, ifName != ""
-		}
-	}
-	return "", false
-}
-
-func darwinRouteNetInterface(netAddr, maskStr string) (string, bool) {
+func darwinExactNetRoute(netAddr, maskStr string) (iface string, ok bool) {
 	out, err := exec.Command("route", "-n", "get", "-net", netAddr, "-netmask", maskStr).CombinedOutput()
 	if err != nil {
 		return "", false
 	}
-	return parseDarwinRouteGetInterface(string(out))
+	ent, parsed := parseDarwinRouteGet(string(out))
+	if !parsed || ent.Destination != netAddr || ent.Mask != maskStr {
+		return "", false
+	}
+	return ent.Interface, true
 }
 
 // installDarwinMeshRoute adds a mesh-CIDR route via iface. Returns owned=true only when wg-mesh may delete it on shutdown.
@@ -88,7 +81,7 @@ func installDarwinMeshRoute(iface string, localIP netip.Addr, prefixBits int) (o
 	}
 	msg := strings.TrimSpace(string(out))
 	if strings.Contains(strings.ToLower(msg), "file exists") {
-		existing, ok := darwinRouteNetInterface(netAddr, maskStr)
+		existing, ok := darwinExactNetRoute(netAddr, maskStr)
 		if ok && existing == iface {
 			return true, nil
 		}
@@ -100,7 +93,7 @@ func installDarwinMeshRoute(iface string, localIP netip.Addr, prefixBits int) (o
 	return false, fmt.Errorf("route add -net %s/%d -interface %s: %w (%s)", netAddr, prefixBits, iface, err, msg)
 }
 
-func deleteDarwinMeshRoute(localIP netip.Addr, prefixBits int, iface string) {
+func deleteDarwinOwnedMeshRoute(localIP netip.Addr, prefixBits int, iface string) {
 	if !localIP.IsValid() || iface == "" {
 		return
 	}
@@ -110,10 +103,6 @@ func deleteDarwinMeshRoute(localIP netip.Addr, prefixBits int, iface string) {
 	}
 	netAddr := pfx.Addr().String()
 	maskStr := prefixBitsToNetmask(prefixBits)
-	existing, ok := darwinRouteNetInterface(netAddr, maskStr)
-	if !ok || existing != iface {
-		return
-	}
 	_, _ = exec.Command("route", "-n", "delete", "-net", netAddr, "-netmask", maskStr, "-interface", iface).CombinedOutput()
 }
 
@@ -142,29 +131,28 @@ func (m *Manager) Close() error {
 	m.mu.Lock()
 	dev := m.backend.dev
 	tunDev := m.backend.tunDev
+	routePfx := m.meshRoutePrefix
+	routeIface := m.meshRouteIface
+	owned := m.meshRouteOwned
 	m.backend.dev = nil
 	m.backend.tunDev = nil
 	m.ifaceCreated = false
 	m.syncedOnce = false
+	m.meshRoutePrefix = netip.Prefix{}
+	m.meshRouteIface = ""
+	m.meshRouteOwned = false
 	m.mu.Unlock()
+
+	// Delete owned mesh route before tearing down utun so route get/delete still target the right entry.
+	if owned && routePfx.IsValid() {
+		deleteDarwinOwnedMeshRoute(routePfx.Addr(), routePfx.Bits(), routeIface)
+	}
 
 	if dev != nil {
 		dev.Close()
 	}
 	if tunDev != nil {
 		_ = tunDev.Close()
-	}
-
-	m.mu.Lock()
-	routePfx := m.meshRoutePrefix
-	routeIface := m.meshRouteIface
-	owned := m.meshRouteOwned
-	m.meshRoutePrefix = netip.Prefix{}
-	m.meshRouteIface = ""
-	m.meshRouteOwned = false
-	m.mu.Unlock()
-	if owned && routePfx.IsValid() {
-		deleteDarwinMeshRoute(routePfx.Addr(), routePfx.Bits(), routeIface)
 	}
 	return nil
 }
