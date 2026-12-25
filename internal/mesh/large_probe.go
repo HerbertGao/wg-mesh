@@ -61,13 +61,24 @@ func (e *Engine) sendLargeProbeOnSession(peerPub crypto.Key, as *activeSession) 
 		e.mu.Unlock()
 		return
 	}
-	if ps.pendingLargeProbes == nil {
-		ps.pendingLargeProbes = make(map[uint64]pendingPing)
-	}
-	ps.pendingLargeProbes[pid] = pendingPing{
+	pp := pendingPing{
 		sentAt:     now,
 		isLarge:    true,
 		expectHash: expectHash,
+	}
+	if ps.directPaths != nil {
+		if dp := ps.directPaths[directPathKeyForSession(as)]; dp != nil {
+			if dp.pendingLarge == nil {
+				dp.pendingLarge = make(map[uint64]pendingPing)
+			}
+			dp.pendingLarge[pid] = pp
+		}
+	}
+	if ps.directSession == as {
+		if ps.pendingLargeProbes == nil {
+			ps.pendingLargeProbes = make(map[uint64]pendingPing)
+		}
+		ps.pendingLargeProbes[pid] = pp
 	}
 	pkt := as.sess.Encrypt(pingFrame)
 	addr := as.remoteAddr

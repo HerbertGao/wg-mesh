@@ -368,8 +368,20 @@ func cmdStatus(args []string) {
 		if len(idShort) > 12 {
 			idShort = idShort[:12] + "..."
 		}
+		modeDisp := p.LinkMode
+		if len(p.DirectPaths) > 1 {
+			uCnt, tCnt := 0, 0
+			for _, dp := range p.DirectPaths {
+				if dp.Transport == "tls" {
+					tCnt++
+				} else {
+					uCnt++
+				}
+			}
+			modeDisp = fmt.Sprintf("%s[%du+%dt]", p.LinkMode, uCnt, tCnt)
+		}
 		fmt.Printf("  %-15s %-22s %-18s %-22s %-8s %-9s %-10s %s\n",
-			p.IP, p.Hostname, p.LinkMode, p.ActiveEndpoint, rtt, pqState, hs, idShort)
+			p.IP, p.Hostname, modeDisp, p.ActiveEndpoint, rtt, pqState, hs, idShort)
 	}
 }
 

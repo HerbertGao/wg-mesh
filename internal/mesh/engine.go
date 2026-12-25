@@ -261,7 +261,9 @@ type peerState struct {
 	tlsSNI             string                           // peer-advertised REALITY target SNI
 	lastTLSAttempt     time.Time
 	lastLANProbe       time.Time
+	lastRedundantDial  time.Time
 	directSession      *activeSession
+	directPaths        map[string]*directPath
 	relayedSession     *activeSession
 	createdAt          time.Time
 	lastSeen           time.Time
@@ -418,8 +420,16 @@ type Engine struct {
 	udpRebinds        atomic.Uint64
 	wgPortRotations   atomic.Uint64
 
-	syncCh    chan struct{}
-	wgSyncWg  sync.WaitGroup
+	// Redundant multi-path direct transport pool thresholds (defaulted in NewEngine; overridable in tests)
+	maxDirectUDPPaths     int
+	maxDirectTLSPaths     int
+	pathMinProvenBytes    uint64
+	pathMinProvenPkts     uint64
+	pathMinSurvivalAge    time.Duration
+	unstablePathMaxRetain time.Duration
+
+	syncCh   chan struct{}
+	wgSyncWg sync.WaitGroup
 }
 
 func NewEngine(cfg Config) (*Engine, error) {
@@ -513,10 +523,16 @@ func NewEngine(cfg Config) (*Engine, error) {
 		lastHandshakeTS:    make(map[crypto.Key][crypto.TAI64NSize]byte),
 		discRateTokens:     20,
 		discRateLast:       time.Now(),
-		hsCh:               make(chan func(), 128),
-		discCh:             make(chan func(), 64),
-		dhtCh:              make(chan func(), 64),
-		syncCh:             make(chan struct{}, 1),
+		hsCh:                  make(chan func(), 128),
+		discCh:                make(chan func(), 64),
+		dhtCh:                 make(chan func(), 64),
+		maxDirectUDPPaths:     defaultMaxDirectUDPPaths,
+		maxDirectTLSPaths:     defaultMaxDirectTLSPaths,
+		pathMinProvenBytes:    defaultPathMinProvenBytes,
+		pathMinProvenPkts:     defaultPathMinProvenPkts,
+		pathMinSurvivalAge:    defaultPathMinSurvivalAge,
+		unstablePathMaxRetain: defaultUnstablePathMaxRetain,
+		syncCh:                make(chan struct{}, 1),
 	}
 
 	// Determine if we already have a persisted or pinned local IP
@@ -1670,12 +1686,27 @@ func (e *Engine) handleRawDirectWGOrigin(src *net.UDPAddr, tlsChanID string, pkt
 	}
 	var directActive bool
 	if ok {
-		if ps, exists := e.peers[fromPub]; exists && ps.directSession != nil &&
-			ps.directSession.sess != nil && !ps.directSession.sess.IsExpired() {
-			if tlsChanID != "" {
-				directActive = ps.directSession.tlsChannelID == tlsChanID
-			} else {
-				directActive = ps.directSession.tlsChannelID == ""
+		if ps, exists := e.peers[fromPub]; exists {
+			nowRx := time.Now()
+			pathKey := directPathKey(src, tlsChanID)
+			if ps.directPaths != nil {
+				if dp := ps.directPaths[pathKey]; dp != nil && dp.session != nil && dp.session.sess != nil && !dp.session.sess.IsExpired() {
+					directActive = true
+					dp.recordData(uint64(len(wgPkt)), nowRx, false)
+				}
+			}
+			if !directActive && ps.directSession != nil &&
+				ps.directSession.sess != nil && !ps.directSession.sess.IsExpired() {
+				if tlsChanID != "" {
+					directActive = ps.directSession.tlsChannelID == tlsChanID
+				} else {
+					directActive = ps.directSession.tlsChannelID == ""
+				}
+				if directActive && ps.directPaths != nil {
+					if dp := ps.directPaths[directPathKeyForSession(ps.directSession)]; dp != nil {
+						dp.recordData(uint64(len(wgPkt)), nowRx, false)
+					}
+				}
 			}
 		}
 	}
@@ -2479,9 +2510,10 @@ func (e *Engine) installSessionWithModeOn(sess *crypto.TransportSession, src *ne
 	upgradedToLAN := false
 	enteredDirectTLS := false
 	switchedFromTLSToUDP := false
+	addedRedundantStandby := false
 	pskChanged := false
 	rehintDirectNAT := false
-	var oldTLSChanToClose string
+	var closeTLSChans []string
 	var lanDirectWGEP string
 	var peerIP string
 	now := time.Now()
@@ -2559,17 +2591,6 @@ func (e *Engine) installSessionWithModeOn(sess *crypto.TransportSession, src *ne
 			e.mu.Unlock()
 			return nil
 		}
-		// Treat WAN UDP and WAN TLS symmetrically: never assume one is inherently more stable than the other.
-		// While the current WAN direct session (UDP or TLS) is genuinely healthy (control + large-probe + WG data plane),
-		// do not let stray cross-transport handshakes overwrite it. If WG data plane or large probes are degraded,
-		// allow immediate convergence onto the peer's incoming transport!
-		if curHealthyDirect && !newIsLAN && newIsTLS != curIsTLS {
-			if !(e.cfg.PreferTLSWAN && newIsTLS) {
-				delete(e.sessionsByIdx, sess.LocalIndex)
-				e.mu.Unlock()
-				return nil
-			}
-		}
 		wasLAN := ps.directSession != nil && ps.directSession.tlsChannelID == "" && e.isPrivateLANAddr(ps.directSession.remoteAddr)
 		if curHealthyLAN && wasLAN && newIsLAN && src != nil && ps.directSession.remoteAddr.String() != src.String() {
 			// Already on a healthy LAN endpoint for this peer -> don't flap across secondary LAN NICs.
@@ -2577,94 +2598,119 @@ func (e *Engine) installSessionWithModeOn(sess *crypto.TransportSession, src *ne
 			e.mu.Unlock()
 			return nil
 		}
-		sameTransportChan := ps.directSession != nil &&
-			((newIsTLS && ps.directSession.tlsChannelID == tlsChanID) ||
-				(!newIsTLS && ps.directSession.tlsChannelID == "" && src != nil && ps.directSession.remoteAddr != nil && ps.directSession.remoteAddr.String() == src.String()))
-		if curIsTLS && !newIsTLS && ps.directSession != nil && ps.directSession.tlsChannelID != "" {
-			oldTLSChanToClose = ps.directSession.tlsChannelID
-			if mappedPub, okMap := e.tlsChanToPub[oldTLSChanToClose]; okMap && mappedPub == sess.RemotePub {
-				delete(e.tlsChanToPub, oldTLSChanToClose)
+		// Multi-path direct transport pool: allow simultaneous UDP & TLS pairs between two WAN nodes!
+		// When the current WAN primary (UDP or TLS) is healthy, keep it as primary (never clobbering
+		// directSession or linkMode) and register this incoming path as a live redundant standby path
+		// in ps.directPaths so it warms up in parallel and can seamlessly take over if primary degrades.
+		if curHealthyDirect && !newIsLAN && !(e.cfg.PreferTLSWAN && newIsTLS && !curIsTLS) {
+			curPrimaryKey := directPathKeyForSession(ps.directSession)
+			newPathKey := directPathKey(src, tlsChanID)
+			if curPrimaryKey != "" && newPathKey != "" && newPathKey != curPrimaryKey {
+				applyPQPSK()
+				_, evicted := e.upsertDirectPathLocked(ps, as, now)
+				closeTLSChans = append(closeTLSChans, evicted...)
+				addedRedundantStandby = true
 			}
 		}
-		applyPQPSK()
-		wasDirectStale := ps.directSession == nil || now.Sub(ps.lastDirectPong) > 25*time.Second || !sameTransportChan
-		ps.directSession = as
-		ps.lastDirectPong = now
-		ps.directFailStreak = 0
-		ps.directOKStreak++
-		ps.directRecoveryFails = 0
-		if wasDirectStale {
-			// Clear stale/polluted historical RTT (e.g. 3000-10000ms cellular outage spikes) so
-			// fresh direct sessions immediately adopt real measured RTT and exit relay promptly!
-			ps.directRTTMs = 0
-		}
-		if !sameTransportChan {
-			ps.directLargeOK = false
-			ps.directLargeFailStreak = 0
-		}
-		// Clear unanswered pings from any previous dead session so they cannot expire
-		// on the next probe tick and falsely blow up directFailStreak or RTT!
-		clear(ps.pendingPings)
-		clear(ps.pendingLargeProbes)
-		wsCur, hasWGCur := e.wgStatsCache[sess.RemotePub.Base64()]
-		if newIsTLS {
-			e.tlsChanToPub[tlsChanID] = sess.RemotePub
-			if ps.ip != "" {
-				wasAlreadyDirectTLS := ps.linkMode == "direct-tls" && sameTransportChan
-				ps.linkMode = "direct-tls"
-				ps.activeRelay = crypto.Key{}
-				ps.activeRelayPath = nil
-				if !wasAlreadyDirectTLS {
+		if !addedRedundantStandby {
+			sameTransportChan := ps.directSession != nil &&
+				((newIsTLS && ps.directSession.tlsChannelID == tlsChanID) ||
+					(!newIsTLS && ps.directSession.tlsChannelID == "" && src != nil && ps.directSession.remoteAddr != nil && ps.directSession.remoteAddr.String() == src.String()))
+			// Keep previous direct path in ps.directPaths (marked unstable if switching away due to degradation)
+			// instead of immediately closing its TLS channel: reconcileDirectPathsLocked will evict the old
+			// unstable path ONLY after the replacement proves sustained continuous data + survival age!
+			e.ensureDirectPathsMapLocked(ps, now)
+			oldPrimaryKey := directPathKeyForSession(ps.directSession)
+			if !sameTransportChan && oldPrimaryKey != "" {
+				if oldDP := ps.directPaths[oldPrimaryKey]; oldDP != nil && !curHealthyDirect {
+					oldDP.markUnstable(now)
+				}
+			}
+			applyPQPSK()
+			wasDirectStale := ps.directSession == nil || now.Sub(ps.lastDirectPong) > 25*time.Second || !sameTransportChan
+			newDP, evicted := e.upsertDirectPathLocked(ps, as, now)
+			closeTLSChans = append(closeTLSChans, evicted...)
+			ps.directSession = as
+			ps.lastDirectPong = now
+			ps.directFailStreak = 0
+			ps.directOKStreak++
+			ps.directRecoveryFails = 0
+			if wasDirectStale {
+				// Clear stale/polluted historical RTT (e.g. 3000-10000ms cellular outage spikes) so
+				// fresh direct sessions immediately adopt real measured RTT and exit relay promptly!
+				ps.directRTTMs = 0
+				if newDP != nil {
+					newDP.rttMs = 0
+				}
+			}
+			if !sameTransportChan {
+				ps.directLargeOK = false
+				ps.directLargeFailStreak = 0
+			}
+			// Clear unanswered pings from any previous dead session so they cannot expire
+			// on the next probe tick and falsely blow up directFailStreak or RTT!
+			clear(ps.pendingPings)
+			clear(ps.pendingLargeProbes)
+			wsCur, hasWGCur := e.wgStatsCache[sess.RemotePub.Base64()]
+			if newIsTLS {
+				e.tlsChanToPub[tlsChanID] = sess.RemotePub
+				if ps.ip != "" {
+					wasAlreadyDirectTLS := ps.linkMode == "direct-tls" && sameTransportChan
+					ps.linkMode = "direct-tls"
+					ps.activeRelay = crypto.Key{}
+					ps.activeRelayPath = nil
+					if !wasAlreadyDirectTLS {
+						e.resetDataPlaneProgressLocked(ps, wsCur, hasWGCur, now)
+						ps.lastLinkSwitch = now
+						ps.linkSwitchCount++
+					}
+					peerIP = ps.ip
+					enteredDirectTLS = true
+				}
+			} else if src != nil {
+				ps.controlEndpoint = src.String()
+				e.addrToPub[src.String()] = sess.RemotePub
+				if ps.linkMode == "direct-tls" && ps.ip != "" && !newIsLAN {
+					// Cleanly align linkMode with the newly accepted UDP directSession so direct-tls
+					// and UDP directSession never remain split-brained.
+					ps.linkMode = "direct-nat"
+					ps.activeRelay = crypto.Key{}
+					ps.activeRelayPath = nil
 					e.resetDataPlaneProgressLocked(ps, wsCur, hasWGCur, now)
 					ps.lastLinkSwitch = now
 					ps.linkSwitchCount++
-				}
-				peerIP = ps.ip
-				enteredDirectTLS = true
-			}
-		} else if src != nil {
-			ps.controlEndpoint = src.String()
-			e.addrToPub[src.String()] = sess.RemotePub
-			if ps.linkMode == "direct-tls" && ps.ip != "" && !newIsLAN {
-				// Cleanly align linkMode with the newly accepted UDP directSession so direct-tls
-				// and UDP directSession never remain split-brained.
-				ps.linkMode = "direct-nat"
-				ps.activeRelay = crypto.Key{}
-				ps.activeRelayPath = nil
-				e.resetDataPlaneProgressLocked(ps, wsCur, hasWGCur, now)
-				ps.lastLinkSwitch = now
-				ps.linkSwitchCount++
-				peerIP = ps.ip
-				switchedFromTLSToUDP = true
-			}
-		}
-		if !newIsTLS && newIsLAN && !wasLAN {
-			ps.peerBehindNAT = false
-			if src != nil && ps.remoteCtrlPort > 0 {
-				ps.lanBehindNAT = uint16(src.Port) != ps.remoteCtrlPort
-			}
-			ps.directWGFailedUntil = time.Time{}
-			if e.localNativeWGBlocked || ps.nativeWGUnavailable {
-				if ps.ip != "" && !e.cfg.DisableDirect {
-					rehintDirectNAT = true
-				}
-			} else if ps.ip != "" && !e.cfg.DisableDirect {
-				lanDirectWGEP = e.computeDirectWGEndpointLocked(ps)
-				if lanDirectWGEP != "" {
-					ps.linkMode = "direct"
-					ps.activeRelay = crypto.Key{}
-					ps.activeEndpoint = lanDirectWGEP
-					ps.directEnteredAt = now
-					ps.directLastProgressAt = ps.directEnteredAt
-					ps.lastLinkSwitch = now
-					ps.linkSwitchCount++
 					peerIP = ps.ip
-					upgradedToLAN = true
+					switchedFromTLSToUDP = true
 				}
 			}
-		} else if ps.linkMode == "direct-nat" && (!newIsLAN || e.localNativeWGBlocked || ps.nativeWGUnavailable) {
-			// Peer reconnected (e.g. after restart) while we are already in direct-nat -> re-hint over encrypted ctrl!
-			rehintDirectNAT = true
+			if !newIsTLS && newIsLAN && !wasLAN {
+				ps.peerBehindNAT = false
+				if src != nil && ps.remoteCtrlPort > 0 {
+					ps.lanBehindNAT = uint16(src.Port) != ps.remoteCtrlPort
+				}
+				ps.directWGFailedUntil = time.Time{}
+				if e.localNativeWGBlocked || ps.nativeWGUnavailable {
+					if ps.ip != "" && !e.cfg.DisableDirect {
+						rehintDirectNAT = true
+					}
+				} else if ps.ip != "" && !e.cfg.DisableDirect {
+					lanDirectWGEP = e.computeDirectWGEndpointLocked(ps)
+					if lanDirectWGEP != "" {
+						ps.linkMode = "direct"
+						ps.activeRelay = crypto.Key{}
+						ps.activeEndpoint = lanDirectWGEP
+						ps.directEnteredAt = now
+						ps.directLastProgressAt = ps.directEnteredAt
+						ps.lastLinkSwitch = now
+						ps.linkSwitchCount++
+						peerIP = ps.ip
+						upgradedToLAN = true
+					}
+				}
+			} else if ps.linkMode == "direct-nat" && (!newIsLAN || e.localNativeWGBlocked || ps.nativeWGUnavailable) {
+				// Peer reconnected (e.g. after restart) while we are already in direct-nat -> re-hint over encrypted ctrl!
+				rehintDirectNAT = true
+			}
 		}
 	} else {
 		applyPQPSK()
@@ -2679,8 +2725,8 @@ func (e *Engine) installSessionWithModeOn(sess *crypto.TransportSession, src *ne
 	}
 	e.mu.Unlock()
 
-	if oldTLSChanToClose != "" {
-		e.closeTLSChannel(oldTLSChanToClose)
+	for _, chID := range closeTLSChans {
+		e.closeTLSChannel(chID)
 	}
 
 	if sess.IsPQFull {
@@ -3767,7 +3813,102 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 	case MsgPong:
 		e.mu.Lock()
 		if ps, ok := e.peers[fromPub]; ok {
-			if pp, isLarge := ps.pendingLargeProbes[msg.PingID]; isLarge {
+			nowPong := time.Now()
+			// 1. Match per-path probes across all concurrent UDP/TLS directPaths.
+			var matchedDP *directPath
+			var dpLargePP pendingPing
+			var dpLargeFound bool
+			var dpSmallSent time.Time
+			var dpSmallFound bool
+			for _, dp := range ps.directPaths {
+				if dp == nil {
+					continue
+				}
+				if pp, okL := dp.pendingLarge[msg.PingID]; okL {
+					delete(dp.pendingLarge, msg.PingID)
+					matchedDP = dp
+					dpLargePP = pp
+					dpLargeFound = true
+					break
+				}
+				if sentAt, okS := dp.pendingPings[msg.PingID]; okS {
+					delete(dp.pendingPings, msg.PingID)
+					matchedDP = dp
+					dpSmallSent = sentAt
+					dpSmallFound = true
+					break
+				}
+			}
+			if matchedDP != nil && viaRelay.IsZero() {
+				if dpLargeFound {
+					delete(ps.pendingLargeProbes, msg.PingID)
+					okVerify, _, reason := verifyLargeProbePong(dpLargePP, msg)
+					if !okVerify {
+						matchedDP.largeFailStreak++
+						if matchedDP.largeFailStreak >= largeProbeFailThreshold {
+							matchedDP.largeOK = false
+							matchedDP.markUnstable(nowPong)
+						}
+						if ps.directSession == matchedDP.session {
+							e.syncPrimaryMirrorLocked(ps, matchedDP)
+						}
+						peerIP := ps.ip
+						e.mu.Unlock()
+						log.Printf("[probe] peer=%s (%s) path=%s large-packet integrity mismatch (%s); ignoring pong",
+							fromPub.Short(), peerIP, matchedDP.key, reason)
+						return
+					}
+					rtt := time.Since(dpLargePP.sentAt).Milliseconds()
+					if rtt < 1 {
+						rtt = 1
+					}
+					if matchedDP.rttMs == 0 || nowPong.Sub(matchedDP.lastPongAt) > 25*time.Second ||
+						(matchedDP.rttMs > 500 && rtt*3 < matchedDP.rttMs) {
+						matchedDP.rttMs = rtt
+					} else {
+						matchedDP.rttMs = (matchedDP.rttMs*7 + rtt*3) / 10
+					}
+					matchedDP.lastPongAt = nowPong
+					matchedDP.lastLargePongAt = nowPong
+					matchedDP.failStreak = 0
+					matchedDP.largeFailStreak = 0
+					matchedDP.largeOK = true
+					matchedDP.okStreak++
+					if matchedDP.unstable && matchedDP.okStreak >= 3 {
+						matchedDP.unstable = false
+						matchedDP.degradedAt = time.Time{}
+					}
+					// Count bidirectional verified random large-probe payload (~1800B) toward continuous data proof.
+					matchedDP.recordData(uint64(largeProbeRawBytes*2), nowPong, false)
+					if ps.directSession == matchedDP.session {
+						e.syncPrimaryMirrorLocked(ps, matchedDP)
+					}
+				} else if dpSmallFound {
+					delete(ps.pendingPings, msg.PingID)
+					rtt := time.Since(dpSmallSent).Milliseconds()
+					if rtt < 1 {
+						rtt = 1
+					}
+					if matchedDP.rttMs == 0 || nowPong.Sub(matchedDP.lastPongAt) > 25*time.Second ||
+						(matchedDP.rttMs > 500 && rtt*3 < matchedDP.rttMs) {
+						matchedDP.rttMs = rtt
+					} else {
+						matchedDP.rttMs = (matchedDP.rttMs*7 + rtt*3) / 10
+					}
+					matchedDP.lastPongAt = nowPong
+					matchedDP.failStreak = 0
+					if matchedDP.largeFailStreak < largeProbeFailThreshold {
+						matchedDP.okStreak++
+						if matchedDP.unstable && matchedDP.okStreak >= 3 {
+							matchedDP.unstable = false
+							matchedDP.degradedAt = time.Time{}
+						}
+					}
+					if ps.directSession == matchedDP.session {
+						e.syncPrimaryMirrorLocked(ps, matchedDP)
+					}
+				}
+			} else if pp, isLarge := ps.pendingLargeProbes[msg.PingID]; isLarge {
 				delete(ps.pendingLargeProbes, msg.PingID)
 				if viaRelay.IsZero() {
 					okVerify, _, reason := verifyLargeProbePong(pp, msg)
@@ -3786,7 +3927,6 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 					if rtt < 1 {
 						rtt = 1
 					}
-					nowPong := time.Now()
 					if ps.directRTTMs == 0 || nowPong.Sub(ps.lastDirectPong) > 25*time.Second ||
 						(ps.directRTTMs > 500 && rtt*3 < ps.directRTTMs) {
 						ps.directRTTMs = rtt
@@ -3807,7 +3947,6 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 					if rtt < 1 {
 						rtt = 1
 					}
-					nowPong := time.Now()
 					if ps.directRTTMs == 0 || nowPong.Sub(ps.lastDirectPong) > 25*time.Second ||
 						(ps.directRTTMs > 500 && rtt*3 < ps.directRTTMs) {
 						ps.directRTTMs = rtt
@@ -4142,6 +4281,10 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 	var nativeWGProven bool
 	var activeEP string
 	var directEnteredAt time.Time
+	var backupDirectAddr *net.UDPAddr
+	var backupTLSChan string
+	var primaryPathKey string
+	var backupPathKey string
 	if ok {
 		mode = ps.linkMode
 		relayPub = ps.activeRelay
@@ -4165,6 +4308,16 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 			destTLSChan = ps.directSession.tlsChannelID
 			directCtrlHealthy = now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4
 			curHealthyLAN = destTLSChan == "" && e.isPrivateLANAddr(ps.directSession.remoteAddr) && now.Sub(ps.lastDirectPong) < 18*time.Second && ps.directFailStreak == 0
+		}
+		if primaryDP, backupDP := e.selectOutboundDirectPathsLocked(ps, isWireGuardHandshakePayload(wgPacket), now); primaryDP != nil {
+			destDirectAddr = primaryDP.remoteAddr
+			destTLSChan = primaryDP.tlsChannelID
+			primaryPathKey = primaryDP.key
+			if backupDP != nil {
+				backupDirectAddr = backupDP.remoteAddr
+				backupTLSChan = backupDP.tlsChannelID
+				backupPathKey = backupDP.key
+			}
 		}
 		if ws, hasWG := e.wgStatsCache[destPub.Base64()]; hasWG && ws.Endpoint != "" && !isLoopbackEndpoint(ws.Endpoint) &&
 			!ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < 2*time.Minute {
@@ -4209,11 +4362,33 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 			}
 			raw[0] = crypto.PacketRawDirectWG
 			copy(raw[crypto.RawDirectWGHdrSize:], wgPacket)
-			sent := e.sendDirectDataPlane(destDirectAddr, destTLSChan, 0, raw)
+			sentPrimary := e.sendDirectDataPlane(destDirectAddr, destTLSChan, 0, raw)
+			sentBackup := false
+			if backupDirectAddr != nil || backupTLSChan != "" {
+				sentBackup = e.sendDirectDataPlane(backupDirectAddr, backupTLSChan, 0, raw)
+			}
 			if bp != nil {
 				rawPktPool.Put(bp)
 			}
-			if sent {
+			if sentPrimary || sentBackup {
+				if primaryPathKey != "" || backupPathKey != "" {
+					txNow := time.Now()
+					pktLen := uint64(len(wgPacket))
+					e.mu.Lock()
+					if ps2 := e.peers[destPub]; ps2 != nil && ps2.directPaths != nil {
+						if sentPrimary && primaryPathKey != "" {
+							if dp := ps2.directPaths[primaryPathKey]; dp != nil {
+								dp.recordData(pktLen, txNow, true)
+							}
+						}
+						if sentBackup && backupPathKey != "" {
+							if dp := ps2.directPaths[backupPathKey]; dp != nil {
+								dp.recordData(pktLen, txNow, true)
+							}
+						}
+					}
+					e.mu.Unlock()
+				}
 				return
 			}
 		}
@@ -4369,58 +4544,104 @@ func (e *Engine) probeAndEvaluateLinks() {
 			continue
 		}
 
-		// 1. Send direct PING if we have a direct session (UDP or REALITY-PSK TLS).
-		// Periodically (and whenever large-packet delivery is not yet verified) send a random ~1320B
-		// large-packet probe with SHA-256 content verification so "small-packet alive / large-packet dead"
-		// blackholes are caught promptly on BOTH UDP and TLS paths equally.
-		if ps.directSession != nil && (ps.directSession.remoteAddr != nil || ps.directSession.tlsChannelID != "") {
-			pid := e.pingSeq.Add(1)
-			// Prune old unanswered pings (> 12s) -> count at most 1 direct failure per probe tick
-			// so brief mobile doze/cellular jitter cannot jump directFailStreak from 0 to 4 in one tick.
+		// 1. Probe ALL concurrent direct paths (UDP & REALITY-PSK TLS) in ps.directPaths independently,
+		// then reconcile promotions & graduated eviction (old unstable paths are evicted ONLY after a
+		// replacement path proves continuous data transfer + survival age).
+		e.ensureDirectPathsMapLocked(ps, now)
+		type probeSend struct {
+			addr    *net.UDPAddr
+			tlsChan string
+			pkt     []byte
+		}
+		var probes []probeSend
+		for _, dp := range ps.directPaths {
+			if dp == nil || dp.session == nil || dp.session.sess == nil || dp.session.sess.IsExpired() {
+				continue
+			}
+			if dp.remoteAddr == nil && dp.tlsChannelID == "" {
+				continue
+			}
 			expiredPings := 0
-			for oldID, sentAt := range ps.pendingPings {
+			for oldID, sentAt := range dp.pendingPings {
 				if now.Sub(sentAt) > 12*time.Second {
-					delete(ps.pendingPings, oldID)
+					delete(dp.pendingPings, oldID)
 					expiredPings++
 				}
 			}
 			expiredLarge := 0
-			for oldID, pp := range ps.pendingLargeProbes {
+			for oldID, pp := range dp.pendingLarge {
 				if now.Sub(pp.sentAt) > 12*time.Second {
-					delete(ps.pendingLargeProbes, oldID)
+					delete(dp.pendingLarge, oldID)
 					expiredLarge++
 				}
 			}
 			if expiredPings > 0 {
-				ps.directFailStreak++
-				ps.directOKStreak = 0
+				dp.failStreak++
+				dp.okStreak = 0
+				if dp.failStreak >= 2 {
+					dp.markUnstable(now)
+				}
 			}
 			if expiredLarge > 0 {
-				ps.directLargeFailStreak++
-				if ps.directLargeFailStreak >= largeProbeFailThreshold {
-					ps.directLargeOK = false
-					ps.directOKStreak = 0
+				dp.largeFailStreak++
+				if dp.largeFailStreak >= largeProbeFailThreshold {
+					dp.largeOK = false
+					dp.markUnstable(now)
 				}
 			}
-			needLarge := !ps.directLargeOK || ps.lastLargePong.IsZero() || now.Sub(ps.lastLargePong) >= largeProbePeriodicInterval
+			if ps.directSession == dp.session {
+				e.syncPrimaryMirrorLocked(ps, dp)
+			}
+			pid := e.pingSeq.Add(1)
+			// Keep probing warming/unproven paths with large random packets so idle standby paths
+			// also accumulate verified continuous data + prove MTU health cleanly!
+			warmingUnproven := !dp.unstable && !dp.isProven(now, e.pathMinProvenBytes, e.pathMinProvenPkts, e.pathMinSurvivalAge)
+			needLarge := !dp.largeOK || dp.lastLargePongAt.IsZero() ||
+				now.Sub(dp.lastLargePongAt) >= largeProbePeriodicInterval ||
+				(warmingUnproven && now.Sub(dp.lastLargePongAt) >= 4*time.Second)
 			var pingFrame []byte
 			if needLarge {
-				if ps.pendingLargeProbes == nil {
-					ps.pendingLargeProbes = make(map[uint64]pendingPing)
+				if dp.pendingLarge == nil {
+					dp.pendingLarge = make(map[uint64]pendingPing)
 				}
 				pingMsg, expectHash := buildLargeProbePing(pid, now)
-				ps.pendingLargeProbes[pid] = pendingPing{sentAt: now, isLarge: true, expectHash: expectHash}
+				dp.pendingLarge[pid] = pendingPing{sentAt: now, isLarge: true, expectHash: expectHash}
 				pingFrame, _ = encodeControlFrame(pingMsg)
 			} else {
-				ps.pendingPings[pid] = now
+				if dp.pendingPings == nil {
+					dp.pendingPings = make(map[uint64]time.Time)
+				}
+				dp.pendingPings[pid] = now
 				pingFrame, _ = encodeControlFrame(&ControlMsg{Type: MsgPing, PingID: pid, SentUnix: now.UnixNano()})
 			}
-			pkt := ps.directSession.sess.Encrypt(pingFrame)
-			addr := ps.directSession.remoteAddr
-			tlsChan := ps.directSession.tlsChannelID
+			if pkt := dp.session.sess.Encrypt(pingFrame); len(pkt) > 0 {
+				probes = append(probes, probeSend{
+					addr:    dp.remoteAddr,
+					tlsChan: dp.tlsChannelID,
+					pkt:     pkt,
+				})
+			}
+		}
+
+		evictedTLS, promotedTLS, promotedUDP := e.reconcileDirectPathsLocked(ps, now)
+		if len(probes) > 0 || len(evictedTLS) > 0 || promotedTLS || promotedUDP {
 			e.mu.Unlock()
-			if len(pkt) > 0 {
-				e.sendDirectCtrl(addr, tlsChan, pkt)
+			for _, pr := range probes {
+				e.sendDirectCtrl(pr.addr, pr.tlsChan, pr.pkt)
+			}
+			for _, chID := range evictedTLS {
+				e.closeTLSChannel(chID)
+			}
+			if promotedTLS || promotedUDP {
+				if localProxyEP, err := e.relays.GetOrCreate(pk); err == nil {
+					e.mu.Lock()
+					if ps2 := e.peers[pk]; ps2 != nil {
+						ps2.activeEndpoint = localProxyEP
+					}
+					e.mu.Unlock()
+					_ = e.wgMgr.SetPeerEndpoint(pk.Base64(), localProxyEP)
+					needSync = true
+				}
 			}
 			e.mu.Lock()
 			ps = e.peers[pk]
@@ -4665,6 +4886,66 @@ func (e *Engine) probeAndEvaluateLinks() {
 			directCtrlHealthy = ps.directSession != nil && now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4 && !directLargeDegraded
 		}
 
+		// 3d. Proactive multi-path redundancy maintenance for WAN peers:
+		// Maintain parallel UDP + TLS pairs (up to 2 UDP + 2 TLS per peer) whenever peer supports TLS
+		// or any active path is unstable, so a fresh replacement path warms up BEFORE old unstable paths retire.
+		if !e.cfg.DisableDirect && ps.ip != "" && !directIsLANNow &&
+			(ps.lastRedundantDial.IsZero() || now.Sub(ps.lastRedundantDial) >= defaultRedundantDialInterval) {
+			udpCnt, tlsCnt := e.countDirectPathsByTransportLocked(ps)
+			hasUnstableTLS := false
+			hasUnstableUDP := false
+			for _, dp := range ps.directPaths {
+				if dp == nil {
+					continue
+				}
+				if dp.unstable {
+					if dp.transport == "tls" {
+						hasUnstableTLS = true
+					} else {
+						hasUnstableUDP = true
+					}
+				}
+			}
+			needStandbyTLS := len(ps.tlsEndpoints) > 0 && tlsCnt < e.maxDirectTLSPaths && (tlsCnt == 0 || hasUnstableTLS || !directCtrlHealthy)
+			needRedundantTLS := len(ps.tlsEndpoints) > 0 && tlsCnt >= 1 && tlsCnt < e.maxDirectTLSPaths && (hasUnstableTLS || (directIsTLSNow && !directCtrlHealthy))
+			needStandbyUDP := (ps.wanEndpoint != "" || ps.controlEndpoint != "") && udpCnt < e.maxDirectUDPPaths && (udpCnt == 0 || hasUnstableUDP || !directCtrlHealthy)
+			if needStandbyTLS || needRedundantTLS || needStandbyUDP {
+				ps.lastRedundantDial = now
+				tlsEPs := append([]string(nil), ps.tlsEndpoints...)
+				tlsSNI := ps.tlsSNI
+				udpEP := ps.wanEndpoint
+				if udpEP == "" {
+					udpEP = ps.controlEndpoint
+				}
+				e.mu.Unlock()
+				if needRedundantTLS && len(tlsEPs) > 0 {
+					epCopy, sniCopy := tlsEPs[0], tlsSNI
+					e.submitHandshakeTask(func() {
+						e.dialRedundantTLSEndpoint(epCopy, sniCopy, "multipath-replace")
+					})
+				} else if needStandbyTLS && len(tlsEPs) > 0 {
+					epCopy, sniCopy := tlsEPs[0], tlsSNI
+					e.submitHandshakeTask(func() {
+						e.dialTLSEndpoint(epCopy, sniCopy, "multipath-standby")
+					})
+				}
+				if needStandbyUDP && udpEP != "" {
+					epCopy := udpEP
+					e.submitHandshakeTask(func() {
+						e.dialCandidateAddress(epCopy, "multipath-standby")
+					})
+				}
+				e.mu.Lock()
+				ps = e.peers[pk]
+				if ps == nil {
+					e.mu.Unlock()
+					continue
+				}
+				directLargeDegraded = ps.directLargeFailStreak >= largeProbeFailThreshold
+				directCtrlHealthy = ps.directSession != nil && now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4 && !directLargeDegraded
+			}
+		}
+
 		// Only manage WireGuard endpoints for peers registered with an IP
 		if ps.ip == "" {
 			e.mu.Unlock()
@@ -4899,15 +5180,49 @@ func (e *Engine) probeAndEvaluateLinks() {
 			//    or asymmetric peer state) even when control pings appear alive!
 			tlsWGStalled := e.checkLoopbackDataPlaneStalledLocked(pk, ps, ws, hasWGStats, now)
 			// 3. If TLS direct session drops, fails large-packet checks, or WG data plane stalls:
-			//    tear down the dead TLS channel (so remote server drops it too) and fail over!
+			//    mark current TLS path unstable (keeping it alive while replacement warms up if still connected,
+			//    only closing if already dead!), dial a fresh redundant TLS/UDP replacement, and fail over!
 			if (!directCtrlHealthy || tlsWGStalled) && (relayAvailable || tlsWGStalled) {
 				var deadTLSChan string
+				var tlsEPs []string
+				tlsSNI := ps.tlsSNI
+				if len(ps.tlsEndpoints) > 0 {
+					tlsEPs = append([]string(nil), ps.tlsEndpoints...)
+				}
 				if ps.directSession != nil && ps.directSession.tlsChannelID != "" {
-					deadTLSChan = ps.directSession.tlsChannelID
-					if mapped, okMap := e.tlsChanToPub[deadTLSChan]; okMap && mapped == pk {
-						delete(e.tlsChanToPub, deadTLSChan)
+					chID := ps.directSession.tlsChannelID
+					pathKey := directPathKeyForSession(ps.directSession)
+					if dp := ps.directPaths[pathKey]; dp != nil {
+						dp.markUnstable(now)
+						// Only close immediately if the TCP/TLS channel is already dead; otherwise keep it
+						// retained in ps.directPaths until replacement path graduates (proven bytes + survival age).
+						if !e.isDirectPathAliveLocked(dp, now) {
+							deadTLSChan = e.removeDirectPathLocked(ps, pathKey)
+						}
+					} else {
+						deadTLSChan = chID
+						if mapped, okMap := e.tlsChanToPub[chID]; okMap && mapped == pk {
+							delete(e.tlsChanToPub, chID)
+						}
 					}
 					ps.directSession = nil
+				}
+				// Check if another healthy direct path (UDP or redundant TLS) is already live in ps.directPaths!
+				if _, promTLS, promUDP := e.reconcileDirectPathsLocked(ps, now); promTLS || promUDP {
+					e.mu.Unlock()
+					if deadTLSChan != "" {
+						e.closeTLSChannel(deadTLSChan)
+					}
+					if localProxyEP, err := e.relays.GetOrCreate(pk); err == nil {
+						e.mu.Lock()
+						if ps2 := e.peers[pk]; ps2 != nil {
+							ps2.activeEndpoint = localProxyEP
+						}
+						e.mu.Unlock()
+						_ = e.wgMgr.SetPeerEndpoint(pk.Base64(), localProxyEP)
+					}
+					needSync = true
+					continue
 				}
 				ps.directTLSFailedUntil = now.Add(directTLSBackoffDuration)
 				ps.directUDPFailedUntil = time.Time{}
@@ -4937,20 +5252,32 @@ func (e *Engine) probeAndEvaluateLinks() {
 						e.closeTLSChannel(deadTLSChan)
 					}
 					e.requestRelayCircuitPath(pathToBuild, pk)
+					for _, tep := range tlsEPs {
+						epCopy, sniCopy := tep, tlsSNI
+						e.submitHandshakeTask(func() {
+							e.dialRedundantTLSEndpoint(epCopy, sniCopy, "tls-stall-replace")
+						})
+					}
 					needSync = true
 					continue
 				}
-				// No relay available yet: release direct-tls so immediate UDP recovery can take over cleanly.
+				// No relay available yet: release direct-tls so immediate UDP/redundant TLS recovery can take over cleanly.
 				ps.linkMode = "direct"
 				ps.directEnteredAt = now
 				ps.directLastProgressAt = now
 				ps.lastLinkSwitch = now
 				ps.linkSwitchCount++
-				log.Printf("[link] peer=%s (%s) DROP stalled direct-tls (reason=%s); retrying direct UDP",
+				log.Printf("[link] peer=%s (%s) DROP stalled direct-tls (reason=%s); retrying direct UDP/redundant TLS",
 					pk.Short(), ps.ip, reason)
 				e.mu.Unlock()
 				if deadTLSChan != "" {
 					e.closeTLSChannel(deadTLSChan)
+				}
+				for _, tep := range tlsEPs {
+					epCopy, sniCopy := tep, tlsSNI
+					e.submitHandshakeTask(func() {
+						e.dialRedundantTLSEndpoint(epCopy, sniCopy, "tls-stall-replace")
+					})
 				}
 				needSync = true
 				continue
@@ -4982,12 +5309,25 @@ func (e *Engine) probeAndEvaluateLinks() {
 				ps.directTLSFailedUntil = time.Time{}
 				ps.lastTLSAttempt = time.Time{}
 				if ps.directSession != nil && ps.directSession.tlsChannelID == "" {
-					if ps.directSession.remoteAddr != nil {
-						if mapped, okMap := e.addrToPub[ps.directSession.remoteAddr.String()]; okMap && mapped == pk {
-							delete(e.addrToPub, ps.directSession.remoteAddr.String())
-						}
+					pathKey := directPathKeyForSession(ps.directSession)
+					if dp := ps.directPaths[pathKey]; dp != nil {
+						dp.markUnstable(now)
 					}
 					ps.directSession = nil
+				}
+				// Promote an already-live healthy standby path (e.g. direct-tls or backup UDP) before falling back to relay!
+				if _, promTLS, promUDP := e.reconcileDirectPathsLocked(ps, now); promTLS || promUDP {
+					e.mu.Unlock()
+					if localProxyEP, err := e.relays.GetOrCreate(pk); err == nil {
+						e.mu.Lock()
+						if ps2 := e.peers[pk]; ps2 != nil {
+							ps2.activeEndpoint = localProxyEP
+						}
+						e.mu.Unlock()
+						_ = e.wgMgr.SetPeerEndpoint(pk.Base64(), localProxyEP)
+					}
+					needSync = true
+					continue
 				}
 				tlsEPs := append([]string(nil), ps.tlsEndpoints...)
 				tlsSNI := ps.tlsSNI
@@ -5935,6 +6275,50 @@ func (e *Engine) Status() StatusSnapshot {
 			if len(ps.tlsEndpoints) > 0 {
 				st.TLSEndpoints = append([]string(nil), ps.tlsEndpoints...)
 				st.TLSSNI = ps.tlsSNI
+			}
+			if len(ps.directPaths) > 0 {
+				nowSt := time.Now()
+				primaryKey := directPathKeyForSession(ps.directSession)
+				dps := make([]DirectPathStatus, 0, len(ps.directPaths))
+				for _, dp := range ps.directPaths {
+					if dp == nil {
+						continue
+					}
+					ep := dp.tlsChannelID
+					if ep == "" && dp.remoteAddr != nil {
+						ep = dp.remoteAddr.String()
+					}
+					ageSec := int64(nowSt.Sub(dp.createdAt).Seconds())
+					if ageSec < 0 {
+						ageSec = 0
+					}
+					dps = append(dps, DirectPathStatus{
+						Key:             dp.key,
+						Transport:       dp.transport,
+						Endpoint:        ep,
+						Primary:         dp.key == primaryKey,
+						Proven:          dp.isProven(nowSt, e.pathMinProvenBytes, e.pathMinProvenPkts, e.pathMinSurvivalAge),
+						Unstable:        dp.unstable,
+						LargeOK:         dp.largeOK,
+						AgeSeconds:      ageSec,
+						RTTMs:           dp.rttMs,
+						TxBytes:         dp.txBytes,
+						RxBytes:         dp.rxBytes,
+						ConsecDataBytes: dp.consecDataBytes,
+						ConsecDataPkts:  dp.consecDataPkts,
+						FailStreak:      dp.failStreak,
+					})
+				}
+				sort.Slice(dps, func(i, j int) bool {
+					if dps[i].Primary != dps[j].Primary {
+						return dps[i].Primary
+					}
+					if dps[i].Proven != dps[j].Proven {
+						return dps[i].Proven
+					}
+					return dps[i].Key < dps[j].Key
+				})
+				st.DirectPaths = dps
 			}
 		}
 		if ws, ok := wgStats[b.PublicKey]; ok {

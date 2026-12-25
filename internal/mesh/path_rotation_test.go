@@ -403,14 +403,21 @@ func TestSplitBrainConvergenceAndLoopbackStallDetection(t *testing.T) {
 	}
 	eng.mu.Unlock()
 
-	rejectedUDP := &crypto.TransportSession{RemotePub: peerPub, RemotePQKeyID: peerPQ, LocalIndex: 11, IsPQFull: true}
-	if got := eng.installSessionWithModeOn(rejectedUDP, wanUDP, "", crypto.Key{}, false); got != nil {
-		t.Fatal("expected rejected cross-transport UDP session to return nil while direct-tls WG is healthy")
+	// With multi-path redundancy, incoming WAN UDP while direct-tls is healthy MUST NOT overwrite
+	// primary direct-tls (it is accepted strictly as a live redundant standby path in ps.directPaths).
+	standbyUDP := &crypto.TransportSession{RemotePub: peerPub, RemotePQKeyID: peerPQ, LocalIndex: 11, IsPQFull: true}
+	if got := eng.installSessionWithModeOn(standbyUDP, wanUDP, "", crypto.Key{}, false); got == nil {
+		t.Fatal("expected redundant standby UDP session to be accepted into ps.directPaths")
 	}
 	eng.mu.Lock()
-	if _, leaked := eng.sessionsByIdx[11]; leaked {
+	if eng.peers[peerPub].directSession.tlsChannelID != "in:deadbeef01020304" || eng.peers[peerPub].linkMode != "direct-tls" {
 		eng.mu.Unlock()
-		t.Fatal("rejected session must be removed from sessionsByIdx")
+		t.Fatal("standby UDP session must NOT overwrite healthy primary direct-tls")
+	}
+	if len(eng.peers[peerPub].directPaths) != 2 {
+		cnt := len(eng.peers[peerPub].directPaths)
+		eng.mu.Unlock()
+		t.Fatalf("expected 2 simultaneous direct paths (1 TLS primary + 1 UDP standby), got %d", cnt)
 	}
 	eng.mu.Unlock()
 
@@ -457,7 +464,8 @@ func TestSplitBrainConvergenceAndLoopbackStallDetection(t *testing.T) {
 		t.Fatal("expected checkLoopbackDataPlaneStalledLocked=false when RxBytes advanced")
 	}
 
-	// Reset back to stalled state and verify incoming UDP handshake NOW takes over and aligns linkMode!
+	// Reset back to stalled state and verify incoming UDP handshake NOW takes over as primary
+	// and aligns linkMode, while retaining the old unstable TLS path until UDP proves itself!
 	ps.dataPlaneLastProgressAt = now.Add(-60 * time.Second)
 	ps.dataPlaneInitRx = 1000
 	eng.mu.Unlock()
@@ -474,8 +482,26 @@ func TestSplitBrainConvergenceAndLoopbackStallDetection(t *testing.T) {
 	if eng.peers[peerPub].linkMode != "direct-nat" {
 		t.Fatalf("expected linkMode to align from direct-tls -> direct-nat, got %q", eng.peers[peerPub].linkMode)
 	}
+	// Old unstable TLS path is retained until replacement UDP path proves sustained data + survival age.
+	oldTLSPath := eng.peers[peerPub].directPaths["tls:in:deadbeef01020304"]
+	if oldTLSPath == nil || !oldTLSPath.unstable {
+		t.Fatalf("expected old TLS path to be retained as unstable until replacement proves itself, got %+v", oldTLSPath)
+	}
+	udpPath := eng.peers[peerPub].directPaths["udp:"+wanUDP.String()]
+	if udpPath == nil {
+		t.Fatal("expected UDP path in ps.directPaths")
+	}
+	// Once replacement UDP proves continuous data + survival age, reconcileDirectPathsLocked evicts old TLS path!
+	udpPath.createdAt = now.Add(-eng.pathMinSurvivalAge - time.Second)
+	udpPath.lastPongAt = now
+	udpPath.consecDataBytes = eng.pathMinProvenBytes
+	udpPath.consecDataPkts = eng.pathMinProvenPkts
+	evicted, _, _ := eng.reconcileDirectPathsLocked(eng.peers[peerPub], now)
+	if len(evicted) != 1 || evicted[0] != "in:deadbeef01020304" {
+		t.Fatalf("expected unstable TLS channel to be evicted once replacement UDP proved itself, got evicted=%v", evicted)
+	}
 	if _, stillMapped := eng.tlsChanToPub["in:deadbeef01020304"]; stillMapped {
-		t.Fatal("expected stale tlsChanToPub entry to be cleaned up on TLS -> UDP convergence")
+		t.Fatal("expected evicted tlsChanToPub entry to be cleaned up after replacement graduated")
 	}
 }
 
