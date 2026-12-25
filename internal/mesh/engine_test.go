@@ -478,6 +478,7 @@ func TestAutomaticLinkSwitchDirectToRelayAndBack(t *testing.T) {
 	// 3. Simulate direct path recovery (fresh direct PONGs & cooldown elapsed) -> verify switch back to direct!
 	nodeB.mu.Lock()
 	psC = nodeB.peers[nodeC.PublicKey()]
+	psC.directPaths = nil
 	psC.lastDirectPong = time.Now()
 	psC.directFailStreak = 0
 	psC.directOKStreak = 3
