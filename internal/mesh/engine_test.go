@@ -2367,11 +2367,6 @@ func TestPQStormPreventionBackoffAndRelayStability(t *testing.T) {
 		PQRekeyIntv:           10 * time.Minute,
 		AllowPrivateDiscovery: true,
 	})
-	t.Cleanup(func() {
-		nodeA.mu.Lock()
-		nodeA.cfg.AllowPrivateDiscovery = true
-		nodeA.mu.Unlock()
-	})
 	addrA := fmt.Sprintf("127.0.0.1:%d", nodeA.ActualControlPort())
 
 	nodeB := startNode(t, ctx, Config{
@@ -2517,6 +2512,8 @@ func TestPQStormPreventionBackoffAndRelayStability(t *testing.T) {
 
 	// 5. Cross-site private RFC1918 LAN IP (outside local subnets and different public IP) MUST be skipped
 	//    with zero PQ handshake attempts when AllowPrivateDiscovery is false.
+	cancel()
+	time.Sleep(200 * time.Millisecond)
 	nodeA.mu.Lock()
 	nodeA.cfg.AllowPrivateDiscovery = false
 	nodeA.localLANPrefixes = []netip.Prefix{netip.MustParsePrefix("10.99.0.0/24")}
