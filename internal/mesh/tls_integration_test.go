@@ -21,6 +21,32 @@ import (
 	"github.com/vincent-163/wg-mesh/internal/crypto"
 )
 
+// peerPQRelayLinkLocked reports PQ-1RTT and rendered link mode for a registered peer IP.
+// Caller must hold e.mu.
+func peerPQRelayLinkLocked(e *Engine, peerIP string) (pq1rtt bool, linkMode string) {
+	for _, ps := range e.peers {
+		if ps == nil || ps.ip != peerIP {
+			continue
+		}
+		pq1rtt = (ps.directSession != nil && ps.directSession.sess != nil && ps.directSession.sess.IsPQFull) ||
+			(ps.relayedSession != nil && ps.relayedSession.sess != nil && ps.relayedSession.sess.IsPQFull)
+		linkMode = ps.linkMode
+		if ps.linkMode == "relay" && !ps.activeRelay.IsZero() {
+			path := ps.activeRelayPath
+			if len(path) == 0 {
+				path = []crypto.Key{ps.activeRelay}
+			}
+			prefix := "relay:"
+			if rps := e.peers[path[0]]; rps != nil && rps.directSession != nil && rps.directSession.tlsChannelID != "" {
+				prefix = "relay-tls:"
+			}
+			linkMode = prefix + formatRelayPathShort(path)
+		}
+		return pq1rtt, linkMode
+	}
+	return false, ""
+}
+
 func startTestFallbackHTTPS(t *testing.T, sentinel string) (string, func()) {
 	t.Helper()
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -320,25 +346,28 @@ func TestTLSRealityHeterogeneousRelayTLSToUDP(t *testing.T) {
 	// Wait for A <-> B end-to-end PQ-1RTT over heterogeneous Relay R (A--TLS-->R--UDP-->B)!
 	var aSeesBMode string
 	waitUntil(t, handshakeWait, "heterogeneous relay PQ-1RTT A(TLS)<->B(UDP)", func() bool {
-		stA := engA.Status()
-		stB := engB.Status()
-		aOK, bOK := false, false
-		for _, p := range stA.Peers {
-			if p.IP == "192.168.38.3" && p.PQState == "pq-1rtt" && strings.HasPrefix(p.LinkMode, "relay-tls:") {
-				aOK = true
-				aSeesBMode = p.LinkMode
-			}
-		}
-		for _, p := range stB.Peers {
-			if p.IP == "192.168.38.2" && p.PQState == "pq-1rtt" && strings.HasPrefix(p.LinkMode, "relay:") {
-				bOK = true
-			}
+		engA.mu.Lock()
+		aPQ, aMode := peerPQRelayLinkLocked(engA, "192.168.38.3")
+		engA.mu.Unlock()
+		engB.mu.Lock()
+		bPQ, bMode := peerPQRelayLinkLocked(engB, "192.168.38.2")
+		engB.mu.Unlock()
+		aOK := aPQ && strings.HasPrefix(aMode, "relay-tls:")
+		bOK := bPQ && strings.HasPrefix(bMode, "relay:")
+		if aOK {
+			aSeesBMode = aMode
 		}
 		return aOK && bOK
 	})
 
 	if !strings.HasPrefix(aSeesBMode, "relay-tls:") {
-		t.Fatalf("expected Node A to reach Node B via relay-tls, got A=%+v B=%+v", engA.Status().Peers, engB.Status().Peers)
+		engA.mu.Lock()
+		_, aMode := peerPQRelayLinkLocked(engA, "192.168.38.3")
+		engA.mu.Unlock()
+		engB.mu.Lock()
+		_, bMode := peerPQRelayLinkLocked(engB, "192.168.38.2")
+		engB.mu.Unlock()
+		t.Fatalf("expected Node A to reach Node B via relay-tls, got A mode=%q B mode=%q", aMode, bMode)
 	}
 
 	// Wait briefly for 0x0B/0x0C circuit to finish binding, then verify data plane A -> R(TLS->UDP) -> B!
