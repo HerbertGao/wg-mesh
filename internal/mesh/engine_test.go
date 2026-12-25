@@ -1226,7 +1226,8 @@ func TestSingleLayerRawWG_DirectNAT_Relay_And_ConeNAT(t *testing.T) {
 		EnableTracker: false,
 		DryRunWG:      true,
 		AllowRelay:    true,
-		LinkProbeIntv: 500 * time.Millisecond,
+		// Long interval so relay proxy endpoints stay on loopback (Windows runners also probe LAN quickly).
+		LinkProbeIntv: time.Hour,
 	})
 	addrA := fmt.Sprintf("127.0.0.1:%d", nodeA.ActualControlPort())
 
@@ -1243,7 +1244,7 @@ func TestSingleLayerRawWG_DirectNAT_Relay_And_ConeNAT(t *testing.T) {
 		DryRunWG:       true,
 		DisableDirect:  true,
 		AllowRelay:     true,
-		LinkProbeIntv:  500 * time.Millisecond,
+		LinkProbeIntv:  time.Hour,
 	})
 	nodeC := startNode(t, ctx, Config{
 		PSK:            psk,
@@ -1258,7 +1259,7 @@ func TestSingleLayerRawWG_DirectNAT_Relay_And_ConeNAT(t *testing.T) {
 		DryRunWG:       true,
 		DisableDirect:  true,
 		AllowRelay:     true,
-		LinkProbeIntv:  500 * time.Millisecond,
+		LinkProbeIntv:  time.Hour,
 	})
 
 	var bProxyForC string
@@ -1311,6 +1312,15 @@ func TestSingleLayerRawWG_DirectNAT_Relay_And_ConeNAT(t *testing.T) {
 		cDone <- got
 	}()
 
+	for _, p := range nodeB.Status().Peers {
+		if p.PublicKey == nodeC.PublicKey().Base64() && strings.HasPrefix(p.LinkMode, "relay:") && p.ActiveEndpoint != "" {
+			bProxyForC = p.ActiveEndpoint
+			break
+		}
+	}
+	if bProxyForC == "" {
+		t.Fatal("missing relay proxy endpoint on B for C before raw WG relay send")
+	}
 	proxyAddr, _ := net.ResolveUDPAddr("udp4", bProxyForC)
 	if _, err := fakeWGB.WriteToUDP(wgTransportPkt, proxyAddr); err != nil {
 		t.Fatal(err)
@@ -2357,6 +2367,11 @@ func TestPQStormPreventionBackoffAndRelayStability(t *testing.T) {
 		PQRekeyIntv:           10 * time.Minute,
 		AllowPrivateDiscovery: true,
 	})
+	t.Cleanup(func() {
+		nodeA.mu.Lock()
+		nodeA.cfg.AllowPrivateDiscovery = true
+		nodeA.mu.Unlock()
+	})
 	addrA := fmt.Sprintf("127.0.0.1:%d", nodeA.ActualControlPort())
 
 	nodeB := startNode(t, ctx, Config{
@@ -2515,7 +2530,6 @@ func TestPQStormPreventionBackoffAndRelayStability(t *testing.T) {
 	nodeA.mu.Lock()
 	pendingAfterCrossLAN := len(nodeA.pendingPQFull) + len(nodeA.pendingPQBoot)
 	_, crossLANTouched := nodeA.candidates["192.168.1.4:51821"]
-	nodeA.cfg.AllowPrivateDiscovery = true
 	nodeA.mu.Unlock()
 	if pendingAfterCrossLAN != pendingBeforeCrossLAN || crossLANTouched {
 		t.Fatalf("expected cross-site private LAN IP to be skipped completely (pending %d->%d, touched=%v)",
