@@ -257,6 +257,7 @@ func (e *Engine) handlePQPubKeyReq(as *activeSession, frame []byte) {
 	haveRemote := e.pqStore.HasPQID(remotePQID)
 
 	startSender := false
+	isTLS := false
 	var ackCh chan pqAckSignal
 
 	e.mu.Lock()
@@ -272,12 +273,13 @@ func (e *Engine) handlePQPubKeyReq(as *activeSession, frame []byte) {
 	if flags&pqFlagNeedPK != 0 && wantID == e.pqID.PQKeyID && !bs.sending {
 		bs.sending = true
 		ackCh = bs.sendAckCh
+		isTLS = as.tlsChannelID != ""
 		startSender = true
 	}
 	e.mu.Unlock()
 
 	if startSender {
-		go e.runPKSender(as.sess.LocalIndex, as, ackCh)
+		go e.runPKSender(as.sess.LocalIndex, as, ackCh, isTLS)
 	}
 	if haveRemote {
 		// Let peer know we already have their verified PK cached.
@@ -286,7 +288,7 @@ func (e *Engine) handlePQPubKeyReq(as *activeSession, frame []byte) {
 	e.maybeUpgradeBootToPQFull(as.sess.LocalIndex)
 }
 
-func (e *Engine) runPKSender(bootIdx uint32, as *activeSession, ackCh chan pqAckSignal) {
+func (e *Engine) runPKSender(bootIdx uint32, as *activeSession, ackCh chan pqAckSignal, isTLS bool) {
 	defer func() {
 		e.mu.Lock()
 		if bs := e.bootSessions[bootIdx]; bs != nil && bs.as == as {
@@ -304,7 +306,7 @@ func (e *Engine) runPKSender(bootIdx uint32, as *activeSession, ackCh chan pqAck
 			frame := encodePQPubKeyChunk(e.pqID.PQKeyID, idx, pkBytes)
 			e.sendOnSession(as, frame)
 			if (n+1)%16 == 0 {
-				if as.tlsChannelID != "" {
+				if isTLS {
 					time.Sleep(4 * time.Millisecond)
 				} else {
 					time.Sleep(2 * time.Millisecond)

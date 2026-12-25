@@ -243,7 +243,11 @@ func (m *Manager) LocalIP() netip.Addr {
 	defer m.mu.Unlock()
 	return m.localIP
 }
-func (m *Manager) InterfaceName() string { return m.iface }
+func (m *Manager) InterfaceName() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.iface
+}
 func (m *Manager) ListenPort() uint16 {
 	m.mu.Lock()
 	defer m.mu.Unlock()

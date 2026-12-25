@@ -1998,6 +1998,16 @@ func TestSecurityHardening_ReauditRound1Fixes(t *testing.T) {
 	//    and cleanupExpired() MUST Zero() timed-out pending handshakes!
 	// =========================================================================
 	realSrcB := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(nodeB.ActualControlPort())}
+	// If nodeA already upgraded nodeB to a healthy LAN endpoint, reuse that endpoint so
+	// installSessionWithModeOn does not legitimately reject a LAN->loopback downgrade.
+	nodeA.mu.Lock()
+	if psB := nodeA.peers[nodeB.PublicKey()]; psB != nil && psB.directSession != nil && psB.directSession.remoteAddr != nil {
+		realSrcB = &net.UDPAddr{
+			IP:   append(net.IP(nil), psB.directSession.remoteAddr.IP...),
+			Port: psB.directSession.remoteAddr.Port,
+		}
+	}
+	nodeA.mu.Unlock()
 
 	// 3a. Phase 0 (pendingPQBoot)
 	bsA, bootInit, err := crypto.NewPQBootstrapInitiator(nodeA.pqID, nodeA.netKeys, 992001)

@@ -2378,6 +2378,8 @@ func (e *Engine) handleNoisePacketOrigin(src *net.UDPAddr, tlsChanID string, via
 				}
 			}
 		}
+		curTLSChanID := as.tlsChannelID
+		curViaRelay := as.viaRelay
 		e.mu.Unlock()
 
 		if committedPendingPSK {
@@ -2386,7 +2388,7 @@ func (e *Engine) handleNoisePacketOrigin(src *net.UDPAddr, tlsChanID string, via
 
 		// WireGuard §6.1: Responder promotes staged PQ session atomically upon first verified transport frame!
 		if promoted && !as.sess.IsBootstrap {
-			installed := e.installSessionWithModeOn(as.sess, src, as.tlsChannelID, as.viaRelay, false)
+			installed := e.installSessionWithModeOn(as.sess, src, curTLSChanID, curViaRelay, false)
 			if installed != nil {
 				if e.LocalIP().IsValid() {
 					if frame, err := encodeControlFrame(e.buildRegisterMsg(src)); err == nil {
@@ -2418,7 +2420,7 @@ func (e *Engine) handleNoisePacketOrigin(src *net.UDPAddr, tlsChanID string, via
 			return
 		}
 
-		e.handleTransportFrameOn(as.sess.RemotePub, as.sess.RemotePQKeyID, src, as.tlsChannelID, viaRelay, pt)
+		e.handleTransportFrameOn(as.sess.RemotePub, as.sess.RemotePQKeyID, src, curTLSChanID, viaRelay, pt)
 	}
 }
 
@@ -5949,7 +5951,7 @@ func (e *Engine) Status() StatusSnapshot {
 
 	snap := StatusSnapshot{
 		Hostname:           e.cfg.Hostname,
-		Interface:          e.cfg.Interface,
+		Interface:          e.wgMgr.InterfaceName(),
 		Subnet:             e.cfg.Subnet,
 		LocalIP:            localIPStr,
 		PublicKey:          localPubB64,
