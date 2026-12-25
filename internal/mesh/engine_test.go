@@ -457,6 +457,9 @@ func TestAutomaticLinkSwitchDirectToRelayAndBack(t *testing.T) {
 	psC.lastDirectPong = time.Now().Add(-30 * time.Second)
 	psC.directFailStreak = 4
 	psC.directOKStreak = 0
+	psC.directLargeFailStreak = largeProbeFailThreshold
+	// probeAndEvaluateLinks pings live directPaths; on fast CI LAN that revives health before the relay switch.
+	psC.directPaths = nil
 	// Ensure relay candidate A is fresh
 	psC.relayCandidates[nodeA.PublicKey()] = relayCandidate{rttMs: 10, lastSeen: time.Now()}
 	nodeB.mu.Unlock()
@@ -479,22 +482,33 @@ func TestAutomaticLinkSwitchDirectToRelayAndBack(t *testing.T) {
 	psC = nodeB.peers[nodeC.PublicKey()]
 	psC.lastDirectPong = time.Now()
 	psC.directFailStreak = 0
+	psC.directLargeFailStreak = 0
+	psC.directLargeOK = true
 	psC.directOKStreak = 3
 	psC.directRTTMs = 2
 	psC.lastLinkSwitch = time.Now().Add(-20 * time.Second)
+	for _, dp := range psC.directPaths {
+		if dp == nil {
+			continue
+		}
+		dp.unstable = false
+		dp.failStreak = 0
+		dp.okStreak = 3
+		dp.largeOK = true
+		dp.largeFailStreak = 0
+		dp.lastPongAt = time.Now()
+	}
 	nodeB.mu.Unlock()
 
-	nodeB.probeAndEvaluateLinks()
-
-	var switchedBackToDirect bool
-	for _, p := range nodeB.Status().Peers {
-		if p.PublicKey == nodeC.PublicKey().Base64() && p.LinkMode == "direct" && p.LinkSwitchCount >= 2 {
-			switchedBackToDirect = true
+	waitUntil(t, 8*time.Second, "nodeB switches C back to direct after recovery", func() bool {
+		nodeB.probeAndEvaluateLinks()
+		for _, p := range nodeB.Status().Peers {
+			if p.PublicKey == nodeC.PublicKey().Base64() && p.LinkMode == "direct" && p.LinkSwitchCount >= 2 {
+				return true
+			}
 		}
-	}
-	if !switchedBackToDirect {
-		t.Fatalf("expected nodeB to auto-switch C back to direct on recovery; status=%+v", nodeB.Status().Peers)
-	}
+		return false
+	})
 }
 
 func TestLANPriority_NoRehandshakeStorm_And_DirectNatRecovery(t *testing.T) {
@@ -950,6 +964,8 @@ func TestLinkRecoveryRegressions_DefectsAtoE(t *testing.T) {
 	nodeB.mu.Lock()
 	psA = nodeB.peers[nodeA.PublicKey()]
 	psA.directPaths = nil
+	psA.directSession.remoteAddr = wanAddr
+	psA.controlEndpoint = wanAddr.String()
 	psA.linkMode = "direct-nat"
 	psA.peerBehindNAT = true
 	psA.directWGFailedUntil = time.Time{} // backoff expired
@@ -957,6 +973,10 @@ func TestLinkRecoveryRegressions_DefectsAtoE(t *testing.T) {
 	psA.lastDirectPong = time.Now()
 	psA.directFailStreak = 0
 	psA.lastLinkSwitch = time.Now().Add(-1 * time.Minute)
+	psA.observedWGEP = ""
+	psA.observedWGEPBy = make(map[crypto.Key]observedWGEPEntry)
+	psA.wgSymmetricNAT = true
+	nodeB.selfWGSymmetricNAT = true
 	nodeB.mu.Unlock()
 
 	nodeB.probeAndEvaluateLinks()
@@ -1226,7 +1246,8 @@ func TestSingleLayerRawWG_DirectNAT_Relay_And_ConeNAT(t *testing.T) {
 		EnableTracker: false,
 		DryRunWG:      true,
 		AllowRelay:    true,
-		LinkProbeIntv: 500 * time.Millisecond,
+		// Long interval so relay proxy endpoints stay on loopback (Windows runners also probe LAN quickly).
+		LinkProbeIntv: time.Hour,
 	})
 	addrA := fmt.Sprintf("127.0.0.1:%d", nodeA.ActualControlPort())
 
@@ -1243,7 +1264,7 @@ func TestSingleLayerRawWG_DirectNAT_Relay_And_ConeNAT(t *testing.T) {
 		DryRunWG:       true,
 		DisableDirect:  true,
 		AllowRelay:     true,
-		LinkProbeIntv:  500 * time.Millisecond,
+		LinkProbeIntv:  time.Hour,
 	})
 	nodeC := startNode(t, ctx, Config{
 		PSK:            psk,
@@ -1258,7 +1279,7 @@ func TestSingleLayerRawWG_DirectNAT_Relay_And_ConeNAT(t *testing.T) {
 		DryRunWG:       true,
 		DisableDirect:  true,
 		AllowRelay:     true,
-		LinkProbeIntv:  500 * time.Millisecond,
+		LinkProbeIntv:  time.Hour,
 	})
 
 	var bProxyForC string
@@ -1311,6 +1332,15 @@ func TestSingleLayerRawWG_DirectNAT_Relay_And_ConeNAT(t *testing.T) {
 		cDone <- got
 	}()
 
+	for _, p := range nodeB.Status().Peers {
+		if p.PublicKey == nodeC.PublicKey().Base64() && strings.HasPrefix(p.LinkMode, "relay:") && p.ActiveEndpoint != "" {
+			bProxyForC = p.ActiveEndpoint
+			break
+		}
+	}
+	if bProxyForC == "" {
+		t.Fatal("missing relay proxy endpoint on B for C before raw WG relay send")
+	}
 	proxyAddr, _ := net.ResolveUDPAddr("udp4", bProxyForC)
 	if _, err := fakeWGB.WriteToUDP(wgTransportPkt, proxyAddr); err != nil {
 		t.Fatal(err)
@@ -1419,7 +1449,8 @@ func TestSecurityHardening_AllAuditFixes(t *testing.T) {
 		EnableTracker: false,
 		DryRunWG:      true,
 		AllowRelay:    true,
-		LinkProbeIntv: 500 * time.Millisecond,
+		// Long interval so P1 #3 spoof checks are not racy with link probes (notably on Windows CI).
+		LinkProbeIntv: time.Hour,
 	})
 	addrA := fmt.Sprintf("127.0.0.1:%d", nodeA.ActualControlPort())
 
@@ -1437,7 +1468,7 @@ func TestSecurityHardening_AllAuditFixes(t *testing.T) {
 		BootstrapPeers: []string{addrA},
 		DryRunWG:       true,
 		AllowRelay:     true,
-		LinkProbeIntv:  500 * time.Millisecond,
+		LinkProbeIntv:  time.Hour,
 	})
 
 	waitUntil(t, 10*time.Second, "sec-a and sec-b complete PQ-1RTT handshake", func() bool {
@@ -1787,7 +1818,7 @@ func TestSecurityHardening_ReauditRound1Fixes(t *testing.T) {
 		EnableTracker: false,
 		DryRunWG:      true,
 		AllowRelay:    true,
-		LinkProbeIntv: 500 * time.Millisecond,
+		LinkProbeIntv: time.Hour, // lab inject races with probe/LAN refresh if probes run frequently
 	})
 	addrA := fmt.Sprintf("127.0.0.1:%d", nodeA.ActualControlPort())
 
@@ -1803,7 +1834,7 @@ func TestSecurityHardening_ReauditRound1Fixes(t *testing.T) {
 		BootstrapPeers: []string{addrA},
 		DryRunWG:       true,
 		AllowRelay:     true,
-		LinkProbeIntv:  500 * time.Millisecond,
+		LinkProbeIntv:  time.Hour,
 	})
 	waitUntil(t, 12*time.Second, "ra-a and ra-b complete PQ-1RTT handshake", func() bool {
 		aOK, bOK := false, false
@@ -2008,14 +2039,19 @@ func TestSecurityHardening_ReauditRound1Fixes(t *testing.T) {
 	//    first MUST NOT delete pendingPQFull/pendingPQBoot or break the real response,
 	//    and cleanupExpired() MUST Zero() timed-out pending handshakes!
 	// =========================================================================
-	realSrcB := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(nodeB.ActualControlPort())}
-	// If nodeA already upgraded nodeB to a healthy LAN endpoint, reuse that endpoint so
-	// installSessionWithModeOn does not legitimately reject a LAN->loopback downgrade.
 	nodeA.mu.Lock()
-	if psB := nodeA.peers[nodeB.PublicKey()]; psB != nil && psB.directSession != nil && psB.directSession.remoteAddr != nil {
+	if ps := nodeA.peers[nodeB.PublicKey()]; ps != nil {
+		// Lab injects parallel PQ responses while pq-1rtt is already up; clear direct health so
+		// installSessionWithModeOn accepts them (macOS runners upgrade to LAN quickly).
+		ps.lastDirectPong = time.Time{}
+		ps.directFailStreak = 0
+		ps.directLargeFailStreak = 0
+	}
+	realSrcB := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(nodeB.ActualControlPort())}
+	if ps := nodeA.peers[nodeB.PublicKey()]; ps != nil && ps.directSession != nil && ps.directSession.remoteAddr != nil {
 		realSrcB = &net.UDPAddr{
-			IP:   append(net.IP(nil), psB.directSession.remoteAddr.IP...),
-			Port: psB.directSession.remoteAddr.Port,
+			IP:   append(net.IP(nil), ps.directSession.remoteAddr.IP...),
+			Port: ps.directSession.remoteAddr.Port,
 		}
 	}
 	nodeA.mu.Unlock()
@@ -2060,6 +2096,18 @@ func TestSecurityHardening_ReauditRound1Fixes(t *testing.T) {
 	}
 
 	// 3b. Phase 1 (pendingPQFull)
+	invalidateDirectHealthForLab := func() {
+		nodeA.mu.Lock()
+		if ps := nodeA.peers[nodeB.PublicKey()]; ps != nil {
+			ps.lastDirectPong = time.Now().Add(-time.Hour)
+			ps.directFailStreak = 1
+			ps.directLargeFailStreak = 0
+		}
+		nodeA.mu.Unlock()
+	}
+	// Non-LAN lab source: healthy LAN primary rejects installSessionWithModeOn for WAN-looking paths.
+	labSrcB := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 50), Port: int(nodeB.ActualControlPort())}
+
 	hsA, pqInit2, err := crypto.NewPQInitiatorHandshake(nodeA.pqID, cachedBOnA, nodeA.netKeys, 993001)
 	if err != nil {
 		t.Fatal(err)
@@ -2073,22 +2121,18 @@ func TestSecurityHardening_ReauditRound1Fixes(t *testing.T) {
 	macFull := crypto.ComputePQMAC1(nodeA.netKeys.MAC1Key, forgedPQResp2[:len(forgedPQResp2)-crypto.MAC1Size])
 	copy(forgedPQResp2[len(forgedPQResp2)-crypto.MAC1Size:], macFull[:])
 
+	invalidateDirectHealthForLab()
 	nodeA.mu.Lock()
-	if psB := nodeA.peers[nodeB.PublicKey()]; psB != nil && psB.directSession != nil && psB.directSession.remoteAddr != nil {
-		realSrcB = &net.UDPAddr{
-			IP:   append(net.IP(nil), psB.directSession.remoteAddr.IP...),
-			Port: psB.directSession.remoteAddr.Port,
-		}
-	}
 	nodeA.pendingPQFull[993001] = &pendingPQHandshake{
 		hs:         hsA,
-		remoteAddr: realSrcB,
+		remoteAddr: labSrcB,
 		targetPub:  nodeB.PublicKey(),
 		createdAt:  time.Now(),
 	}
 	nodeA.mu.Unlock()
 	// Forged response arrives first -> must NOT delete or corrupt pendingPQFull[993001]
-	nodeA.handleNoisePacket(realSrcB, crypto.Key{}, crypto.Key{}, forgedPQResp2)
+	invalidateDirectHealthForLab()
+	nodeA.handleNoisePacket(labSrcB, crypto.Key{}, crypto.Key{}, forgedPQResp2)
 	nodeA.mu.Lock()
 	_, fullStillPending := nodeA.pendingPQFull[993001]
 	nodeA.mu.Unlock()
@@ -2096,7 +2140,8 @@ func TestSecurityHardening_ReauditRound1Fixes(t *testing.T) {
 		t.Fatalf("P2 #3 regression: forged MAC1-valid PacketPQResp deleted pendingPQFull entry!")
 	}
 	// Real response arrives next -> must succeed and install session!
-	nodeA.handleNoisePacket(realSrcB, crypto.Key{}, crypto.Key{}, realPQResp2)
+	invalidateDirectHealthForLab()
+	nodeA.handleNoisePacket(labSrcB, crypto.Key{}, crypto.Key{}, realPQResp2)
 	nodeA.mu.Lock()
 	_, fullAfterReal := nodeA.pendingPQFull[993001]
 	_, hasSession := nodeA.sessionsByIdx[993001]
@@ -2496,21 +2541,36 @@ func TestPQStormPreventionBackoffAndRelayStability(t *testing.T) {
 
 	// 5. Cross-site private RFC1918 LAN IP (outside local subnets and different public IP) MUST be skipped
 	//    with zero PQ handshake attempts when AllowPrivateDiscovery is false.
-	nodeA.mu.Lock()
-	nodeA.cfg.AllowPrivateDiscovery = false
-	nodeA.localLANPrefixes = []netip.Prefix{netip.MustParsePrefix("10.99.0.0/24")}
-	nodeA.observedEndpoint = "203.0.113.9:51821"
-	pendingBeforeCrossLAN := len(nodeA.pendingPQFull) + len(nodeA.pendingPQBoot)
-	nodeA.mu.Unlock()
+	// Use a quiescent engine (no Run goroutines) so background probes cannot race this assertion.
+	crossLANLab, err := NewEngine(Config{
+		PSK:                   psk,
+		Hostname:              "opt-crosslan-lab",
+		StateDir:              t.TempDir(),
+		ControlPort:           0,
+		WGPort:                56899,
+		PinnedIP:              "192.168.38.99",
+		EnableDHT:             false,
+		EnableTracker:         false,
+		EnableLANDiscovery:    false,
+		DryRunWG:              true,
+		AllowPrivateDiscovery: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	crossLANLab.mu.Lock()
+	crossLANLab.localLANPrefixes = []netip.Prefix{netip.MustParsePrefix("10.99.0.0/24")}
+	crossLANLab.observedEndpoint = "203.0.113.9:51821"
+	pendingBeforeCrossLAN := len(crossLANLab.pendingPQFull) + len(crossLANLab.pendingPQBoot)
+	crossLANLab.mu.Unlock()
 
-	nodeA.dialCandidateAddress("192.168.1.4:51821", "gossip")
-	nodeA.dialCandidateAddress("192.168.1.8:51821", "lan-probe")
+	crossLANLab.dialCandidateAddress("192.168.1.4:51821", "gossip")
+	crossLANLab.dialCandidateAddress("192.168.1.8:51821", "lan-probe")
 
-	nodeA.mu.Lock()
-	pendingAfterCrossLAN := len(nodeA.pendingPQFull) + len(nodeA.pendingPQBoot)
-	_, crossLANTouched := nodeA.candidates["192.168.1.4:51821"]
-	nodeA.cfg.AllowPrivateDiscovery = true
-	nodeA.mu.Unlock()
+	crossLANLab.mu.Lock()
+	pendingAfterCrossLAN := len(crossLANLab.pendingPQFull) + len(crossLANLab.pendingPQBoot)
+	_, crossLANTouched := crossLANLab.candidates["192.168.1.4:51821"]
+	crossLANLab.mu.Unlock()
 	if pendingAfterCrossLAN != pendingBeforeCrossLAN || crossLANTouched {
 		t.Fatalf("expected cross-site private LAN IP to be skipped completely (pending %d->%d, touched=%v)",
 			pendingBeforeCrossLAN, pendingAfterCrossLAN, crossLANTouched)
