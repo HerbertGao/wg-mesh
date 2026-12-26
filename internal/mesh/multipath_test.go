@@ -2,6 +2,7 @@ package mesh
 
 import (
 	"context"
+	"encoding/binary"
 	"net"
 	"testing"
 	"time"
@@ -851,4 +852,386 @@ func TestMultipathProvenRequiresLargeOKAndLowLossAndCircuitBreakerSkipsOffline(t
 	if until, penalized := psDead.relayPenalties[relay1]; penalized && until.After(now) {
 		t.Fatalf("offline peer penalized healthy relay1 until %v", until)
 	}
+}
+
+// TestMultipathAsymmetricRelayFwdAndDlv verifies that single-layer relay forwarding (0x0B)
+// and delivery (0x0C) accept packets arriving on ANY live authenticated path in ps.directPaths
+// (including standby UDP/TLS paths when two peers independently select different primary paths
+// in [1u+1t] or [0u+2t] multipath mode), preventing asymmetric relay blackholes and false
+// DroppedInvalidMAC storms.
+func TestMultipathAsymmetricRelayFwdAndDlv(t *testing.T) {
+	psk, err := crypto.GeneratePSK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := NewEngine(Config{
+		PSK:                   psk,
+		Hostname:              "mp-relay-asym",
+		Subnet:                "192.168.37.0/24",
+		StateDir:              t.TempDir(),
+		DryRunWG:              true,
+		AllowRelay:            true,
+		AllowPrivateDiscovery: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.relays.Close()
+
+	// Create a real loopback UDP listener as destination so handleRawRelayFwdOrigin can forward 0x0C!
+	destConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer destConn.Close()
+	engConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engConn.Close()
+	eng.udpConn.Store(engConn)
+
+	peerA := makeTestKey(170)
+	peerB := makeTestKey(171)
+	relayR := makeTestKey(172)
+	now := time.Now()
+
+	if _, _, err := eng.reg.Register("192.168.37.25", peerA, "k70pro", 51830, "", "101.82.212.155:5573", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := eng.reg.Register("192.168.37.32", peerB, "netcup-us", 51830, "", destConn.LocalAddr().String(), false); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := eng.reg.Register("192.168.37.7", relayR, "bandw", 51830, "", "74.211.104.103:51831", false); err != nil {
+		t.Fatal(err)
+	}
+
+	udpA := &net.UDPAddr{IP: net.IPv4(101, 82, 212, 155), Port: 5573}
+	tlsA := "in:deadbeef00112233"
+	udpR := &net.UDPAddr{IP: net.IPv4(74, 211, 104, 103), Port: 51831}
+	tlsR := "out:74.211.104.103:443"
+
+	eng.mu.Lock()
+	// 1) Relay forwarding (0x0B): eng's primary to peerA is UDP, standby is TLS.
+	//    peerA sends 0x0B over TLS -> must match standby TLS path and forward 0x0C to peerB!
+	psA := eng.getOrCreatePeerLocked(peerA)
+	psA.ip = "192.168.37.25"
+	psA.rawWGCap = true
+	asAUDP := &activeSession{
+		sess: &crypto.TransportSession{RemotePub: peerA, LocalIndex: 8101, IsPQFull: true, CreatedAt: now},
+		remoteAddr: udpA, isDirect: true, lastUsed: now,
+	}
+	asATLS := &activeSession{
+		sess: &crypto.TransportSession{RemotePub: peerA, LocalIndex: 8102, IsPQFull: true, CreatedAt: now},
+		tlsChannelID: tlsA, isDirect: true, lastUsed: now,
+	}
+	psA.directSession = asAUDP
+	psA.lastDirectPong = now
+	eng.upsertDirectPathLocked(psA, asAUDP, now)
+	eng.upsertDirectPathLocked(psA, asATLS, now)
+
+	psB := eng.getOrCreatePeerLocked(peerB)
+	psB.ip = "192.168.37.32"
+	psB.rawWGCap = true
+	asB := &activeSession{
+		sess: &crypto.TransportSession{RemotePub: peerB, LocalIndex: 8103, IsPQFull: true, CreatedAt: now},
+		remoteAddr: destConn.LocalAddr().(*net.UDPAddr), isDirect: true, lastUsed: now,
+	}
+	psB.directSession = asB
+	psB.lastDirectPong = now
+	eng.upsertDirectPathLocked(psB, asB, now)
+
+	const fwdID uint32 = 0x11223344
+	const dlvID uint32 = 0x55667788
+	eng.hostedCircuitByFwdID[fwdID] = &hostedRelayCircuit{
+		srcPub:     peerA,
+		destPub:    peerB,
+		prevHopPub: peerA,
+		nextHopPub: peerB,
+		outTag:     crypto.PacketRawRelayDlv,
+		fwdID:      fwdID,
+		outID:      dlvID,
+		expiresAt:  now.Add(5 * time.Minute),
+	}
+
+	// 2) Relay delivery (0x0C): eng's primary to relayR is TLS, standby is UDP.
+	//    relayR sends 0x0C over UDP -> must match standby UDP path and accept!
+	psR := eng.getOrCreatePeerLocked(relayR)
+	psR.ip = "192.168.37.7"
+	psR.rawWGCap = true
+	asRTLS := &activeSession{
+		sess: &crypto.TransportSession{RemotePub: relayR, LocalIndex: 8104, IsPQFull: true, CreatedAt: now},
+		tlsChannelID: tlsR, isDirect: true, lastUsed: now,
+	}
+	asRUDP := &activeSession{
+		sess: &crypto.TransportSession{RemotePub: relayR, LocalIndex: 8105, IsPQFull: true, CreatedAt: now},
+		remoteAddr: udpR, isDirect: true, lastUsed: now,
+	}
+	psR.directSession = asRTLS
+	psR.lastDirectPong = now
+	eng.upsertDirectPathLocked(psR, asRTLS, now)
+	eng.upsertDirectPathLocked(psR, asRUDP, now)
+
+	const rxDlvID uint32 = 0x99AABBCC
+	eng.rxRelayCircuits[rxRelayCircuitKey{relayPub: relayR, dlvID: rxDlvID}] = &rxRelayCircuit{
+		origSrcPub: peerB,
+		expiresAt:  now.Add(5 * time.Minute),
+	}
+	eng.mu.Unlock()
+
+	// Build a valid 148B WireGuard Handshake Initiation wrapped in 0x0B and send via peerA's STANDBY TLS channel!
+	wgInit := make([]byte, 148)
+	wgInit[0] = 1
+	pkt0B := make([]byte, crypto.RawRelayWGHdrSize+len(wgInit))
+	pkt0B[0] = crypto.PacketRawRelayFwd
+	binary.LittleEndian.PutUint32(pkt0B[1:5], fwdID)
+	copy(pkt0B[5:], wgInit)
+
+	eng.handleRawRelayFwdOrigin(nil, tlsA, pkt0B)
+
+	if got := eng.droppedInvalidMAC.Load(); got != 0 {
+		t.Fatalf("0x0B on standby TLS path was falsely dropped (droppedInvalidMAC=%d)", got)
+	}
+	if got := eng.relayForwarded.Load(); got != 1 {
+		t.Fatalf("expected relayForwarded=1 for standby TLS 0x0B, got %d", got)
+	}
+	_ = destConn.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 512)
+	n, _, err := destConn.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("expected forwarded 0x0C packet at destConn, got err=%v", err)
+	}
+	if n != len(pkt0B) || buf[0] != crypto.PacketRawRelayDlv || binary.LittleEndian.Uint32(buf[1:5]) != dlvID {
+		t.Fatalf("unexpected forwarded 0x0C header: len=%d tag=0x%02x id=0x%x", n, buf[0], binary.LittleEndian.Uint32(buf[1:5]))
+	}
+
+	// Now send 0x0C from relayR over STANDBY UDP while eng's primary to relayR is TLS!
+	pkt0C := make([]byte, crypto.RawRelayWGHdrSize+len(wgInit))
+	pkt0C[0] = crypto.PacketRawRelayDlv
+	binary.LittleEndian.PutUint32(pkt0C[1:5], rxDlvID)
+	copy(pkt0C[5:], wgInit)
+	beforeBytes := psR.relayLinkBytes
+	eng.handleRawRelayDlvOrigin(udpR, "", pkt0C)
+
+	eng.mu.Lock()
+	afterBytes := psR.relayLinkBytes
+	eng.mu.Unlock()
+	if afterBytes <= beforeBytes {
+		t.Fatalf("0x0C on standby UDP path from relay was silently dropped (relayLinkBytes %d -> %d)", beforeBytes, afterBytes)
+	}
+}
+
+// TestTLSStallBackoffAndRelayBetterHysteresis verifies:
+// 1. After direct-tls -> relay due to tls_wg_stalled (directTLSFailedUntil active), NEITHER
+//    MsgRegister over TLS NOR case "relay" bounces back to direct-tls during backoff.
+// 2. reconcileDirectPathsLocked returns promotedToTLS=true when switching to a genuinely healthy
+//    alternate TLS path while already in direct-tls.
+// 3. After switching direct-nat -> relay via relay_better (relayReasonBetter=true), a temporary
+//    loss dip to 6% after 16s does NOT flap back; recovery requires >=60s cooldown, clean loss (<4%),
+//    and directBetterStreak >= 5 sustained ticks.
+func TestTLSStallBackoffAndRelayBetterHysteresis(t *testing.T) {
+	psk, err := crypto.GeneratePSK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := NewEngine(Config{
+		PSK:                   psk,
+		Hostname:              "k70pro-hysteresis",
+		Subnet:                "192.168.37.0/24",
+		StateDir:              t.TempDir(),
+		DryRunWG:              true,
+		AllowRelay:            true,
+		AllowPrivateDiscovery: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.relays.Close()
+
+	relay1 := makeTestKey(180)
+	relay2 := makeTestKey(181)
+	peerTLS := makeTestKey(182)
+	peerLossy := makeTestKey(183)
+	now := time.Now()
+
+	for i, rk := range []crypto.Key{relay1, relay2} {
+		ip := "192.168.37.7"
+		ep := "74.211.104.103:51831"
+		if i == 1 {
+			ip = "192.168.37.9"
+			ep = "59.110.138.44:51831"
+		}
+		if _, _, err := eng.reg.Register(ip, rk, "relay", 51830, "", ep, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := eng.reg.Register("192.168.37.32", peerTLS, "netcup-us", 51830, "", "62.83.234.123:51831", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := eng.reg.Register("192.168.37.3", peerLossy, "r730xd", 51830, "", "180.173.121.243:51831", true); err != nil {
+		t.Fatal(err)
+	}
+
+	tlsChan1 := "out:62.83.234.123:443"
+	tlsChan2 := "out:62.83.234.123:443#a5c0a091"
+
+	eng.mu.Lock()
+	for i, rk := range []crypto.Key{relay1, relay2} {
+		rp := eng.getOrCreatePeerLocked(rk)
+		rp.ip = "192.168.37.7"
+		addr := &net.UDPAddr{IP: net.IPv4(74, 211, 104, 103), Port: 51831}
+		if i == 1 {
+			rp.ip = "192.168.37.9"
+			addr = &net.UDPAddr{IP: net.IPv4(59, 110, 138, 44), Port: 51831}
+		}
+		rp.directSession = &activeSession{
+			sess: &crypto.TransportSession{RemotePub: rk, LocalIndex: uint32(8200 + i), IsPQFull: true, CreatedAt: now},
+			remoteAddr: addr, isDirect: true, lastUsed: now,
+		}
+		rp.lastDirectPong = now
+		rp.directRTTMs = 80
+	}
+
+	// Part 1: peerTLS is in relay with active directTLSFailedUntil (just failed tls_wg_stalled).
+	psTLS := eng.getOrCreatePeerLocked(peerTLS)
+	psTLS.ip = "192.168.37.32"
+	psTLS.linkMode = "relay"
+	psTLS.activeRelay = relay1
+	psTLS.activeRelayPath = []crypto.Key{relay1}
+	psTLS.relayEnteredAt = now.Add(-5 * time.Second)
+	psTLS.lastLinkSwitch = now.Add(-20 * time.Second)
+	psTLS.directTLSFailedUntil = now.Add(55 * time.Second)
+	asT1 := &activeSession{
+		sess: &crypto.TransportSession{RemotePub: peerTLS, LocalIndex: 8210, IsPQFull: true, CreatedAt: now},
+		tlsChannelID: tlsChan1, isDirect: true, lastUsed: now,
+	}
+	psTLS.directSession = asT1
+	psTLS.lastDirectPong = now
+	psTLS.directOKStreak = 5
+	psTLS.directRTTMs = 200
+	psTLS.directLargeOK = true
+	dpT1, _ := eng.upsertDirectPathLocked(psTLS, asT1, now)
+	dpT1.rttMs = 200
+	dpT1.largeOK = true
+	psTLS.relayCandidates[relay1] = relayCandidate{rttMs: 140, lastSeen: now}
+	psTLS.relayCandidates[relay2] = relayCandidate{rttMs: 160, lastSeen: now}
+	eng.mu.Unlock()
+
+	// 1a. MsgRegister arriving over TLS during directTLSFailedUntil must NOT yank back to direct-tls!
+	eng.handleControlMsgOn(peerTLS, makeTestKey(184), nil, tlsChan1, crypto.Key{}, &ControlMsg{
+		Type:     MsgRegister,
+		IP:       "192.168.37.32",
+		Hostname: "netcup-us",
+		WGPort:   51830,
+	})
+	eng.mu.Lock()
+	if psTLS.linkMode != "relay" {
+		t.Fatalf("MsgRegister yanked peerTLS out of relay during directTLSFailedUntil backoff: mode=%s", psTLS.linkMode)
+	}
+	eng.mu.Unlock()
+
+	// 1b. probeAndEvaluateLinks() during directTLSFailedUntil must NOT bounce back to direct-tls!
+	eng.probeAndEvaluateLinks()
+	eng.mu.Lock()
+	if psTLS.linkMode != "relay" {
+		t.Fatalf("probeAndEvaluateLinks bounced peerTLS back to direct-tls during backoff: mode=%s", psTLS.linkMode)
+	}
+
+	// 1c. reconcileDirectPathsLocked in direct-tls mode promoting a genuinely healthy 2nd TLS path
+	//     must return promotedToTLS=true!
+	psTLS.linkMode = "direct-tls"
+	psTLS.directTLSFailedUntil = time.Time{}
+	dpT1.markUnstable(now)
+	psTLS.directSession = nil
+	asT2 := &activeSession{
+		sess: &crypto.TransportSession{RemotePub: peerTLS, LocalIndex: 8211, IsPQFull: true, CreatedAt: now},
+		tlsChannelID: tlsChan2, isDirect: true, lastUsed: now,
+	}
+	dpT2, _ := eng.upsertDirectPathLocked(psTLS, asT2, now)
+	dpT2.rttMs = 240
+	dpT2.largeOK = true
+	_, promTLS, _ := eng.reconcileDirectPathsLocked(psTLS, now)
+	if !promTLS || psTLS.directSession == nil || psTLS.directSession.tlsChannelID != tlsChan2 {
+		t.Fatalf("expected reconcileDirectPathsLocked to promote healthy tlsChan2 with promotedToTLS=true, got promTLS=%v sess=%v", promTLS, psTLS.directSession)
+	}
+
+	// Part 2: relay_better recovery hysteresis (no 16s ping-pong when direct loss dips to 6%).
+	psL := eng.getOrCreatePeerLocked(peerLossy)
+	psL.ip = "192.168.37.3"
+	psL.peerBehindNAT = true
+	psL.linkMode = "relay"
+	psL.relayReasonBetter = true
+	psL.activeRelay = relay1
+	psL.activeRelayPath = []crypto.Key{relay1}
+	psL.relayEnteredAt = now.Add(-16 * time.Second)
+	psL.lastLinkSwitch = now.Add(-16 * time.Second) // past 12s cooldownPassed, below 60s relaySwitchCooldown!
+	asL := &activeSession{
+		sess: &crypto.TransportSession{RemotePub: peerLossy, LocalIndex: 8212, IsPQFull: true, CreatedAt: now},
+		remoteAddr: &net.UDPAddr{IP: net.IPv4(180, 173, 121, 243), Port: 51831},
+		isDirect: true, lastUsed: now,
+	}
+	psL.directSession = asL
+	psL.lastDirectPong = now
+	psL.directOKStreak = 10
+	psL.directLargeOK = true
+	psL.directRTTMs = 140
+	dpL, _ := eng.upsertDirectPathLocked(psL, asL, now)
+	dpL.rttMs = 140
+	dpL.largeOK = true
+	// Seed ~6% loss (below old 8% threshold, above new 4% recovery gate).
+	for i := 0; i < 16; i++ {
+		dpL.loss.observe(i == 0, 1.0, now)
+	}
+	psL.directLoss = dpL.loss
+	psL.relayCandidates[relay1] = relayCandidate{rttMs: 70, lastSeen: now} // total relay ~150ms + 15ms hop = 165ms
+	eng.mu.Unlock()
+
+	eng.probeAndEvaluateLinks()
+	eng.mu.Lock()
+	if psL.linkMode != "relay" {
+		t.Fatalf("peerLossy flapped back from relay_better after 16s at ~6%% loss: mode=%s", psL.linkMode)
+	}
+
+	// Even after 65s cooldown, 6% loss is still above 4% recovery threshold -> stay on clean relay!
+	psL.lastLinkSwitch = now.Add(-65 * time.Second)
+	psL.relayEnteredAt = now.Add(-65 * time.Second)
+	eng.mu.Unlock()
+	eng.probeAndEvaluateLinks()
+	eng.mu.Lock()
+	if psL.linkMode != "relay" {
+		t.Fatalf("peerLossy reclaimed relay_better while direct still has ~6%% loss: mode=%s", psL.linkMode)
+	}
+
+	// Once direct loss drops cleanly to 0% and cooldown >= 60s, require directBetterStreak >= 5 sustained ticks!
+	dpL.loss.reset()
+	psL.directLoss.reset()
+	psL.directBetterStreak = 0
+	eng.mu.Unlock()
+	for i := 1; i < directBetterStreakRequired; i++ {
+		eng.mu.Lock()
+		psL.lastDirectPong = time.Now()
+		dpL.lastPongAt = time.Now()
+		clear(dpL.pendingPings)
+		clear(dpL.pendingLarge)
+		eng.mu.Unlock()
+		eng.probeAndEvaluateLinks()
+		eng.mu.Lock()
+		if psL.linkMode != "relay" {
+			t.Fatalf("peerLossy reclaimed relay_better prematurely on tick %d/%d", i, directBetterStreakRequired)
+		}
+		eng.mu.Unlock()
+	}
+	eng.mu.Lock()
+	psL.lastDirectPong = time.Now()
+	dpL.lastPongAt = time.Now()
+	clear(dpL.pendingPings)
+	clear(dpL.pendingLarge)
+	eng.mu.Unlock()
+	eng.probeAndEvaluateLinks()
+	eng.mu.Lock()
+	if psL.linkMode != "direct-nat" {
+		t.Fatalf("expected peerLossy to cleanly reclaim direct-nat after %d clean ticks, got mode=%s streak=%d",
+			directBetterStreakRequired, psL.linkMode, psL.directBetterStreak)
+	}
+	eng.mu.Unlock()
 }

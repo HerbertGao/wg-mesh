@@ -34,10 +34,13 @@ const (
 
 	// Loss thresholds for hysteresis-protected routing decisions.
 	lossDegradedThreshold       = 0.08 // >= 8% effective loss triggers accelerated relay/multipath failover
+	lossRecoveryMaxThreshold    = 0.04 // direct link must drop below 4% loss before reclaiming a healthy relay_better path
 	lossImprovementMinDelta     = 0.05 // alternate path must be >= 5 percentage points cleaner
+	lossRecoveryMargin          = 0.02 // or within 2 percentage points of relay loss when reclaiming relay_better
 	lossLANOverrideThreshold    = 0.25 // LAN links stay protected unless suffering severe >= 25% loss
 	relayOptimizeMinGainMs      = 50
 	relayOptimizeStreakRequired = 6 // ~24s consecutive superiority before switching between healthy relays
+	directBetterStreakRequired  = 5 // ~20s consecutive clean superiority before reclaiming a healthy relay_better path
 )
 
 // ewmaLossWindow implements a continuous-time decay-weighted EWMA over binary loss observations

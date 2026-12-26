@@ -558,6 +558,9 @@ func (e *Engine) reconcileDirectPathsLocked(ps *peerState, now time.Time) (close
 				promotedToTLS = true
 			} else if ps.ip != "" && ps.linkMode == "direct-tls" {
 				e.resetDataPlaneProgressLocked(ps, ws, hasWG, now)
+				if !candidate.unstable && candidate.rttMs > 0 {
+					promotedToTLS = true
+				}
 			}
 		} else if ps.ip != "" && ps.linkMode == "direct-tls" {
 			ps.linkMode = "direct-nat"

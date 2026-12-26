@@ -287,6 +287,7 @@ type peerState struct {
 	directFailStreak      int
 	directOKStreak        int
 	relayBetterStreak     int
+	directBetterStreak    int
 	betterRelayPathStreak int
 	pendingPings          map[uint64]time.Time
 	pendingLargeProbes    map[uint64]pendingPing
@@ -315,6 +316,7 @@ type peerState struct {
 	directWGFailedAt        time.Time
 	directWGFailedUntil     time.Time
 	directWGStallCount      int
+	lastTLSWGStall          time.Time
 	directTLSFailedUntil    time.Time
 	directUDPFailedUntil    time.Time
 	tlsEndpointSeen       map[string]time.Time
@@ -327,8 +329,9 @@ type peerState struct {
 	linkMode         string       // "direct", "direct-nat", or "relay"
 	activeRelay      crypto.Key   // non-zero when linkMode == "relay" (first hop of activeRelayPath)
 	activeRelayPath  []crypto.Key // ordered relay chain [R1, ..., Rk] when linkMode == "relay"
-	relayEnteredAt   time.Time
-	relayInitRx      uint64
+	relayEnteredAt    time.Time
+	relayReasonBetter bool
+	relayInitRx       uint64
 	relayInitTx      uint64
 	relayInitHS      time.Time
 	relayPenalties   map[crypto.Key]time.Time // dead-relay circuit breaker: relayPub -> penalty expiry
@@ -1858,6 +1861,68 @@ func (e *Engine) handleRawRelayFwd(src *net.UDPAddr, pkt []byte) {
 	e.handleRawRelayFwdOrigin(src, "", pkt)
 }
 
+// matchActiveDirectPathLocked verifies that an incoming packet from (src, tlsChanID) belongs to
+// ANY live, non-expired authenticated direct path of peer ps (supporting multipath [1u+1t]/[0u+2t]
+// where peer A and peer B may independently choose different primary paths).
+func (e *Engine) matchActiveDirectPathLocked(ps *peerState, src *net.UDPAddr, tlsChanID string, now time.Time, maxPongAge time.Duration) bool {
+	if ps == nil {
+		return false
+	}
+	pathKey := directPathKey(src, tlsChanID)
+	if pathKey != "" && ps.directPaths != nil {
+		if dp := ps.directPaths[pathKey]; dp != nil && dp.session != nil && dp.session.sess != nil && !dp.session.sess.IsExpired() {
+			if maxPongAge <= 0 ||
+				(!dp.lastPongAt.IsZero() && now.Sub(dp.lastPongAt) <= maxPongAge) ||
+				(!ps.lastDirectPong.IsZero() && now.Sub(ps.lastDirectPong) <= maxPongAge) {
+				return true
+			}
+		}
+	}
+	if ps.directSession != nil && ps.directSession.sess != nil && !ps.directSession.sess.IsExpired() {
+		if maxPongAge > 0 && (ps.lastDirectPong.IsZero() || now.Sub(ps.lastDirectPong) > maxPongAge) {
+			return false
+		}
+		if tlsChanID != "" {
+			return ps.directSession.tlsChannelID == tlsChanID
+		}
+		return ps.directSession.tlsChannelID == "" && ps.directSession.remoteAddr != nil &&
+			src != nil && ps.directSession.remoteAddr.String() == src.String()
+	}
+	return false
+}
+
+// pickRelayHopTargetLocked selects the best active direct transport (UDP addr or TLS channel)
+// to forward a 0x0B/0x0C relay datagram to peer ps, preferring ps.directSession and falling back
+// to the best alive path in ps.directPaths during multipath primary transitions.
+func (e *Engine) pickRelayHopTargetLocked(ps *peerState, now time.Time) (*net.UDPAddr, string, bool) {
+	if ps == nil || !ps.rawWGCap {
+		return nil, "", false
+	}
+	if ps.directSession != nil && ps.directSession.sess != nil && !ps.directSession.sess.IsExpired() &&
+		(ps.directSession.remoteAddr != nil || ps.directSession.tlsChannelID != "") {
+		return ps.directSession.remoteAddr, ps.directSession.tlsChannelID, true
+	}
+	var best *directPath
+	for _, dp := range ps.directPaths {
+		if dp == nil || dp.session == nil || dp.session.sess == nil || dp.session.sess.IsExpired() {
+			continue
+		}
+		if dp.remoteAddr == nil && dp.tlsChannelID == "" {
+			continue
+		}
+		if !e.isDirectPathAliveLocked(dp, now) {
+			continue
+		}
+		if best == nil || e.isPathBetterLocked(dp, best, now) {
+			best = dp
+		}
+	}
+	if best != nil {
+		return best.remoteAddr, best.tlsChannelID, true
+	}
+	return nil, "", false
+}
+
 func (e *Engine) handleRawRelayFwdOrigin(src *net.UDPAddr, tlsChanID string, pkt []byte) {
 	if !e.cfg.AllowRelay || (src == nil && tlsChanID == "") || len(pkt) < crypto.RawRelayWGHdrSize+32 {
 		return
@@ -1905,22 +1970,12 @@ func (e *Engine) handleRawRelayFwdOrigin(src *net.UDPAddr, tlsChanID string, pkt
 			}
 			fromPS, okFrom := e.peers[prevHop]
 			destPS, okDest := e.peers[nextHop]
-			srcMatched := false
-			if okFrom && fromPS.directSession != nil && fromPS.directSession.sess != nil &&
-				!fromPS.directSession.sess.IsExpired() && now.Sub(fromPS.lastDirectPong) <= 45*time.Second {
-				if tlsChanID != "" {
-					srcMatched = fromPS.directSession.tlsChannelID == tlsChanID
-				} else {
-					srcMatched = fromPS.directSession.tlsChannelID == "" && fromPS.directSession.remoteAddr != nil &&
-						fromPS.directSession.remoteAddr.String() == srcStr
-				}
+			srcMatched := okFrom && e.matchActiveDirectPathLocked(fromPS, src, tlsChanID, now, 45*time.Second)
+			var destReady bool
+			if okDest {
+				destAddr, destTLSChan, destReady = e.pickRelayHopTargetLocked(destPS, now)
 			}
-			destReady := okDest && destPS.directSession != nil && destPS.directSession.sess != nil &&
-				!destPS.directSession.sess.IsExpired() && destPS.rawWGCap &&
-				(destPS.directSession.remoteAddr != nil || destPS.directSession.tlsChannelID != "")
 			if srcMatched && destReady {
-				destAddr = destPS.directSession.remoteAddr
-				destTLSChan = destPS.directSession.tlsChannelID
 				outTag = c.outTag
 				if outTag == 0 {
 					outTag = crypto.PacketRawRelayDlv
@@ -2030,21 +2085,11 @@ func (e *Engine) handleRawRelayDlvOrigin(src *net.UDPAddr, tlsChanID string, pkt
 	var origSrcPub crypto.Key
 	valid := false
 	if okRelay {
-		if rps, exists := e.peers[relayPub]; exists && rps.directSession != nil &&
-			rps.directSession.sess != nil && !rps.directSession.sess.IsExpired() {
-			sessionMatch := false
-			if tlsChanID != "" {
-				sessionMatch = rps.directSession.tlsChannelID == tlsChanID
-			} else {
-				sessionMatch = rps.directSession.tlsChannelID == "" && rps.directSession.remoteAddr != nil &&
-					rps.directSession.remoteAddr.String() == src.String()
-			}
-			if sessionMatch {
-				if rc, okRC := e.rxRelayCircuits[rxRelayCircuitKey{relayPub: relayPub, dlvID: dlvID}]; okRC && rc != nil && now.Before(rc.expiresAt) {
-					origSrcPub = rc.origSrcPub
-					valid = true
-					rps.relayLinkBytes += uint64(len(pkt))
-				}
+		if rps, exists := e.peers[relayPub]; exists && e.matchActiveDirectPathLocked(rps, src, tlsChanID, now, 0) {
+			if rc, okRC := e.rxRelayCircuits[rxRelayCircuitKey{relayPub: relayPub, dlvID: dlvID}]; okRC && rc != nil && now.Before(rc.expiresAt) {
+				origSrcPub = rc.origSrcPub
+				valid = true
+				rps.relayLinkBytes += uint64(len(pkt))
 			}
 		}
 	}
@@ -2709,19 +2754,23 @@ func (e *Engine) installSessionWithModeOn(sess *crypto.TransportSession, src *ne
 			if newIsTLS {
 				e.tlsChanToPub[tlsChanID] = sess.RemotePub
 				if ps.ip != "" {
-					// If we are intentionally on a healthy relay (e.g. relay_better where relay 90ms
-					// beats direct-tls 220ms), do NOT let periodic TLS PQ-1RTT rekey/reconnect clobber
-					// linkMode back to direct-tls! probeAndEvaluateLinks("relay") owns directBeatsRelay recovery.
+					// If we are intentionally on a relay (healthy relay_better, freshly entered relay warming up,
+					// or direct-tls is currently in stall backoff), do NOT let periodic TLS PQ-1RTT rekey/reconnect
+					// clobber linkMode back to direct-tls! probeAndEvaluateLinks("relay") owns recovery.
 					curRelayPath := ps.activeRelayPath
 					if len(curRelayPath) == 0 && !ps.activeRelay.IsZero() {
 						curRelayPath = []crypto.Key{ps.activeRelay}
 					}
-					stayInHealthyRelay := ps.linkMode == "relay" && len(curRelayPath) > 0 && e.isRelayPathHealthyLocked(sess.RemotePub, curRelayPath, now)
-					if !stayInHealthyRelay {
+					stayInRelay := ps.linkMode == "relay" && (now.Before(ps.directTLSFailedUntil) ||
+						(!ps.relayEnteredAt.IsZero() && now.Sub(ps.relayEnteredAt) < 20*time.Second) ||
+						(len(curRelayPath) > 0 && e.isRelayPathHealthyLocked(sess.RemotePub, curRelayPath, now)))
+					if !stayInRelay {
 						wasAlreadyDirectTLS := ps.linkMode == "direct-tls" && sameTransportChan
 						ps.linkMode = "direct-tls"
 						ps.activeRelay = crypto.Key{}
 						ps.activeRelayPath = nil
+						ps.relayReasonBetter = false
+						ps.directBetterStreak = 0
 						if !wasAlreadyDirectTLS {
 							e.resetDataPlaneProgressLocked(ps, wsCur, hasWGCur, now)
 							ps.lastLinkSwitch = now
@@ -3321,15 +3370,18 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 			enteredRelay = true
 		} else if viaRelay.IsZero() && tlsChanID != "" && ps.directSession != nil && ps.directSession.tlsChannelID == tlsChanID &&
 			ps.linkMode != "direct-tls" {
-			// Never let a periodic MsgRegister override an active healthy relay (e.g. relay_better where
-			// relay 90ms beats direct-tls 220ms); probeAndEvaluateLinks("relay") owns directBeatsRelay recovery.
+			// Never let a periodic MsgRegister override an active healthy relay, a freshly entered
+			// relay still warming up its circuit, or a direct-tls path currently in stall backoff;
+			// probeAndEvaluateLinks("relay") owns directBeatsRelay and post-backoff recovery.
 			nowRegCheck := time.Now()
 			curRelayPath := ps.activeRelayPath
 			if len(curRelayPath) == 0 && !ps.activeRelay.IsZero() {
 				curRelayPath = []crypto.Key{ps.activeRelay}
 			}
 			relayHealthy := len(curRelayPath) > 0 && e.isRelayPathHealthyLocked(fromPub, curRelayPath, nowRegCheck)
-			if ps.linkMode != "relay" || (!relayHealthy && !e.isRelayedSessionHealthyLocked(ps, nowRegCheck)) {
+			relayWarmup := !ps.relayEnteredAt.IsZero() && nowRegCheck.Sub(ps.relayEnteredAt) < 20*time.Second
+			tlsInBackoff := nowRegCheck.Before(ps.directTLSFailedUntil)
+			if ps.linkMode != "relay" || (!relayHealthy && !e.isRelayedSessionHealthyLocked(ps, nowRegCheck) && !relayWarmup && !tlsInBackoff) {
 				needDirectTLS = true
 			}
 		} else if viaRelay.IsZero() && tlsChanID == "" && ps.directSession != nil && ps.directSession.tlsChannelID == "" && (e.localNativeWGBlocked || ps.nativeWGUnavailable) &&
@@ -5586,6 +5638,8 @@ func (e *Engine) probeAndEvaluateLinks() {
 						ps2.activeRelay = bestRelay
 						ps2.activeRelayPath = cloneKeySlice(bestRelayPath)
 						ps2.relayEnteredAt = now
+						ps2.relayReasonBetter = strings.HasPrefix(reason, "relay_better")
+						ps2.directBetterStreak = 0
 						if hasWGStats {
 							ps2.relayInitRx = ws.RxBytes
 							ps2.relayInitTx = ws.TxBytes
@@ -5671,6 +5725,8 @@ func (e *Engine) probeAndEvaluateLinks() {
 				ps.activeRelay = bestRelay
 				ps.activeRelayPath = cloneKeySlice(bestRelayPath)
 				ps.relayEnteredAt = now
+				ps.relayReasonBetter = true
+				ps.directBetterStreak = 0
 				ps.betterRelayPathStreak = 0
 				if hasWGStats {
 					ps.relayInitRx = ws.RxBytes
@@ -5715,6 +5771,19 @@ func (e *Engine) probeAndEvaluateLinks() {
 						}
 					}
 					ps.directSession = nil
+				}
+				// If TLS WG data plane already stalled recently (e.g. second TLS channel also stalled
+				// because remote peer is on relay or path is broken), mark all remaining TLS paths unstable
+				// so we fail cleanly to UDP or relay instead of bouncing between TLS #1 and TLS #2.
+				if tlsWGStalled {
+					if !ps.lastTLSWGStall.IsZero() && now.Sub(ps.lastTLSWGStall) < directTLSBackoffDuration {
+						for _, dp := range ps.directPaths {
+							if dp != nil && dp.transport == "tls" {
+								dp.markUnstable(now)
+							}
+						}
+					}
+					ps.lastTLSWGStall = now
 				}
 				// Check if another healthy direct path (UDP or redundant TLS) is already live in ps.directPaths!
 				evictedTLS1, promTLS, promUDP := e.reconcileDirectPathsLocked(ps, now)
@@ -5763,6 +5832,8 @@ func (e *Engine) probeAndEvaluateLinks() {
 					ps.activeRelay = bestRelay
 					ps.activeRelayPath = cloneKeySlice(bestRelayPath)
 					ps.relayEnteredAt = now
+					ps.relayReasonBetter = false
+					ps.directBetterStreak = 0
 					if hasWGStats {
 						ps.relayInitRx = ws.RxBytes
 						ps.relayInitTx = ws.TxBytes
@@ -5878,6 +5949,8 @@ func (e *Engine) probeAndEvaluateLinks() {
 					ps.activeRelay = bestRelay
 					ps.activeRelayPath = cloneKeySlice(bestRelayPath)
 					ps.relayEnteredAt = now
+					ps.relayReasonBetter = false
+					ps.directBetterStreak = 0
 					if hasWGStats {
 						ps.relayInitRx = ws.RxBytes
 						ps.relayInitTx = ws.TxBytes
@@ -5955,6 +6028,8 @@ func (e *Engine) probeAndEvaluateLinks() {
 				ps.activeRelay = bestRelay
 				ps.activeRelayPath = cloneKeySlice(bestRelayPath)
 				ps.relayEnteredAt = now
+				ps.relayReasonBetter = directCtrlHealthy
+				ps.directBetterStreak = 0
 				if hasWGStats {
 					ps.relayInitRx = ws.RxBytes
 					ps.relayInitTx = ws.TxBytes
@@ -6051,9 +6126,32 @@ func (e *Engine) probeAndEvaluateLinks() {
 				}
 			}
 
-			directBeatsRelay := bestRelay.IsZero() || (directEffCost > 0 && directEffCost <= bestRelayScore+25 &&
-				(directLoss < lossDegradedThreshold || directLoss <= bestRelayLoss+lossImprovementMinDelta))
-			if directCtrlHealthy && (!curRelayHealthy || (ps.directOKStreak >= 2 && cooldownPassed && directBeatsRelay)) {
+			directTLSBlocked := !ps.directTLSFailedUntil.IsZero() && now.Before(ps.directTLSFailedUntil)
+			directUDPBlocked := !ps.directUDPFailedUntil.IsZero() && now.Before(ps.directUDPFailedUntil)
+			directBlockedByBackoff := (directIsTLS && directTLSBlocked) || (!directIsTLS && directUDPBlocked)
+
+			directCleanForRecovery := directLoss < lossDegradedThreshold || directLoss <= bestRelayLoss+lossImprovementMinDelta
+			directCostMargin := int64(25)
+			if ps.relayReasonBetter && !directIsLAN {
+				directCleanForRecovery = directLoss < lossRecoveryMaxThreshold || directLoss <= bestRelayLoss+lossRecoveryMargin
+				directCostMargin = 15
+			}
+			directBeatsRelay := bestRelay.IsZero() || (directEffCost > 0 && directEffCost <= bestRelayScore+directCostMargin && directCleanForRecovery)
+			if directCtrlHealthy && !directBlockedByBackoff && directBeatsRelay {
+				ps.directBetterStreak++
+			} else {
+				ps.directBetterStreak = 0
+			}
+			canReclaimHealthyRelay := ps.directOKStreak >= 2 && !directBlockedByBackoff && directBeatsRelay && cooldownPassed
+			if ps.relayReasonBetter && !directIsLAN {
+				canReclaimHealthyRelay = canReclaimHealthyRelay && relaySwitchCooldown && ps.directBetterStreak >= directBetterStreakRequired
+			}
+			// If the current relay died/degraded, fail over to direct immediately UNLESS direct is
+			// currently in stall backoff AND an alternate healthy relay path is available.
+			hasAlternateRelay := relayAvailable && !relayPathEqual(bestRelayPath, curPath)
+			canEmergencyFailoverToDirect := !curRelayHealthy && (!directBlockedByBackoff || !hasAlternateRelay)
+
+			if directCtrlHealthy && (canEmergencyFailoverToDirect || canReclaimHealthyRelay) {
 				if directIsTLS {
 					e.mu.Unlock()
 					localProxyEP, err := e.relays.GetOrCreate(pk)
@@ -6063,6 +6161,8 @@ func (e *Engine) probeAndEvaluateLinks() {
 							ps2.linkMode = "direct-tls"
 							ps2.activeRelay = crypto.Key{}
 							ps2.activeRelayPath = nil
+							ps2.relayReasonBetter = false
+							ps2.directBetterStreak = 0
 							ps2.activeEndpoint = localProxyEP
 							e.resetDataPlaneProgressLocked(ps2, ws, hasWGStats, now)
 							ps2.lastLinkSwitch = now
@@ -6087,6 +6187,8 @@ func (e *Engine) probeAndEvaluateLinks() {
 							ps2.linkMode = "direct-nat"
 							ps2.activeRelay = crypto.Key{}
 							ps2.activeRelayPath = nil
+							ps2.relayReasonBetter = false
+							ps2.directBetterStreak = 0
 							ps2.activeEndpoint = localProxyEP
 							e.resetDataPlaneProgressLocked(ps2, ws, hasWGStats, now)
 							ps2.lastLinkSwitch = now
@@ -6106,6 +6208,8 @@ func (e *Engine) probeAndEvaluateLinks() {
 					ps.linkMode = "direct"
 					ps.activeRelay = crypto.Key{}
 					ps.activeRelayPath = nil
+					ps.relayReasonBetter = false
+					ps.directBetterStreak = 0
 					ps.activeEndpoint = directEP
 					if passiveRoaming && nativeWGProven {
 						ps.activeEndpoint = ws.Endpoint
