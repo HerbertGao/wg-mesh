@@ -840,6 +840,15 @@ func TestMultipathProvenRequiresLargeOKAndLowLossAndCircuitBreakerSkipsOffline(t
 		TxBytes:         2000 + 308, // idle keepalive only, below activeTxStallThresholdBytes
 		LatestHandshake: now.Add(-12 * time.Hour),
 	}
+	eng.wgStatsOverride = func() map[string]wg.PeerRuntimeStats {
+		eng.mu.Lock()
+		defer eng.mu.Unlock()
+		cp := make(map[string]wg.PeerRuntimeStats, len(eng.wgStatsCache))
+		for k, v := range eng.wgStatsCache {
+			cp[k] = v
+		}
+		return cp
+	}
 	eng.mu.Unlock()
 
 	eng.probeAndEvaluateLinks()
@@ -1234,4 +1243,283 @@ func TestTLSStallBackoffAndRelayBetterHysteresis(t *testing.T) {
 			directBetterStreakRequired, psL.linkMode, psL.directBetterStreak)
 	}
 	eng.mu.Unlock()
+}
+
+// TestRelayCircuitBreakerActiveTxAndOneWayRxDeadlock verifies:
+//  1. Active-traffic relay blackhole (Tx advancing >1536B for >=45s with 0 Rx/HS progress) fires
+//     CIRCUIT-BREAKER and fails over to an alternate relay in ~45s without waiting 3 minutes.
+//  2. Healthy idle relay (fresh HS, Tx growth <= 1536B) does NOT falsely trigger CIRCUIT-BREAKER.
+//  3. Asymmetric one-way RX drip past 3m (where ws.RxBytes > relayInitRx previously latched
+//     wgProgressed=true forever and permanently disabled CIRCUIT-BREAKER!) now fires CIRCUIT-BREAKER
+//     once HS exceeds 3m25s (hardStaleHS) or 25s after a stray RX packet stops (staleIdleRelay).
+func TestRelayCircuitBreakerActiveTxAndOneWayRxDeadlock(t *testing.T) {
+	psk, err := crypto.GeneratePSK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := NewEngine(Config{
+		PSK:                   psk,
+		Hostname:              "relay-cb-fixes",
+		Subnet:                "192.168.37.0/24",
+		StateDir:              t.TempDir(),
+		DryRunWG:              false, // exercise circuit breaker gate with injected wgStatsCache
+		AllowRelay:            true,
+		AllowPrivateDiscovery: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.relays.Close()
+
+	now := time.Now()
+	relay1 := makeTestKey(190)
+	relay2 := makeTestKey(191)
+	peerActive := makeTestKey(192)
+	peerIdle := makeTestKey(193)
+	peerOneWay := makeTestKey(194)
+	peerStrayRx := makeTestKey(195)
+
+	setupRelays := func() {
+		eng.mu.Lock()
+		eng.startedAt = now.Add(-1 * time.Hour)
+		ips := []string{"192.168.37.2", "192.168.37.9"}
+		for i, rk := range []crypto.Key{relay1, relay2} {
+			rp := eng.getOrCreatePeerLocked(rk)
+			rp.ip = ips[i]
+			rp.directSession = &activeSession{
+				sess:       &crypto.TransportSession{RemotePub: rk, LocalIndex: uint32(9100 + i), IsPQFull: true, CreatedAt: now},
+				remoteAddr: &net.UDPAddr{IP: net.IPv4(59, 110, 138, byte(44+i)), Port: 51831},
+				isDirect:   true,
+				lastUsed:   now,
+			}
+			rp.lastDirectPong = now
+			rp.directRTTMs = 35 + int64(i*10)
+		}
+		eng.mu.Unlock()
+	}
+	setupRelays()
+
+	eng.mu.Lock()
+	// 1) Active-traffic blackhole on relay1 despite fresh WG handshake (30s old)
+	psAct := eng.getOrCreatePeerLocked(peerActive)
+	psAct.ip = "192.168.37.28"
+	psAct.lastSeen = now
+	psAct.linkMode = "relay"
+	psAct.activeRelay = relay1
+	psAct.activeRelayPath = []crypto.Key{relay1}
+	psAct.relayEnteredAt = now.Add(-60 * time.Second)
+	psAct.relayLastProgressAt = now.Add(-50 * time.Second)
+	psAct.relayActiveTxSince = now.Add(-50 * time.Second)
+	psAct.relayInitRx = 5000
+	psAct.relayInitTx = 10000
+	psAct.relayInitHS = now.Add(-30 * time.Second)
+	psAct.relayCandidates[relay1] = relayCandidate{rttMs: 40, lastSeen: now}
+	psAct.relayCandidates[relay2] = relayCandidate{rttMs: 60, lastSeen: now}
+	eng.wgStatsCache[peerActive.Base64()] = wg.PeerRuntimeStats{
+		RxBytes:         5000,
+		TxBytes:         10000 + 2048, // > activeTxStallThresholdBytes (1536)
+		LatestHandshake: now.Add(-30 * time.Second),
+	}
+
+	// 2) Healthy idle relay (fresh HS, tiny keepalive Tx <= 1536B) -> must NOT trip CB
+	psIdle := eng.getOrCreatePeerLocked(peerIdle)
+	psIdle.ip = "192.168.37.7"
+	psIdle.lastSeen = now
+	psIdle.linkMode = "relay"
+	psIdle.activeRelay = relay1
+	psIdle.activeRelayPath = []crypto.Key{relay1}
+	psIdle.relayEnteredAt = now.Add(-90 * time.Second)
+	psIdle.relayLastProgressAt = now.Add(-60 * time.Second)
+	psIdle.relayInitRx = 5000
+	psIdle.relayInitTx = 10000
+	psIdle.relayInitHS = now.Add(-60 * time.Second)
+	psIdle.relayCandidates[relay1] = relayCandidate{rttMs: 40, lastSeen: now}
+	psIdle.relayCandidates[relay2] = relayCandidate{rttMs: 60, lastSeen: now}
+	eng.wgStatsCache[peerIdle.Base64()] = wg.PeerRuntimeStats{
+		RxBytes:         5000,
+		TxBytes:         10000 + 308, // idle keepalive overhead only
+		LatestHandshake: now.Add(-60 * time.Second),
+	}
+
+	// 3) Asymmetric 1-way RX drip past 3m25s (ws.RxBytes > relayInitRx, HS stale 3m30s) -> must STILL trip CB!
+	psOW := eng.getOrCreatePeerLocked(peerOneWay)
+	psOW.ip = "192.168.37.32"
+	psOW.lastSeen = now
+	psOW.linkMode = "relay"
+	psOW.activeRelay = relay1
+	psOW.activeRelayPath = []crypto.Key{relay1}
+	psOW.relayEnteredAt = now.Add(-4 * time.Minute)
+	psOW.relayLastProgressAt = now.Add(-2 * time.Second)
+	psOW.relayInitRx = 9000
+	psOW.relayInitTx = 12000
+	psOW.relayInitHS = now.Add(-3*time.Minute - 30*time.Second)
+	psOW.relayCandidates[relay1] = relayCandidate{rttMs: 40, lastSeen: now}
+	psOW.relayCandidates[relay2] = relayCandidate{rttMs: 60, lastSeen: now}
+	eng.wgStatsCache[peerOneWay.Base64()] = wg.PeerRuntimeStats{
+		RxBytes:         9064, // 1-way RX still ticking!
+		TxBytes:         12300,
+		LatestHandshake: now.Add(-3*time.Minute - 30*time.Second),
+	}
+
+	// 4) Single stray RX packet at 3m05s -> first tick advances baseline, 26s later with no further RX -> trips CB!
+	psSR := eng.getOrCreatePeerLocked(peerStrayRx)
+	psSR.ip = "192.168.37.29"
+	psSR.lastSeen = now
+	psSR.linkMode = "relay"
+	psSR.activeRelay = relay1
+	psSR.activeRelayPath = []crypto.Key{relay1}
+	psSR.relayEnteredAt = now.Add(-3 * time.Minute)
+	psSR.relayLastProgressAt = now.Add(-30 * time.Second)
+	psSR.relayInitRx = 4000
+	psSR.relayInitTx = 8000
+	psSR.relayInitHS = now.Add(-3*time.Minute - 5*time.Second)
+	psSR.relayCandidates[relay1] = relayCandidate{rttMs: 40, lastSeen: now}
+	psSR.relayCandidates[relay2] = relayCandidate{rttMs: 60, lastSeen: now}
+	eng.wgStatsCache[peerStrayRx.Base64()] = wg.PeerRuntimeStats{
+		RxBytes:         4032, // single stray RX packet just arrived
+		TxBytes:         8100,
+		LatestHandshake: now.Add(-3*time.Minute - 5*time.Second),
+	}
+	eng.wgStatsOverride = func() map[string]wg.PeerRuntimeStats {
+		eng.mu.Lock()
+		defer eng.mu.Unlock()
+		cp := make(map[string]wg.PeerRuntimeStats, len(eng.wgStatsCache))
+		for k, v := range eng.wgStatsCache {
+			cp[k] = v
+		}
+		return cp
+	}
+	eng.mu.Unlock()
+
+	eng.probeAndEvaluateLinks()
+
+	eng.mu.Lock()
+	if psAct.activeRelay != relay2 {
+		t.Fatalf("active-traffic relay blackhole did not fail over to relay2 in 45s: activeRelay=%s", psAct.activeRelay.Short())
+	}
+	if _, pen := psAct.relayPenalties[relay1]; !pen {
+		t.Fatalf("expected relay1 to be penalized on active-traffic stall")
+	}
+	if psIdle.activeRelay != relay1 || psIdle.linkSwitchCount != 0 {
+		t.Fatalf("healthy idle relay falsely triggered CB: activeRelay=%s sw=%d", psIdle.activeRelay.Short(), psIdle.linkSwitchCount)
+	}
+	if psOW.activeRelay != relay2 {
+		t.Fatalf("one-way RX drip past 3m25s deadlocked CB instead of failing over to relay2: activeRelay=%s", psOW.activeRelay.Short())
+	}
+	// Stray RX ticked once at 3m05s: baseline slid to 4032 (not permanently deadlocked!), relay1 kept for 25s grace.
+	if psSR.activeRelay != relay1 || psSR.relayInitRx != 4032 {
+		t.Fatalf("stray RX at 3m05s should slide baseline to 4032 and wait 25s: activeRelay=%s initRx=%d", psSR.activeRelay.Short(), psSR.relayInitRx)
+	}
+	// Simulate 26s passing with zero further RX -> CB must now fire (old code stayed stuck forever!).
+	psSR.relayLastProgressAt = time.Now().Add(-26 * time.Second)
+	eng.mu.Unlock()
+
+	eng.probeAndEvaluateLinks()
+
+	eng.mu.Lock()
+	if psSR.activeRelay != relay2 {
+		t.Fatalf("after stray RX stopped for 26s, CB still did not fail over to relay2: activeRelay=%s", psSR.activeRelay.Short())
+	}
+	eng.mu.Unlock()
+}
+
+// TestLSASkipsStalledDirectAndJitterPreservesTLS verifies:
+//  1. refreshLocalLSALocked omits direct neighbors whose active transport is in WG data-plane stall backoff.
+//  2. A single-ping jitter (directFailStreak=1 < 2) on an active direct-tls session does NOT let an incoming
+//     WAN UDP handshake clobber ps.directSession or force linkMode direct-tls -> direct-nat (udp_session_aligned);
+//     instead the UDP session is added cleanly as a redundant standby in ps.directPaths.
+func TestLSASkipsStalledDirectAndJitterPreservesTLS(t *testing.T) {
+	psk, err := crypto.GeneratePSK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := NewEngine(Config{
+		PSK:                   psk,
+		Hostname:              "lsa-tls-guard",
+		Subnet:                "192.168.37.0/24",
+		StateDir:              t.TempDir(),
+		DryRunWG:              true,
+		AllowRelay:            true,
+		AllowPrivateDiscovery: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.relays.Close()
+
+	now := time.Now()
+	peerTLSStalled := makeTestKey(196)
+	peerUDPStalled := makeTestKey(197)
+	peerHealthy := makeTestKey(198)
+
+	eng.mu.Lock()
+	p1 := eng.getOrCreatePeerLocked(peerTLSStalled)
+	p1.ip = "192.168.37.28"
+	p1.directSession = &activeSession{
+		sess:         &crypto.TransportSession{RemotePub: peerTLSStalled, LocalIndex: 9201, IsPQFull: true, CreatedAt: now},
+		tlsChannelID: "out:101.32.101.46:443",
+		isDirect:     true,
+		lastUsed:     now,
+	}
+	p1.lastDirectPong = now
+	p1.directRTTMs = 90
+	p1.directTLSFailedUntil = now.Add(60 * time.Second)
+
+	p2 := eng.getOrCreatePeerLocked(peerUDPStalled)
+	p2.ip = "192.168.37.9"
+	p2.directSession = &activeSession{
+		sess:       &crypto.TransportSession{RemotePub: peerUDPStalled, LocalIndex: 9202, IsPQFull: true, CreatedAt: now},
+		remoteAddr: &net.UDPAddr{IP: net.IPv4(59, 110, 138, 44), Port: 51831},
+		isDirect:   true,
+		lastUsed:   now,
+	}
+	p2.lastDirectPong = now
+	p2.directRTTMs = 30
+	p2.directUDPFailedUntil = now.Add(60 * time.Second)
+
+	p3 := eng.getOrCreatePeerLocked(peerHealthy)
+	p3.ip = "192.168.37.7"
+	p3.linkMode = "direct-tls"
+	tlsChan := "out:74.211.104.103:443"
+	tlsSess := &activeSession{
+		sess:         &crypto.TransportSession{RemotePub: peerHealthy, LocalIndex: 9203, IsPQFull: true, CreatedAt: now},
+		tlsChannelID: tlsChan,
+		isDirect:     true,
+		lastUsed:     now,
+	}
+	p3.directSession = tlsSess
+	p3.lastDirectPong = now
+	p3.directRTTMs = 135
+	p3.directFailStreak = 1 // single-ping jitter (still healthy in multipath: < 2)
+	eng.upsertDirectPathLocked(p3, tlsSess, now)
+
+	lsa := eng.refreshLocalLSALocked(now, true)
+	eng.mu.Unlock()
+
+	if len(lsa.edges) != 1 || lsa.edges[0].peerPub != peerHealthy {
+		t.Fatalf("expected LSA to advertise only healthy peer (%s), got %d edges", peerHealthy.Short(), len(lsa.edges))
+	}
+
+	// Now simulate an incoming WAN UDP handshake for peerHealthy while direct-tls has directFailStreak=1:
+	// MUST be added as standby in directPaths and NEVER clobber direct-tls -> direct-nat!
+	udpSess := &crypto.TransportSession{
+		RemotePub:  peerHealthy,
+		LocalIndex: 9204,
+		IsPQFull:   true,
+		CreatedAt:  now,
+	}
+	udpAddr := &net.UDPAddr{IP: net.IPv4(74, 211, 104, 103), Port: 51831}
+	eng.installSessionWithModeOn(udpSess, udpAddr, "", crypto.Key{}, false)
+
+	eng.mu.Lock()
+	defer eng.mu.Unlock()
+	if p3.linkMode != "direct-tls" {
+		t.Fatalf("single-ping jitter allowed UDP handshake to clobber direct-tls -> %q", p3.linkMode)
+	}
+	if p3.directSession == nil || p3.directSession.tlsChannelID != tlsChan {
+		t.Fatalf("expected primary directSession to remain TLS %s", tlsChan)
+	}
+	if _, hasUDPStandby := p3.directPaths[directPathKey(udpAddr, "")]; !hasUDPStandby {
+		t.Fatalf("expected incoming UDP path to be added as redundant standby in directPaths")
+	}
 }

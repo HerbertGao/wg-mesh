@@ -120,6 +120,13 @@ func (e *Engine) refreshLocalLSALocked(now time.Time, bumpSeq bool) *storedLSA {
 			ps.directLargeFailStreak >= largeProbeFailThreshold || ps.directRTTMs <= 0 {
 			continue
 		}
+		// Never advertise a direct edge whose active transport is currently in WG data-plane stall backoff.
+		if ps.directSession.tlsChannelID != "" && !ps.directTLSFailedUntil.IsZero() && now.Before(ps.directTLSFailedUntil) {
+			continue
+		}
+		if ps.directSession.tlsChannelID == "" && !ps.directUDPFailedUntil.IsZero() && now.Before(ps.directUDPFailedUntil) {
+			continue
+		}
 		blendedLoss, fastLoss, slowLoss := e.peerDirectLossAllLocked(ps)
 		edges = append(edges, storedLSAEdge{
 			peerPub:    pk,

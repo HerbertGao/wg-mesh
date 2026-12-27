@@ -329,11 +329,13 @@ type peerState struct {
 	linkMode         string       // "direct", "direct-nat", or "relay"
 	activeRelay      crypto.Key   // non-zero when linkMode == "relay" (first hop of activeRelayPath)
 	activeRelayPath  []crypto.Key // ordered relay chain [R1, ..., Rk] when linkMode == "relay"
-	relayEnteredAt    time.Time
-	relayReasonBetter bool
-	relayInitRx       uint64
-	relayInitTx      uint64
-	relayInitHS      time.Time
+	relayEnteredAt      time.Time
+	relayLastProgressAt time.Time
+	relayActiveTxSince  time.Time
+	relayReasonBetter   bool
+	relayInitRx         uint64
+	relayInitTx         uint64
+	relayInitHS         time.Time
 	relayPenalties   map[crypto.Key]time.Time // dead-relay circuit breaker: relayPub -> penalty expiry
 	lastBoundRelay   crypto.Key               // relay that most recently sent encrypted MsgRelayCircuitBind for this peer
 	lastBoundRelayAt time.Time
@@ -418,6 +420,7 @@ type Engine struct {
 	selfObservedWGEP   string
 	selfWGSymmetricNAT bool
 	wgStatsCache       map[string]wg.PeerRuntimeStats
+	wgStatsOverride    func() map[string]wg.PeerRuntimeStats // optional test hook for deterministic WG runtime stats
 	candidates         map[string]time.Time // candidate control endpoints (ip:port) -> last dialed
 	candidateFails     map[string]int       // consecutive unanswered dial attempts for exponential backoff
 	holePunchRelayRate map[string]time.Time // rate-limit key ("fromPub->targetPub") -> last relay forward time
@@ -2657,7 +2660,7 @@ func (e *Engine) installSessionWithModeOn(sess *crypto.TransportSession, src *ne
 		curHealthyDirect := ps.directSession != nil &&
 			curTLSAlive &&
 			now.Sub(ps.lastDirectPong) < 20*time.Second &&
-			ps.directFailStreak == 0 &&
+			ps.directFailStreak < 2 &&
 			ps.directLargeFailStreak < largeProbeFailThreshold &&
 			e.isDirectWGDataPlaneHealthyLocked(sess.RemotePub, ps, now)
 		if !newIsTLS && src != nil && !newIsLAN {
@@ -3355,12 +3358,8 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 			nowReg := time.Now()
 			ps.linkMode = "relay"
 			ps.activeRelay = viaRelay
-			ps.relayEnteredAt = nowReg
-			if wsReg, okWS := e.wgStatsCache[fromPub.Base64()]; okWS {
-				ps.relayInitRx = wsReg.RxBytes
-				ps.relayInitTx = wsReg.TxBytes
-				ps.relayInitHS = wsReg.LatestHandshake
-			}
+			wsReg, okWS := e.wgStatsCache[fromPub.Base64()]
+			e.resetRelayProgressLocked(ps, wsReg, okWS, nowReg)
 			if ent, okIn := e.inboundMultiHopPaths[fromPub]; okIn && nowReg.Sub(ent.lastSeen) <= inboundMultiHopTTL && len(ent.relays) >= 1 && ent.relays[0] == viaRelay {
 				ps.activeRelayPath = cloneKeySlice(ent.relays)
 			} else {
@@ -4916,7 +4915,12 @@ func (e *Engine) samplePeerBandwidthLocked(ps *peerState, pk crypto.Key, wgStats
 
 func (e *Engine) probeAndEvaluateLinks() {
 	now := time.Now()
-	wgStats, _ := e.wgMgr.ShowStats()
+	var wgStats map[string]wg.PeerRuntimeStats
+	if e.wgStatsOverride != nil {
+		wgStats = e.wgStatsOverride()
+	} else {
+		wgStats, _ = e.wgMgr.ShowStats()
+	}
 
 	e.mu.Lock()
 	if wgStats != nil {
@@ -5637,14 +5641,9 @@ func (e *Engine) probeAndEvaluateLinks() {
 						ps2.linkMode = "relay"
 						ps2.activeRelay = bestRelay
 						ps2.activeRelayPath = cloneKeySlice(bestRelayPath)
-						ps2.relayEnteredAt = now
+						e.resetRelayProgressLocked(ps2, ws, hasWGStats, now)
 						ps2.relayReasonBetter = strings.HasPrefix(reason, "relay_better")
 						ps2.directBetterStreak = 0
-						if hasWGStats {
-							ps2.relayInitRx = ws.RxBytes
-							ps2.relayInitTx = ws.TxBytes
-							ps2.relayInitHS = ws.LatestHandshake
-						}
 						ps2.activeEndpoint = localRelayEP
 						ps2.lastLinkSwitch = now
 						ps2.linkSwitchCount++
@@ -5724,15 +5723,10 @@ func (e *Engine) probeAndEvaluateLinks() {
 				ps.linkMode = "relay"
 				ps.activeRelay = bestRelay
 				ps.activeRelayPath = cloneKeySlice(bestRelayPath)
-				ps.relayEnteredAt = now
+				e.resetRelayProgressLocked(ps, ws, hasWGStats, now)
 				ps.relayReasonBetter = true
 				ps.directBetterStreak = 0
 				ps.betterRelayPathStreak = 0
-				if hasWGStats {
-					ps.relayInitRx = ws.RxBytes
-					ps.relayInitTx = ws.TxBytes
-					ps.relayInitHS = ws.LatestHandshake
-				}
 				ps.lastLinkSwitch = now
 				ps.linkSwitchCount++
 				log.Printf("[link] peer=%s (%s) SWITCH direct-tls -> relay:%s (reason=relay_better(eff=%dms/loss=%.1f%%_vs_direct_eff=%dms/loss=%.1f%%))",
@@ -5831,14 +5825,9 @@ func (e *Engine) probeAndEvaluateLinks() {
 					ps.linkMode = "relay"
 					ps.activeRelay = bestRelay
 					ps.activeRelayPath = cloneKeySlice(bestRelayPath)
-					ps.relayEnteredAt = now
+					e.resetRelayProgressLocked(ps, ws, hasWGStats, now)
 					ps.relayReasonBetter = false
 					ps.directBetterStreak = 0
-					if hasWGStats {
-						ps.relayInitRx = ws.RxBytes
-						ps.relayInitTx = ws.TxBytes
-						ps.relayInitHS = ws.LatestHandshake
-					}
 					ps.lastLinkSwitch = now
 					ps.linkSwitchCount++
 					log.Printf("[link] peer=%s (%s) SWITCH direct-tls -> relay:%s (reason=%s)",
@@ -5948,14 +5937,9 @@ func (e *Engine) probeAndEvaluateLinks() {
 					ps.linkMode = "relay"
 					ps.activeRelay = bestRelay
 					ps.activeRelayPath = cloneKeySlice(bestRelayPath)
-					ps.relayEnteredAt = now
+					e.resetRelayProgressLocked(ps, ws, hasWGStats, now)
 					ps.relayReasonBetter = false
 					ps.directBetterStreak = 0
-					if hasWGStats {
-						ps.relayInitRx = ws.RxBytes
-						ps.relayInitTx = ws.TxBytes
-						ps.relayInitHS = ws.LatestHandshake
-					}
 					ps.lastLinkSwitch = now
 					ps.linkSwitchCount++
 					log.Printf("[link] peer=%s (%s) SWITCH direct-nat -> relay:%s (reason=direct_nat_wg_stalled)",
@@ -6027,14 +6011,9 @@ func (e *Engine) probeAndEvaluateLinks() {
 				ps.linkMode = "relay"
 				ps.activeRelay = bestRelay
 				ps.activeRelayPath = cloneKeySlice(bestRelayPath)
-				ps.relayEnteredAt = now
+				e.resetRelayProgressLocked(ps, ws, hasWGStats, now)
 				ps.relayReasonBetter = directCtrlHealthy
 				ps.directBetterStreak = 0
-				if hasWGStats {
-					ps.relayInitRx = ws.RxBytes
-					ps.relayInitTx = ws.TxBytes
-					ps.relayInitHS = ws.LatestHandshake
-				}
 				ps.lastLinkSwitch = now
 				ps.linkSwitchCount++
 				reason := "direct_nat_degraded"
@@ -6072,56 +6051,73 @@ func (e *Engine) probeAndEvaluateLinks() {
 			curPath := cloneKeySlice(ps.activeRelayPath)
 			curRelayHealthy := e.isRelayPathHealthyLocked(pk, curPath, now)
 
-			// Dead-Relay Circuit Breaker: if kernel WireGuard handshake is stale (>3m) or never established
-			// >=25s after switching to this relay path (with zero Rx/handshake progress), penalize the relays
-			// on this path for 5 minutes and immediately fail over to an alternate healthy path!
-			// Skip long-offline/decommissioned peers with no active traffic so we never blame healthy relays
-			// or churn linkSwitchCount endlessly for dead peers (e.g. cancelled servers).
+			// Dead-Relay Circuit Breaker: detect broken/blackholed relay paths via:
+			//   1) Active-traffic stall (>=45s with >1536B Tx growth and 0 Rx/HS progress),
+			//   2) Stale WG handshake (>3m) with no Rx/HS progress for >=25s, or
+			//   3) Hard stale WG handshake (>3m25s, past WireGuard REJECT-AFTER-TIME) with no HS advance
+			//      (catches asymmetric 1-way RX drips where our outbound relay leg is dead).
+			// Skip long-offline/decommissioned peers with no active traffic so we never blame healthy relays.
 			circuitBreakerTriggered := false
 			if !e.cfg.DryRunWG && hasWGStats && len(curPath) > 0 {
 				if ps.relayEnteredAt.IsZero() {
-					ps.relayEnteredAt = now
-					ps.relayInitRx = ws.RxBytes
-					ps.relayInitTx = ws.TxBytes
-					ps.relayInitHS = ws.LatestHandshake
-				} else if now.Sub(ps.relayEnteredAt) >= 25*time.Second {
+					e.resetRelayProgressLocked(ps, ws, true, now)
+				} else {
+					if ps.relayLastProgressAt.IsZero() {
+						ps.relayLastProgressAt = ps.relayEnteredAt
+					}
 					wgFresh := !ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) <= 3*time.Minute
-					wgProgressed := ws.RxBytes > ps.relayInitRx || (!ws.LatestHandshake.IsZero() && ws.LatestHandshake.After(ps.relayInitHS))
-					peerLiveOrActive := e.isPeerRecentlyActiveLocked(ps, directCtrlHealthy, now) ||
-						e.isRelayedSessionHealthyLocked(ps, now) ||
-						(ws.TxBytes > ps.relayInitTx && ws.TxBytes-ps.relayInitTx > activeTxStallThresholdBytes)
-					if !wgFresh && !wgProgressed && peerLiveOrActive {
-						e.penalizeRelayPathLocked(ps, curPath, now)
-						altPath, altScore, _, altLoss := e.selectBestRelayPathWithLossLocked(pk, now)
-						if len(altPath) > 0 && !relayPathEqual(altPath, curPath) {
-							bestRelayPath = altPath
-							bestRelay = altPath[0]
-							bestRelayScore = altScore
-							bestRelayLoss = altLoss
-							relayAvailable = true
-							curRelayHealthy = false
-							circuitBreakerTriggered = true
-							log.Printf("[link] peer=%s (%s) CIRCUIT-BREAKER penalizing dead relay:%s (wg_hs=%v, rx=%d); failing over to relay:%s",
-								pk.Short(), ps.ip, formatRelayPathShort(curPath),
-								ws.LatestHandshake.Format(time.RFC3339), ws.RxBytes, formatRelayPathShort(altPath))
-						} else {
-							// Reset timer so we don't re-penalize every tick when no alternate exists yet
-							ps.relayEnteredAt = now
-							ps.relayInitRx = ws.RxBytes
-							ps.relayInitTx = ws.TxBytes
-							ps.relayInitHS = ws.LatestHandshake
+					rxAdvanced := ws.RxBytes > ps.relayInitRx
+					hsAdvanced := !ws.LatestHandshake.IsZero() && ws.LatestHandshake.After(ps.relayInitHS)
+					if rxAdvanced || hsAdvanced {
+						ps.relayInitRx = ws.RxBytes
+						ps.relayInitTx = ws.TxBytes
+						ps.relayInitHS = ws.LatestHandshake
+						ps.relayLastProgressAt = now
+						ps.relayActiveTxSince = time.Time{}
+					} else if ws.TxBytes > ps.relayInitTx+activeTxStallThresholdBytes {
+						if ps.relayActiveTxSince.IsZero() {
+							ps.relayActiveTxSince = now
 						}
-					} else if !wgFresh && !wgProgressed {
-						// Offline peer with no active traffic: refresh baseline silently without blaming healthy relays.
-						ps.relayEnteredAt = now
-						ps.relayInitRx = ws.RxBytes
-						ps.relayInitTx = ws.TxBytes
-						ps.relayInitHS = ws.LatestHandshake
-					} else if wgFresh {
-						// Healthy WG data plane keeps baseline fresh for future stall detection
-						ps.relayInitRx = ws.RxBytes
-						ps.relayInitTx = ws.TxBytes
-						ps.relayInitHS = ws.LatestHandshake
+					} else {
+						ps.relayActiveTxSince = time.Time{}
+					}
+					if now.Sub(ps.relayEnteredAt) >= 25*time.Second {
+						peerLiveOrActive := e.isPeerRecentlyActiveLocked(ps, directCtrlHealthy, now) ||
+							e.isRelayedSessionHealthyLocked(ps, now) ||
+							(ws.TxBytes > ps.relayInitTx && ws.TxBytes-ps.relayInitTx > activeTxStallThresholdBytes)
+						activeTxRelayStall := now.Sub(ps.relayLastProgressAt) >= loopbackDataPlaneProgressIdle &&
+							!ps.relayActiveTxSince.IsZero() && now.Sub(ps.relayActiveTxSince) >= activeTxStallConfirmDuration
+						staleIdleRelay := !wgFresh && now.Sub(ps.relayLastProgressAt) >= 25*time.Second
+						hardStaleHS := (ws.LatestHandshake.IsZero() || now.Sub(ws.LatestHandshake) > 3*time.Minute+25*time.Second) && !hsAdvanced
+						relayStalled := activeTxRelayStall || staleIdleRelay || hardStaleHS
+						if relayStalled && peerLiveOrActive {
+							e.penalizeRelayPathLocked(ps, curPath, now)
+							altPath, altScore, _, altLoss := e.selectBestRelayPathWithLossLocked(pk, now)
+							if len(altPath) > 0 && !relayPathEqual(altPath, curPath) {
+								bestRelayPath = altPath
+								bestRelay = altPath[0]
+								bestRelayScore = altScore
+								bestRelayLoss = altLoss
+								relayAvailable = true
+								curRelayHealthy = false
+								circuitBreakerTriggered = true
+								reasonCB := "stale_hs"
+								if activeTxRelayStall {
+									reasonCB = "active_tx_stall"
+								} else if hardStaleHS && !staleIdleRelay {
+									reasonCB = "hard_stale_hs_oneway_rx"
+								}
+								log.Printf("[link] peer=%s (%s) CIRCUIT-BREAKER penalizing dead relay:%s (reason=%s, wg_hs=%v, rx=%d, tx_delta=%d); failing over to relay:%s",
+									pk.Short(), ps.ip, formatRelayPathShort(curPath), reasonCB,
+									ws.LatestHandshake.Format(time.RFC3339), ws.RxBytes, ws.TxBytes-ps.relayInitTx, formatRelayPathShort(altPath))
+							} else {
+								// Reset baseline so we don't re-penalize every tick when no alternate exists yet
+								e.resetRelayProgressLocked(ps, ws, true, now)
+							}
+						} else if relayStalled {
+							// Offline peer with no active traffic: refresh baseline silently without blaming healthy relays.
+							e.resetRelayProgressLocked(ps, ws, true, now)
+						}
 					}
 				}
 			}
@@ -6238,12 +6234,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 				oldRelay := ps.activeRelay
 				ps.activeRelay = bestRelay
 				ps.activeRelayPath = cloneKeySlice(bestRelayPath)
-				ps.relayEnteredAt = now
-				if hasWGStats {
-					ps.relayInitRx = ws.RxBytes
-					ps.relayInitTx = ws.TxBytes
-					ps.relayInitHS = ws.LatestHandshake
-				}
+				e.resetRelayProgressLocked(ps, ws, hasWGStats, now)
 				if ps.relayedSession != nil && ps.relayedSession.viaRelay == oldRelay && oldRelay != bestRelay {
 					ps.relayedSession = nil
 				}
@@ -6278,13 +6269,8 @@ func (e *Engine) probeAndEvaluateLinks() {
 					oldRelay := ps.activeRelay
 					ps.activeRelay = bestRelay
 					ps.activeRelayPath = cloneKeySlice(bestRelayPath)
-					ps.relayEnteredAt = now
+					e.resetRelayProgressLocked(ps, ws, hasWGStats, now)
 					ps.betterRelayPathStreak = 0
-					if hasWGStats {
-						ps.relayInitRx = ws.RxBytes
-						ps.relayInitTx = ws.TxBytes
-						ps.relayInitHS = ws.LatestHandshake
-					}
 					if ps.relayedSession != nil && ps.relayedSession.viaRelay == oldRelay && oldRelay != bestRelay {
 						ps.relayedSession = nil
 					}
@@ -6312,6 +6298,8 @@ func (e *Engine) probeAndEvaluateLinks() {
 				ps.activeRelayPath = nil
 				ps.relayedSession = nil
 				ps.relayEnteredAt = time.Time{}
+				ps.relayLastProgressAt = time.Time{}
+				ps.relayActiveTxSince = time.Time{}
 				ps.directEnteredAt = time.Time{}
 				ps.directLastProgressAt = time.Time{}
 				ps.lastLinkSwitch = now
@@ -6888,7 +6876,12 @@ func (e *Engine) syncWireGuardNow() {
 
 // Status returns a complete live snapshot of this node's mesh, discovery, security, and link state.
 func (e *Engine) Status() StatusSnapshot {
-	wgStats, _ := e.wgMgr.ShowStats()
+	var wgStats map[string]wg.PeerRuntimeStats
+	if e.wgStatsOverride != nil {
+		wgStats = e.wgStatsOverride()
+	} else {
+		wgStats, _ = e.wgMgr.ShowStats()
+	}
 	bindings := e.reg.ListBindings()
 	localPubB64 := e.wgMgr.PublicKey().Base64()
 
@@ -7192,6 +7185,26 @@ func (e *Engine) isDirectWGDataPlaneHealthyLocked(pk crypto.Key, ps *peerState, 
 		return true
 	}
 	return false
+}
+
+// resetRelayProgressLocked resets relay circuit-breaker progress tracking when entering,
+// failing over, or optimizing a relay path.
+func (e *Engine) resetRelayProgressLocked(ps *peerState, ws wg.PeerRuntimeStats, hasWGStats bool, now time.Time) {
+	if ps == nil {
+		return
+	}
+	ps.relayEnteredAt = now
+	ps.relayLastProgressAt = now
+	ps.relayActiveTxSince = time.Time{}
+	if hasWGStats {
+		ps.relayInitRx = ws.RxBytes
+		ps.relayInitTx = ws.TxBytes
+		ps.relayInitHS = ws.LatestHandshake
+	} else {
+		ps.relayInitRx = 0
+		ps.relayInitTx = 0
+		ps.relayInitHS = time.Time{}
+	}
 }
 
 // checkLoopbackDataPlaneStalledLocked monitors kernel WireGuard data-plane progress (RxBytes growth
