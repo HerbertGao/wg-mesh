@@ -6223,9 +6223,15 @@ func (e *Engine) probeAndEvaluateLinks() {
 							!ps.relayActiveTxSince.IsZero() && now.Sub(ps.relayActiveTxSince) >= activeTxStallConfirmDuration
 						staleIdleRelay := !wgFresh && now.Sub(ps.relayLastProgressAt) >= 25*time.Second
 						hardStaleHS := (ws.LatestHandshake.IsZero() || now.Sub(ws.LatestHandshake) > 3*time.Minute+25*time.Second) && !hsAdvanced
-						// In PowerSave mode (either side), idle tunnels intentionally run with PersistentKeepalive=0,
-						// so only trip the relay circuit breaker on real active-traffic blackholes!
-						relayStalled := activeTxRelayStall
+						// In PowerSave mode (either side), idle tunnels intentionally run with PersistentKeepalive=0
+						// (so TxBytes stays flat). However, once real traffic attempts to flow on a stale/broken relay
+						// (kernel WG emits >=256B of 148B handshake inits with zero Rx/HS progress), trip immediately
+						// instead of waiting minutes to accumulate 1536B!
+						powerSaveActiveStale := (e.cfg.PowerSave || ps.peerPowerSave) &&
+							(staleIdleRelay || hardStaleHS) &&
+							ws.TxBytes >= ps.relayInitTx+256 &&
+							now.Sub(ps.relayLastProgressAt) >= 25*time.Second
+						relayStalled := activeTxRelayStall || powerSaveActiveStale
 						if !e.cfg.PowerSave && !ps.peerPowerSave {
 							relayStalled = relayStalled || staleIdleRelay || hardStaleHS
 						}
@@ -7510,10 +7516,11 @@ func (e *Engine) checkLoopbackDataPlaneStalledLocked(
 		return false
 	}
 	activeTxStall := !ps.dataPlaneActiveTxSince.IsZero() && now.Sub(ps.dataPlaneActiveTxSince) >= activeTxStallConfirmDuration
-	if (e.cfg.PowerSave || ps.peerPowerSave) && !activeTxStall {
+	recentHS := !ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < loopbackDataPlaneStaleHS
+	powerSaveActiveStale := (e.cfg.PowerSave || ps.peerPowerSave) && !recentHS && ws.TxBytes >= ps.dataPlaneInitTx+256
+	if (e.cfg.PowerSave || ps.peerPowerSave) && !activeTxStall && !powerSaveActiveStale {
 		return false
 	}
-	recentHS := !ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < loopbackDataPlaneStaleHS
 	if recentHS && !activeTxStall {
 		return false
 	}
@@ -7608,10 +7615,11 @@ func (e *Engine) checkDirectWGStalledLocked(
 	}
 	recentProgress := nativeEP && now.Sub(ps.directLastProgressAt) < 75*time.Second
 	activeTxStall := probationActiveStall || (nativeEP && !ps.directActiveTxSince.IsZero() && now.Sub(ps.directActiveTxSince) >= activeTxStallConfirmDuration)
-	if (e.cfg.PowerSave || ps.peerPowerSave) && !activeTxStall {
+	recentNativeHS := nativeEP && !ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < nativeDirectWGStaleHS
+	powerSaveActiveStale := (e.cfg.PowerSave || ps.peerPowerSave) && !recentNativeHS && ws.TxBytes >= ps.directInitTx+256
+	if (e.cfg.PowerSave || ps.peerPowerSave) && !activeTxStall && !powerSaveActiveStale {
 		return false
 	}
-	recentNativeHS := nativeEP && !ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < nativeDirectWGStaleHS
 	wgAlive := !probationActiveStall && nativeEP && (recentProgress || (recentNativeHS && !activeTxStall))
 	if !wgAlive && (directCtrlHealthy || hasRelay) {
 		ps.directWGStallCount++
