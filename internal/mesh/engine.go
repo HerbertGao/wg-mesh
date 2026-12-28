@@ -1252,7 +1252,7 @@ func (e *Engine) isMeshHealthy() bool {
 			continue
 		}
 		directHealthy := ps.directSession != nil && ps.directSession.sess != nil &&
-			!ps.directSession.sess.IsExpired() && now.Sub(ps.lastDirectPong) < 25*time.Second && ps.directFailStreak < 4
+			!ps.directSession.sess.IsExpired() && now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps)+5*time.Second && ps.directFailStreak < 4
 		if !directHealthy && !e.isRelayedSessionHealthyLocked(ps, now) {
 			return false
 		}
@@ -1392,7 +1392,7 @@ func (e *Engine) dialCandidateAddress(addrStr string, source string) {
 		if ps.directSession == nil {
 			continue
 		}
-		if now.Sub(ps.lastDirectPong) >= 20*time.Second || ps.directFailStreak >= 3 || ps.directLargeFailStreak >= largeProbeFailThreshold {
+		if now.Sub(ps.lastDirectPong) >= e.peerDirectPongTimeoutLocked(ps) || ps.directFailStreak >= 3 || ps.directLargeFailStreak >= largeProbeFailThreshold {
 			continue
 		}
 		// Equal protection for healthy direct-tls WAN sessions: do not repeatedly dial WAN UDP
@@ -1517,7 +1517,7 @@ func (e *Engine) dialCandidateAddress(addrStr string, source string) {
 	if isExternalDisc && fails >= 1 && minWait < 10*time.Minute {
 		for _, ps := range e.peers {
 			if ps.directSession != nil && ps.directSession.remoteAddr != nil &&
-				now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 3 &&
+				now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak < 3 &&
 				ps.directSession.remoteAddr.IP.Equal(ip4) {
 				minWait = 10 * time.Minute
 				break
@@ -3344,6 +3344,19 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 		ps.ip = msg.IP
 		ps.hostname = msg.Hostname
 		ps.peerPowerSave = msg.PowerSave
+		if msg.PowerSave {
+			// Immediately purge this battery-saver leaf from all relay candidate tables & LSA edges
+			// so no peer tries to route traffic through a non-relaying mobile/tablet device.
+			for _, other := range e.peers {
+				if other != nil && other.relayCandidates != nil {
+					delete(other.relayCandidates, fromPub)
+				}
+			}
+			if lsa, okL := e.lsas[fromPub]; okL && lsa != nil {
+				lsa.allowRelay = false
+				lsa.edges = nil
+			}
+		}
 		if msg.RawWGCap {
 			ps.rawWGCap = true
 		}
@@ -4463,7 +4476,7 @@ func (e *Engine) buildPeerExchangeMsg(src *net.UDPAddr) *ControlMsg {
 	for pk, ps := range e.peers {
 		// Only advertise DirectReachable when we have an actual measured direct PING/PONG RTT
 		// (never fabricate 10ms RTT for unmeasured links, which causes peers to pick broken relays!).
-		directOK := ps.directSession != nil && time.Since(ps.lastDirectPong) < 25*time.Second &&
+		directOK := ps.directSession != nil && time.Since(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps)+5*time.Second &&
 			ps.directFailStreak < 4 && ps.directLargeFailStreak < largeProbeFailThreshold && ps.directRTTMs > 0
 		rtt := ps.directRTTMs
 		var lossBP, lossFastBP, lossSlowBP uint16
@@ -4595,7 +4608,7 @@ func (e *Engine) sendRawFrameToPeer(peerPub crypto.Key, frame []byte, directOnly
 		dsSess = ps.directSession.sess
 		dsAddr = ps.directSession.remoteAddr
 		dsTLSChan = ps.directSession.tlsChannelID
-		directHealthy = time.Since(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4
+		directHealthy = time.Since(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak < 4
 	}
 	var rsSess *crypto.TransportSession
 	var rsRelay crypto.Key
@@ -4668,7 +4681,7 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 		if ps.directSession != nil && ps.directSession.sess != nil && !ps.directSession.sess.IsExpired() {
 			destDirectAddr = ps.directSession.remoteAddr
 			destTLSChan = ps.directSession.tlsChannelID
-			directCtrlHealthy = now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4
+			directCtrlHealthy = now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak < 4
 			curHealthyLAN = destTLSChan == "" && e.isPrivateLANAddr(ps.directSession.remoteAddr) && now.Sub(ps.lastDirectPong) < 18*time.Second && ps.directFailStreak == 0
 		}
 		if primaryDP, backupDP := e.selectOutboundDirectPathsLocked(ps, isWireGuardHandshakePayload(wgPacket), now); primaryDP != nil {
@@ -6196,7 +6209,12 @@ func (e *Engine) probeAndEvaluateLinks() {
 							!ps.relayActiveTxSince.IsZero() && now.Sub(ps.relayActiveTxSince) >= activeTxStallConfirmDuration
 						staleIdleRelay := !wgFresh && now.Sub(ps.relayLastProgressAt) >= 25*time.Second
 						hardStaleHS := (ws.LatestHandshake.IsZero() || now.Sub(ws.LatestHandshake) > 3*time.Minute+25*time.Second) && !hsAdvanced
-						relayStalled := activeTxRelayStall || staleIdleRelay || hardStaleHS
+						// In PowerSave mode (either side), idle tunnels intentionally run with PersistentKeepalive=0,
+						// so only trip the relay circuit breaker on real active-traffic blackholes!
+						relayStalled := activeTxRelayStall
+						if !e.cfg.PowerSave && !ps.peerPowerSave {
+							relayStalled = relayStalled || staleIdleRelay || hardStaleHS
+						}
 						if relayStalled && peerLiveOrActive {
 							e.penalizeRelayPathLocked(ps, curPath, now)
 							altPath, altScore, _, altLoss := e.selectBestRelayPathWithLossLocked(pk, now)
@@ -6531,9 +6549,28 @@ func (e *Engine) gossipAndReconnect() {
 		if len(targets) == 0 {
 			targets = pubs
 		}
+		// Refresh our own empty AllowRelay=false LSA so relays propagate our non-relaying leaf status.
+		e.mu.Lock()
+		selfLSA := e.refreshLocalLSALocked(time.Now(), false)
+		var selfLSAMsg *ControlMsg
+		if selfLSA != nil {
+			selfLSAMsg = &ControlMsg{
+				Type: MsgPeerExchange,
+				LSAs: []NodeLSA{{
+					OriginPub:  selfLSA.originPub.Base64(),
+					Seq:        selfLSA.seq,
+					AllowRelay: false,
+					BehindNAT:  selfLSA.behindNAT,
+				}},
+			}
+		}
+		e.mu.Unlock()
 		for _, pk := range targets {
 			if e.LocalIP().IsValid() {
 				e.sendControlToPeer(pk, regMsg)
+			}
+			if selfLSAMsg != nil {
+				e.sendControlToPeer(pk, selfLSAMsg)
 			}
 		}
 		return
@@ -7383,6 +7420,9 @@ func (e *Engine) isDirectWGDataPlaneHealthyLocked(pk crypto.Key, ps *peerState, 
 	if activeTxStall {
 		return false
 	}
+	if e.cfg.PowerSave || ps.peerPowerSave {
+		return true
+	}
 	if !ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < loopbackDataPlaneStaleHS {
 		return true
 	}
@@ -7456,6 +7496,9 @@ func (e *Engine) checkLoopbackDataPlaneStalledLocked(
 		return false
 	}
 	activeTxStall := !ps.dataPlaneActiveTxSince.IsZero() && now.Sub(ps.dataPlaneActiveTxSince) >= activeTxStallConfirmDuration
+	if (e.cfg.PowerSave || ps.peerPowerSave) && !activeTxStall {
+		return false
+	}
 	recentHS := !ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < loopbackDataPlaneStaleHS
 	if recentHS && !activeTxStall {
 		return false
@@ -7551,6 +7594,9 @@ func (e *Engine) checkDirectWGStalledLocked(
 	}
 	recentProgress := nativeEP && now.Sub(ps.directLastProgressAt) < 75*time.Second
 	activeTxStall := probationActiveStall || (nativeEP && !ps.directActiveTxSince.IsZero() && now.Sub(ps.directActiveTxSince) >= activeTxStallConfirmDuration)
+	if (e.cfg.PowerSave || ps.peerPowerSave) && !activeTxStall {
+		return false
+	}
 	recentNativeHS := nativeEP && !ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < nativeDirectWGStaleHS
 	wgAlive := !probationActiveStall && nativeEP && (recentProgress || (recentNativeHS && !activeTxStall))
 	if !wgAlive && (directCtrlHealthy || hasRelay) {

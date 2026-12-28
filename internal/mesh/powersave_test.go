@@ -237,4 +237,21 @@ func TestPowerSaveModeMinimalHandshakeNoRelayAndRemoteThrottle(t *testing.T) {
 	if srvTimeout < 90*time.Second || srvHealthy != 1 {
 		t.Fatalf("normal server must honor relaxed pong timeout for peerPowerSave peer: timeout=%v healthy=%d", srvTimeout, srvHealthy)
 	}
+
+	// 5. Server must NEVER select a peerPowerSave mobile leaf as a relay for another peer.
+	otherPub := makeTestKey(220)
+	srv.peers[otherPub] = &peerState{
+		pubKey: otherPub,
+		ip:     "192.168.38.24",
+		relayCandidates: map[crypto.Key]relayCandidate{
+			peerPub: {rttMs: 25, lastSeen: now},
+		},
+	}
+	srv.mu.Lock()
+	relPath, _, _, _ := srv.selectBestRelayPathWithLossLocked(otherPub, now)
+	relOK := srv.isRelayPathHealthyLocked(otherPub, []crypto.Key{peerPub}, now)
+	srv.mu.Unlock()
+	if len(relPath) != 0 || relOK {
+		t.Fatalf("must NEVER select peerPowerSave leaf as relay: path=%v ok=%v", relPath, relOK)
+	}
 }

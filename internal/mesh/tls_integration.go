@@ -394,7 +394,7 @@ func (e *Engine) dialTLSEndpoint(serverAddr, sni, source string) {
 	if pk, ok := e.tlsChanToPub[chID]; ok {
 		if ps := e.peers[pk]; ps != nil && ps.directSession != nil &&
 			ps.directSession.tlsChannelID == chID &&
-			now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 3 &&
+			now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak < 3 &&
 			m.HasActiveChannel(chID) {
 			e.mu.Unlock()
 			return

@@ -485,6 +485,9 @@ func (e *Engine) selectBestRelayPathWithLossLocked(targetPub crypto.Key, now tim
 		}
 		hop1Loss := e.peerDirectLossRateLocked(rps)
 		behindNAT := rps.peerBehindNAT || e.isPrivateLANAddr(rps.directSession.remoteAddr)
+		if rps.peerPowerSave {
+			continue
+		}
 		// If we have a fresh LSA for rPub that explicitly disabled AllowRelay, skip it.
 		if lsa, ok := e.lsas[rPub]; ok && now.Sub(lsa.receivedAt) <= lsaTTL && !lsa.allowRelay {
 			continue
@@ -499,6 +502,9 @@ func (e *Engine) selectBestRelayPathWithLossLocked(targetPub crypto.Key, now tim
 	if ps != nil {
 		for rPub, rc := range ps.relayCandidates {
 			if now.Sub(rc.lastSeen) > lsaTTL {
+				continue
+			}
+			if rps := e.peers[rPub]; rps != nil && rps.peerPowerSave {
 				continue
 			}
 			if _, okFirst := firstHopSet[rPub]; !okFirst {
@@ -753,7 +759,12 @@ func (e *Engine) isRelayPathHealthyLocked(targetPub crypto.Key, relayPath []cryp
 			return false
 		}
 	}
-	// First hop must have healthy direct session from self.
+	// First hop must have healthy direct session from self, and no relay in path may be PowerSave.
+	for _, r := range relayPath {
+		if rps := e.peers[r]; rps != nil && rps.peerPowerSave {
+			return false
+		}
+	}
 	r1 := relayPath[0]
 	rps, ok := e.peers[r1]
 	if !ok || rps == nil || rps.directSession == nil || rps.directSession.sess == nil ||
