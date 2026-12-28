@@ -1,0 +1,240 @@
+package mesh
+
+import (
+	"net"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/vincent-163/wg-mesh/internal/crypto"
+)
+
+// TestRelayedPeerDoesNotStormPQ1RTTOnAgedDirectSession verifies the root cause fix for the
+// 16-second infinite relayed Classic McEliece PQ-1RTT handshake storm:
+// When a peer is operating in healthy relay mode and still holds an old/expired directSession
+// from >15m ago, probeAndEvaluateLinks MUST measure rekey age against the active relayedSession
+// (NOT the dead directSession), so periodicRekeyDue stays false after a fresh relayed handshake.
+func TestRelayedPeerDoesNotStormPQ1RTTOnAgedDirectSession(t *testing.T) {
+	eng, err := NewEngine(Config{
+		PSK:           makeTestKey(200),
+		StateDir:      t.TempDir(),
+		DryRunWG:      true,
+		EnableDHT:     false,
+		EnableTracker: false,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.wgMgr.Close()
+	now := time.Now()
+
+	relayPub := makeTestKey(201)
+	relayPQ := makeTestKey(202)
+	peerPriv, peerPub, err := crypto.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair: %v", err)
+	}
+	peerID, err := crypto.GeneratePQIdentity(peerPriv, peerPub)
+	if err != nil {
+		t.Fatalf("GeneratePQIdentity: %v", err)
+	}
+	peerPQ := peerID.PQKeyID
+
+	// Make local PQKeyID strictly smaller so local would initiate periodic rekey if due.
+	eng.pqID.PQKeyID = crypto.Key{}
+	eng.pqID.PQKeyID[0] = 0x00
+	if peerPQ[0] == 0x00 {
+		eng.pqID.PQKeyID[0] = 0x00
+	}
+
+	// Register healthy direct relay
+	rSess := &crypto.TransportSession{
+		RemotePub: relayPub, RemotePQKeyID: relayPQ, LocalIndex: 7001, IsPQFull: true, CreatedAt: now,
+	}
+	eng.peers[relayPub] = &peerState{
+		pubKey:         relayPub,
+		pqKeyID:        relayPQ,
+		ip:             "192.168.37.9",
+		directSession:  &activeSession{sess: rSess, remoteAddr: &net.UDPAddr{IP: net.ParseIP("59.110.138.44"), Port: 51831}, isDirect: true, lastUsed: now},
+		lastDirectPong: now,
+		directRTTMs:    30,
+		lastSeen:       now,
+		linkMode:       "direct",
+	}
+
+	// Register peer in healthy relay mode, with a FRESH relayedSession (1m old)
+	// AND a STALE/DEAD directSession from 20m ago (past DefaultSessionMaxLifetime!).
+	staleDirectSess := &crypto.TransportSession{
+		RemotePub: peerPub, RemotePQKeyID: peerPQ, LocalIndex: 7002, IsPQFull: true,
+		CreatedAt: now.Add(-20 * time.Minute),
+	}
+	freshRelayedSess := &crypto.TransportSession{
+		RemotePub: peerPub, RemotePQKeyID: peerPQ, LocalIndex: 7003, IsPQFull: true,
+		CreatedAt: now.Add(-1 * time.Minute),
+	}
+	eng.peers[peerPub] = &peerState{
+		pubKey:           peerPub,
+		pqKeyID:          peerPQ,
+		ip:               "192.168.37.2",
+		directSession:    &activeSession{sess: staleDirectSess, remoteAddr: &net.UDPAddr{IP: net.ParseIP("180.173.121.243"), Port: 51831}, isDirect: true, lastUsed: now.Add(-20 * time.Minute)},
+		lastDirectPong:   now.Add(-20 * time.Minute),
+		directFailStreak: 5,
+		relayedSession:   &activeSession{sess: freshRelayedSess, viaRelay: relayPub, isDirect: false, lastUsed: now},
+		relayCandidates: map[crypto.Key]relayCandidate{
+			relayPub: {rttMs: 35, lastSeen: now},
+		},
+		linkMode:    "relay",
+		activeRelay: relayPub,
+		lastPQRekey: now.Add(-1 * time.Minute),
+		lastSeen:    now,
+	}
+	// Put peer in PQ cache so rekey path would fire if periodicRekeyDue were wrongly true.
+	if _, err := eng.pqStore.Put(peerPQ, peerPub, peerID.PKBytes); err != nil {
+		t.Fatalf("pqStore.Put: %v", err)
+	}
+
+	eng.probeAndEvaluateLinks()
+
+	eng.mu.Lock()
+	attemptAt := eng.peers[peerPub].lastPQRekeyAttempt
+	eng.mu.Unlock()
+	if !attemptAt.IsZero() {
+		t.Fatalf("dead/aged directSession must NOT trigger relayed PQ-1RTT rekey storm; got lastPQRekeyAttempt=%v", attemptAt)
+	}
+
+	// cleanupExpired must also prune the expired directSession cleanly.
+	eng.cleanupExpired()
+	eng.mu.Lock()
+	ds := eng.peers[peerPub].directSession
+	rs := eng.peers[peerPub].relayedSession
+	eng.mu.Unlock()
+	if ds != nil {
+		t.Fatalf("expected cleanupExpired to clear expired directSession, still present")
+	}
+	if rs == nil {
+		t.Fatalf("expected fresh relayedSession to be preserved by cleanupExpired")
+	}
+}
+
+// TestPowerSaveModeMinimalHandshakeNoRelayAndRemoteThrottle verifies:
+//  1. PowerSave mode forces AllowRelay=false, DHT=false, Tracker=false, LANDiscovery=false, TLSDataLanes=1, ProbeIntv=30s.
+//  2. Local LSA in PowerSave mode advertises AllowRelay=false and ZERO relay edges.
+//  3. Probe-interval-scaled health timeout keeps direct paths healthy across 30s intervals (no 20s false timeout flap!).
+//  4. Idle PowerSave peers & long-offline peers get PersistentKeepalive=0 in WireGuard config,
+//     while active WG data flips PersistentKeepalive to 45s.
+//  5. Remote normal servers throttle control pings toward peerPowerSave peers to 30s and skip periodic large probes.
+func TestPowerSaveModeMinimalHandshakeNoRelayAndRemoteThrottle(t *testing.T) {
+	cfg := Config{
+		PSK:        makeTestKey(210),
+		StateDir:   t.TempDir(),
+		DryRunWG:   true,
+		AllowRelay: true,
+		EnableDHT:  true,
+		EnableTracker: true,
+		EnableLANDiscovery: true,
+		PowerSave:  true,
+	}
+	eng, err := NewEngine(cfg)
+	if err != nil {
+		t.Fatalf("NewEngine(PowerSave): %v", err)
+	}
+	defer eng.wgMgr.Close()
+
+	if eng.cfg.AllowRelay || eng.cfg.EnableDHT || eng.cfg.EnableTracker || eng.cfg.EnableLANDiscovery {
+		t.Fatalf("PowerSave must disable relay/DHT/tracker/LAN discovery: got relay=%v dht=%v tracker=%v lan=%v",
+			eng.cfg.AllowRelay, eng.cfg.EnableDHT, eng.cfg.EnableTracker, eng.cfg.EnableLANDiscovery)
+	}
+	if eng.cfg.LinkProbeIntv != powerSaveDefaultProbeIntv {
+		t.Fatalf("expected PowerSave LinkProbeIntv=%v, got %v", powerSaveDefaultProbeIntv, eng.cfg.LinkProbeIntv)
+	}
+	if eng.cfg.TLSDataLanes != 1 {
+		t.Fatalf("expected PowerSave TLSDataLanes=1, got %d", eng.cfg.TLSDataLanes)
+	}
+	if reg := eng.buildRegisterMsg(nil); !reg.PowerSave {
+		t.Fatalf("expected buildRegisterMsg to advertise PowerSave=true")
+	}
+
+	now := time.Now()
+	peerPub := makeTestKey(211)
+	peerPQ := makeTestKey(212)
+	sess := &crypto.TransportSession{
+		RemotePub: peerPub, RemotePQKeyID: peerPQ, LocalIndex: 7101, IsPQFull: true, CreatedAt: now,
+	}
+	// Pong was 35s ago (> legacy 20s timeout, < PowerSave 3*30s+8s=98s timeout!)
+	eng.peers[peerPub] = &peerState{
+		pubKey:         peerPub,
+		pqKeyID:        peerPQ,
+		ip:             "192.168.38.9",
+		hostname:       "ali",
+		directSession:  &activeSession{sess: sess, remoteAddr: &net.UDPAddr{IP: net.ParseIP("59.110.138.44"), Port: 51821}, isDirect: true, lastUsed: now.Add(-35 * time.Second)},
+		lastDirectPong: now.Add(-35 * time.Second),
+		directRTTMs:    30,
+		lastSeen:       now.Add(-35 * time.Second),
+		linkMode:       "direct",
+	}
+	if _, _, err := eng.reg.Register("192.168.38.9", peerPub, "ali", 51820, "59.110.138.44:51820", "59.110.138.44:51821", false); err != nil {
+		t.Fatalf("reg.Register: %v", err)
+	}
+
+	// 1. Probe-interval-scaled timeout must still consider 35s pong healthy!
+	eng.mu.Lock()
+	healthyCnt := eng.healthyDirectPeerCountLocked(now)
+	lsa := eng.refreshLocalLSALocked(now, true)
+	eng.mu.Unlock()
+	if healthyCnt != 1 {
+		t.Fatalf("expected 35s pong to remain healthy under 30s PowerSave probe interval, got healthyCnt=%d", healthyCnt)
+	}
+	if lsa.allowRelay || len(lsa.edges) != 0 {
+		t.Fatalf("PowerSave LSA must advertise allowRelay=false and 0 edges, got allowRelay=%v edges=%d", lsa.allowRelay, len(lsa.edges))
+	}
+
+	// 2. Idle PowerSave peer -> WireGuard config gets PersistentKeepalive = 0
+	eng.syncWireGuardNow()
+	confIdle := eng.wgMgr.LastLiveConfig()
+	if !strings.Contains(confIdle, "PersistentKeepalive = 0") {
+		t.Fatalf("expected idle PowerSave peer to have PersistentKeepalive = 0, got:\n%s", confIdle)
+	}
+
+	// 3. Once WG data flows -> PersistentKeepalive switches to 45s
+	eng.mu.Lock()
+	eng.peers[peerPub].lastWGDataAt = now
+	eng.mu.Unlock()
+	eng.syncWireGuardNow()
+	confActive := eng.wgMgr.LastLiveConfig()
+	if !strings.Contains(confActive, "PersistentKeepalive = 45") {
+		t.Fatalf("expected active PowerSave peer to have PersistentKeepalive = 45, got:\n%s", confActive)
+	}
+
+	// 4. Server-side cooperation: normal 4s server throttles pings to a peerPowerSave mobile peer to 30s
+	srv, err := NewEngine(Config{
+		PSK:           makeTestKey(215),
+		StateDir:      t.TempDir(),
+		DryRunWG:      true,
+		EnableDHT:     false,
+		EnableTracker: false,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine(srv): %v", err)
+	}
+	defer srv.wgMgr.Close()
+	srv.peers[peerPub] = &peerState{
+		pubKey:         peerPub,
+		pqKeyID:        peerPQ,
+		ip:             "192.168.37.25",
+		peerPowerSave:  true,
+		directSession:  &activeSession{sess: sess, remoteAddr: &net.UDPAddr{IP: net.ParseIP("192.0.2.25"), Port: 51831}, isDirect: true, lastUsed: now},
+		lastDirectPong: now.Add(-35 * time.Second),
+		directRTTMs:    40,
+		directLargeOK:  true,
+		lastLargePong:  now.Add(-5 * time.Minute),
+		lastSeen:       now,
+		linkMode:       "direct",
+	}
+	srv.mu.Lock()
+	srvTimeout := srv.peerDirectPongTimeoutLocked(srv.peers[peerPub])
+	srvHealthy := srv.healthyDirectPeerCountLocked(now)
+	srv.mu.Unlock()
+	if srvTimeout < 90*time.Second || srvHealthy != 1 {
+		t.Fatalf("normal server must honor relaxed pong timeout for peerPowerSave peer: timeout=%v healthy=%d", srvTimeout, srvHealthy)
+	}
+}

@@ -67,6 +67,7 @@ type ClientConfig struct {
 	LaneRole       byte              // LaneRoleCtrl or LaneRoleData
 	ClientHelloID  utls.ClientHelloID // Default: utls.HelloChrome_Auto (Chrome 133 with X25519MLKEM768 + GREASE ECH)
 	DialTimeout    time.Duration
+	PowerSave      bool // Use relaxed TCP keepalive idle (90s) to permit radio sleep
 }
 
 // ServerConfig configures an inbound REALITY-PSK listener with byte-exact transparent fallback.
@@ -201,7 +202,7 @@ func DialREALITY(ctx context.Context, cfg ClientConfig) (*AuthenticatedConn, err
 	if err != nil {
 		return nil, err
 	}
-	tuneTCPConn(rawConn)
+	tuneTCPConnMode(rawConn, cfg.PowerSave)
 
 	var expectedCertBindKey [32]byte
 	var certBindReady atomic.Bool

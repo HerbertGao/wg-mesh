@@ -111,7 +111,7 @@ func (e *Engine) canAutoRebindNATLocked() bool {
 func (e *Engine) healthyDirectPeerCountLocked(now time.Time) int {
 	cnt := 0
 	for _, ps := range e.peers {
-		if ps.directSession != nil && now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4 {
+		if ps.directSession != nil && now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak < 4 {
 			cnt++
 		}
 	}
@@ -124,7 +124,7 @@ func (e *Engine) healthyDirectUDPPeerCountLocked(now time.Time) int {
 	cnt := 0
 	for _, ps := range e.peers {
 		if ps.directSession != nil && ps.directSession.tlsChannelID == "" &&
-			now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4 {
+			now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak < 4 {
 			cnt++
 		}
 	}
@@ -142,7 +142,7 @@ func (e *Engine) healthyDirectPublicWANUDPPeerCountLocked(now time.Time) int {
 		if ps == nil || ps.directSession == nil || ps.directSession.tlsChannelID != "" || ps.directSession.remoteAddr == nil {
 			continue
 		}
-		if now.Sub(ps.lastDirectPong) >= 20*time.Second || ps.directFailStreak >= 4 {
+		if now.Sub(ps.lastDirectPong) >= e.peerDirectPongTimeoutLocked(ps) || ps.directFailStreak >= 4 {
 			continue
 		}
 		ep := ps.directSession.remoteAddr.String()
@@ -187,7 +187,7 @@ func (e *Engine) collectPartialBlackholeTargetsLocked(now time.Time) ([]string, 
 		// Treating a healthy direct-tls peer as a "degraded UDP blackhole target" causes false partial=true
 		// NAT rebinds because Probe A's UDP reply is intentionally declined to protect the healthy TLS session
 		// while Probe B's canary socket accepts it.
-		if ps.directSession != nil && now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4 {
+		if ps.directSession != nil && now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak < 4 {
 			if ps.directSession.tlsChannelID == "" {
 				continue
 			}

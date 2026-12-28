@@ -55,6 +55,7 @@ type directPath struct {
 	degradedAt       time.Time
 	provenLogged     bool
 	lastRekeyAttempt time.Time
+	lastProbeSentAt  time.Time
 	pendingPings     map[uint64]time.Time
 	pendingLarge     map[uint64]pendingPing
 	lossCountedPings map[uint64]struct{}
@@ -147,10 +148,14 @@ func (e *Engine) isDirectPathAliveLocked(dp *directPath, now time.Time) bool {
 	if dp.failStreak >= 4 {
 		return false
 	}
-	if !dp.lastPongAt.IsZero() && now.Sub(dp.lastPongAt) < 25*time.Second {
+	pongWin := e.baseDirectPongTimeout() + 5*time.Second
+	if pongWin < 25*time.Second {
+		pongWin = 25 * time.Second
+	}
+	if !dp.lastPongAt.IsZero() && now.Sub(dp.lastPongAt) < pongWin {
 		return true
 	}
-	return now.Sub(dp.createdAt) < 20*time.Second
+	return now.Sub(dp.createdAt) < e.baseDirectPongTimeout()
 }
 
 func (e *Engine) isDirectPathHealthyLocked(dp *directPath, now time.Time) bool {

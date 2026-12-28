@@ -52,6 +52,7 @@ func (e *Engine) initTLSTransport() error {
 		RealityPub:  e.netKeys.TLSRealityPub,
 		ShortID:     e.netKeys.TLSShortID,
 		DataLanes:   e.cfg.TLSDataLanes,
+		PowerSave:   e.cfg.PowerSave,
 		OnPacket:    e.onTLSPacket,
 	})
 	if err != nil {

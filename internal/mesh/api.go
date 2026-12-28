@@ -38,8 +38,9 @@ type StatusSnapshot struct {
 	RelayForwardedPkts uint64       `json:"relay_forwarded_packets"`
 	UDPRebinds         uint64       `json:"udp_rebinds,omitempty"`
 	WGPortRotations    uint64       `json:"wg_port_rotations,omitempty"`
-	WSL2Mirrored       bool         `json:"wsl2_mirrored,omitempty"`
-	ProxyLoopbackIP    string       `json:"proxy_loopback_ip,omitempty"`
+	WSL2Mirrored         bool         `json:"wsl2_mirrored,omitempty"`
+	PowerSave            bool         `json:"power_save,omitempty"`
+	ProxyLoopbackIP      string       `json:"proxy_loopback_ip,omitempty"`
 	TLSListening       bool         `json:"tls_listening,omitempty"`
 	TLSListenAddr      string       `json:"tls_listen_addr,omitempty"`
 	TLSDestAddr        string       `json:"tls_dest_addr,omitempty"`
@@ -115,6 +116,7 @@ type PeerStatus struct {
 	LinkBwFastBps     uint64   `json:"link_bw_fast_bps,omitempty"`
 	LinkBwSlowBps     uint64   `json:"link_bw_slow_bps,omitempty"`
 	LinkSwitchCount   int      `json:"link_switch_count"`
+	PowerSave         bool     `json:"power_save,omitempty"`
 	LastSeenAgo       string   `json:"last_seen_ago"`
 }
 

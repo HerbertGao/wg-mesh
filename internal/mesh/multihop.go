@@ -109,35 +109,38 @@ func (e *Engine) refreshLocalLSALocked(now time.Time, bumpSeq bool) *storedLSA {
 		e.lsaSeq++
 	}
 	edges := make([]storedLSAEdge, 0, len(e.peers))
-	for pk, ps := range e.peers {
-		if pk == selfPub || ps == nil {
-			continue
+	if e.cfg.AllowRelay && !e.cfg.PowerSave {
+		for pk, ps := range e.peers {
+			if pk == selfPub || ps == nil {
+				continue
+			}
+			if ps.directSession == nil || ps.directSession.sess == nil || ps.directSession.sess.IsExpired() {
+				continue
+			}
+			pongWin := e.peerDirectPongTimeoutLocked(ps) + 5*time.Second
+			if now.Sub(ps.lastDirectPong) >= pongWin || ps.directFailStreak >= 4 ||
+				ps.directLargeFailStreak >= largeProbeFailThreshold || ps.directRTTMs <= 0 {
+				continue
+			}
+			// Never advertise a direct edge whose active transport is currently in WG data-plane stall backoff.
+			if ps.directSession.tlsChannelID != "" && !ps.directTLSFailedUntil.IsZero() && now.Before(ps.directTLSFailedUntil) {
+				continue
+			}
+			if ps.directSession.tlsChannelID == "" && !ps.directUDPFailedUntil.IsZero() && now.Before(ps.directUDPFailedUntil) {
+				continue
+			}
+			blendedLoss, fastLoss, slowLoss := e.peerDirectLossAllLocked(ps)
+			edges = append(edges, storedLSAEdge{
+				peerPub:    pk,
+				rttMs:      ps.directRTTMs,
+				lossBP:     lossFloatToBP(blendedLoss),
+				lossFastBP: lossFloatToBP(fastLoss),
+				lossSlowBP: lossFloatToBP(slowLoss),
+				bwFastBps:  ps.linkBw.fastRateAt(now),
+				bwSlowBps:  ps.linkBw.slowRateAt(now),
+				nat:        ps.peerBehindNAT || e.isPrivateLANAddr(ps.directSession.remoteAddr),
+			})
 		}
-		if ps.directSession == nil || ps.directSession.sess == nil || ps.directSession.sess.IsExpired() {
-			continue
-		}
-		if now.Sub(ps.lastDirectPong) >= 25*time.Second || ps.directFailStreak >= 4 ||
-			ps.directLargeFailStreak >= largeProbeFailThreshold || ps.directRTTMs <= 0 {
-			continue
-		}
-		// Never advertise a direct edge whose active transport is currently in WG data-plane stall backoff.
-		if ps.directSession.tlsChannelID != "" && !ps.directTLSFailedUntil.IsZero() && now.Before(ps.directTLSFailedUntil) {
-			continue
-		}
-		if ps.directSession.tlsChannelID == "" && !ps.directUDPFailedUntil.IsZero() && now.Before(ps.directUDPFailedUntil) {
-			continue
-		}
-		blendedLoss, fastLoss, slowLoss := e.peerDirectLossAllLocked(ps)
-		edges = append(edges, storedLSAEdge{
-			peerPub:    pk,
-			rttMs:      ps.directRTTMs,
-			lossBP:     lossFloatToBP(blendedLoss),
-			lossFastBP: lossFloatToBP(fastLoss),
-			lossSlowBP: lossFloatToBP(slowLoss),
-			bwFastBps:  ps.linkBw.fastRateAt(now),
-			bwSlowBps:  ps.linkBw.slowRateAt(now),
-			nat:        ps.peerBehindNAT || e.isPrivateLANAddr(ps.directSession.remoteAddr),
-		})
 	}
 	sort.Slice(edges, func(i, j int) bool {
 		ci := effectiveEdgeCostMs(edges[i].rttMs, lossBPToFloat(edges[i].lossBP))
@@ -473,7 +476,7 @@ func (e *Engine) selectBestRelayPathWithLossLocked(targetPub crypto.Key, now tim
 		if rps.directSession == nil || rps.directSession.sess == nil || rps.directSession.sess.IsExpired() {
 			continue
 		}
-		if now.Sub(rps.lastDirectPong) > 25*time.Second || rps.directFailStreak >= 4 {
+		if now.Sub(rps.lastDirectPong) > e.peerDirectPongTimeoutLocked(rps)+5*time.Second || rps.directFailStreak >= 4 {
 			continue
 		}
 		hop1 := rps.directRTTMs
@@ -690,7 +693,7 @@ func (e *Engine) selectBestRelayPathWithLossLocked(targetPub crypto.Key, now tim
 	if e.inboundMultiHopPaths != nil {
 		if ent, ok := e.inboundMultiHopPaths[targetPub]; ok && now.Sub(ent.lastSeen) <= inboundMultiHopTTL && len(ent.relays) >= 1 {
 			first := ent.relays[0]
-			if rps, okR := e.peers[first]; okR && rps.directSession != nil && !rps.directSession.sess.IsExpired() && now.Sub(rps.lastDirectPong) < 25*time.Second {
+			if rps, okR := e.peers[first]; okR && rps.directSession != nil && !rps.directSession.sess.IsExpired() && now.Sub(rps.lastDirectPong) < e.peerDirectPongTimeoutLocked(rps)+5*time.Second {
 				hop1Loss := e.peerDirectLossRateLocked(rps)
 				rtt := rps.directRTTMs + int64(len(ent.relays))*25
 				score := effectiveEdgeCostMs(rps.directRTTMs, hop1Loss) + int64(len(ent.relays))*25
@@ -709,7 +712,7 @@ func (e *Engine) selectBestRelayPathWithLossLocked(targetPub crypto.Key, now tim
 	if ps != nil && ps.relayedSession != nil && !ps.relayedSession.viaRelay.IsZero() &&
 		now.Sub(ps.relayedSession.lastUsed) <= lsaTTL {
 		rp := ps.relayedSession.viaRelay
-		if rps, ok := e.peers[rp]; ok && rps.directSession != nil && !rps.directSession.sess.IsExpired() && now.Sub(rps.lastDirectPong) < 25*time.Second {
+		if rps, ok := e.peers[rp]; ok && rps.directSession != nil && !rps.directSession.sess.IsExpired() && now.Sub(rps.lastDirectPong) < e.peerDirectPongTimeoutLocked(rps)+5*time.Second {
 			relayReachesTarget := false
 			var hop2Loss float64
 			if rc, okRC := ps.relayCandidates[rp]; okRC && now.Sub(rc.lastSeen) <= lsaTTL {
@@ -754,7 +757,7 @@ func (e *Engine) isRelayPathHealthyLocked(targetPub crypto.Key, relayPath []cryp
 	r1 := relayPath[0]
 	rps, ok := e.peers[r1]
 	if !ok || rps == nil || rps.directSession == nil || rps.directSession.sess == nil ||
-		rps.directSession.sess.IsExpired() || now.Sub(rps.lastDirectPong) >= 18*time.Second || rps.directFailStreak >= 4 {
+		rps.directSession.sess.IsExpired() || now.Sub(rps.lastDirectPong) >= e.peerDirectPongTimeoutLocked(rps) || rps.directFailStreak >= 4 {
 		return false
 	}
 	if len(relayPath) == 1 {

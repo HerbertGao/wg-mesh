@@ -54,8 +54,9 @@ type Config struct {
 	BootstrapPeers []string          // optional seed control endpoints (host:port)
 	DryRunWG       bool              // if true, write wireguard.conf without running ip/wg commands
 	DisableDirect  bool              // testing/NAT simulation: force relay-only mode for peers where relay exists
-	AllowRelay     bool              // default true: allow forwarding packets for other authenticated peers
-	LinkProbeIntv         time.Duration // default 4s: control PING & link switch evaluation interval
+	AllowRelay            bool          // default true: allow forwarding packets for other authenticated peers
+	PowerSave             bool          // low-power battery-saver leaf mode: no relay, minimal handshakes, relaxed probes, no DHT/tracker/multipath standby
+	LinkProbeIntv         time.Duration // default 4s (30s in PowerSave): control PING & link switch evaluation interval
 	PQRekeyIntv           time.Duration // default 10m: periodic 1-RTT PQ rekey interval
 	ExcludeLANSubnets     []string      // optional private CIDRs (e.g. other overlay subnets) excluded from LAN-first peering
 	ExtraLANIPs           []string      // optional extra physical LAN IPv4s to advertise (e.g. host Wi-Fi IP for WSL2/containers)
@@ -101,6 +102,18 @@ const (
 	relayCircuitRefreshIntv = 30 * time.Second
 	relayCircuitMissLimit   = 32
 	relayCircuitMissWindow  = 10 * time.Second
+
+	// Power-save leaf mode tuning constants
+	powerSaveDefaultProbeIntv       = 30 * time.Second
+	powerSavePeerProbeIntv          = 30 * time.Second
+	powerSaveGossipIntv             = 120 * time.Second
+	powerSaveCleanupIntv            = 120 * time.Second
+	powerSaveNetWatchIntv           = 15 * time.Second
+	powerSavePQRekeyIntv            = 11 * time.Minute
+	powerSaveIdleDirectRecoveryIntv = 5 * time.Minute
+	powerSaveWGKeepaliveSec         = 45
+	powerSaveWGActiveWindow         = 5 * time.Minute
+	offlinePeerKeepaliveGrace       = 10 * time.Minute
 )
 
 func (c *Config) applyDefaults() {
@@ -142,6 +155,21 @@ func (c *Config) applyDefaults() {
 	}
 	if c.DiscoveryWait <= 0 {
 		c.DiscoveryWait = 5 * time.Second
+	}
+	if c.PowerSave {
+		c.AllowRelay = false
+		c.EnableDHT = false
+		c.EnableTracker = false
+		c.EnableLANDiscovery = false
+		if c.LinkProbeIntv <= 0 {
+			c.LinkProbeIntv = powerSaveDefaultProbeIntv
+		}
+		if c.PQRekeyIntv <= 0 {
+			c.PQRekeyIntv = powerSavePQRekeyIntv
+		}
+		if c.TLSDataLanes <= 0 || c.TLSDataLanes > 1 {
+			c.TLSDataLanes = 1
+		}
 	}
 	if c.LinkProbeIntv <= 0 {
 		c.LinkProbeIntv = 4 * time.Second
@@ -250,6 +278,9 @@ type peerState struct {
 	rawWGCap            bool
 	multiHopCap         bool
 	nativeWGUnavailable bool // true when peer advertises its kernel WG UDP port cannot receive external packets (e.g. WSL2 mirrored)
+	peerPowerSave       bool // true when peer advertises --power-save leaf mode
+	lastWGDataAt        time.Time
+	wgKeepaliveActive   bool
 	wgPort              uint16
 	remoteCtrlPort     uint16 // peer's self-reported local control UDP port (to detect port-translating NAT)
 	peerBehindNAT      bool
@@ -1229,6 +1260,25 @@ func (e *Engine) isMeshHealthy() bool {
 	return registeredCount > 0
 }
 
+func (e *Engine) baseDirectPongTimeout() time.Duration {
+	w := 3*e.cfg.LinkProbeIntv + 8*time.Second
+	if w < 20*time.Second {
+		w = 20 * time.Second
+	}
+	return w
+}
+
+func (e *Engine) peerDirectPongTimeoutLocked(ps *peerState) time.Duration {
+	w := e.baseDirectPongTimeout()
+	if ps != nil && ps.peerPowerSave {
+		pw := 3*powerSavePeerProbeIntv + 8*time.Second
+		if pw > w {
+			w = pw
+		}
+	}
+	return w
+}
+
 func (e *Engine) isRelayedSessionHealthyLocked(ps *peerState, now time.Time) bool {
 	if ps == nil || ps.relayedSession == nil || ps.relayedSession.sess == nil ||
 		ps.relayedSession.sess.IsExpired() || ps.relayedSession.viaRelay.IsZero() {
@@ -1237,7 +1287,7 @@ func (e *Engine) isRelayedSessionHealthyLocked(ps *peerState, now time.Time) boo
 	rp := ps.relayedSession.viaRelay
 	rps, ok := e.peers[rp]
 	if !ok || rps.directSession == nil || rps.directSession.sess == nil ||
-		rps.directSession.sess.IsExpired() || now.Sub(rps.lastDirectPong) >= 20*time.Second || rps.directFailStreak >= 4 {
+		rps.directSession.sess.IsExpired() || now.Sub(rps.lastDirectPong) >= e.peerDirectPongTimeoutLocked(rps) || rps.directFailStreak >= 4 {
 		return false
 	}
 	if rc, okRC := ps.relayCandidates[rp]; okRC && now.Sub(rc.lastSeen) <= 90*time.Second {
@@ -1246,7 +1296,11 @@ func (e *Engine) isRelayedSessionHealthyLocked(ps *peerState, now time.Time) boo
 	if len(ps.activeRelayPath) >= 2 && ps.activeRelayPath[0] == rp && e.isRelayPathHealthyLocked(ps.pubKey, ps.activeRelayPath, now) {
 		return true
 	}
-	return now.Sub(ps.relayedSession.lastUsed) < 60*time.Second
+	relayedIdleWin := 60 * time.Second
+	if pw := e.peerDirectPongTimeoutLocked(ps); pw > relayedIdleWin {
+		relayedIdleWin = pw
+	}
+	return now.Sub(ps.relayedSession.lastUsed) < relayedIdleWin
 }
 
 func (e *Engine) onCandidateDiscovered(ap netip.AddrPort, source string) {
@@ -3289,6 +3343,7 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 		}
 		ps.ip = msg.IP
 		ps.hostname = msg.Hostname
+		ps.peerPowerSave = msg.PowerSave
 		if msg.RawWGCap {
 			ps.rawWGCap = true
 		}
@@ -4338,6 +4393,7 @@ func (e *Engine) buildRegisterMsg(src *net.UDPAddr) *ControlMsg {
 		RawWGCap:            true,
 		MultiHopCap:         true,
 		NativeWGUnavailable: e.localNativeWGBlocked,
+		PowerSave:           e.cfg.PowerSave,
 	}
 }
 
@@ -4801,10 +4857,18 @@ func (e *Engine) selectBestRelay(targetPub crypto.Key) (crypto.Key, int64) {
 }
 
 func (e *Engine) maintenanceLoop(ctx context.Context) {
+	gossipIntv := 10 * time.Second
+	cleanupIntv := 30 * time.Second
+	netWatchIntv := networkMonitorInterval
+	if e.cfg.PowerSave {
+		gossipIntv = powerSaveGossipIntv
+		cleanupIntv = powerSaveCleanupIntv
+		netWatchIntv = powerSaveNetWatchIntv
+	}
 	probeTicker := time.NewTicker(e.cfg.LinkProbeIntv)
-	gossipTicker := time.NewTicker(10 * time.Second)
-	cleanupTicker := time.NewTicker(30 * time.Second)
-	netWatchTicker := time.NewTicker(networkMonitorInterval)
+	gossipTicker := time.NewTicker(gossipIntv)
+	cleanupTicker := time.NewTicker(cleanupIntv)
+	netWatchTicker := time.NewTicker(netWatchIntv)
 	defer probeTicker.Stop()
 	defer gossipTicker.Stop()
 	defer cleanupTicker.Stop()
@@ -4872,6 +4936,9 @@ func (e *Engine) samplePeerBandwidthLocked(ps *peerState, pk crypto.Key, wgStats
 
 			ps.wgRxBw.observeDelta(wgDeltaRx, dt, now)
 			ps.wgTxBw.observeDelta(wgDeltaTx, dt, now)
+			if wgDeltaRx+wgDeltaTx > 512 {
+				ps.lastWGDataAt = now
+			}
 
 			// Direct link bandwidth includes relayed bytes carried over this direct neighbor edge,
 			// plus this peer's own WG traffic when routed directly (avoiding double-counting).
@@ -5028,13 +5095,27 @@ func (e *Engine) probeAndEvaluateLinks() {
 			if ps.directSession == dp.session {
 				e.syncPrimaryMirrorLocked(ps, dp)
 			}
+			// Two-way power-save cooperation: if remote peer is in --power-save mode and local probe
+			// interval is faster than powerSavePeerProbeIntv (e.g. 4s server -> 30s mobile leaf),
+			// throttle control pings toward that mobile peer so its radio can sleep!
+			if !e.cfg.PowerSave && ps.peerPowerSave && !dp.lastProbeSentAt.IsZero() && now.Sub(dp.lastProbeSentAt) < powerSavePeerProbeIntv {
+				continue
+			}
+			dp.lastProbeSentAt = now
 			pid := e.pingSeq.Add(1)
 			// Keep probing warming/unproven paths with large random packets so idle standby paths
 			// also accumulate verified continuous data + prove MTU health cleanly!
-			warmingUnproven := !dp.unstable && !dp.isProven(now, e.pathMinProvenBytes, e.pathMinProvenPkts, e.pathMinSurvivalAge)
-			needLarge := !dp.largeOK || dp.largeFailStreak > 0 || dp.lastLargePongAt.IsZero() ||
-				now.Sub(dp.lastLargePongAt) >= largeProbePeriodicInterval ||
-				(warmingUnproven && now.Sub(dp.lastLargePongAt) >= 4*time.Second)
+			// In PowerSave mode (either side), skip periodic 1200B large probes on healthy paths
+			// (only run 1 initial check on a brand-new direct path or when largeFailStreak > 0).
+			var needLarge bool
+			if e.cfg.PowerSave || ps.peerPowerSave {
+				needLarge = (!dp.largeOK && dp.lastLargePongAt.IsZero()) || dp.largeFailStreak > 0
+			} else {
+				warmingUnproven := !dp.unstable && !dp.isProven(now, e.pathMinProvenBytes, e.pathMinProvenPkts, e.pathMinSurvivalAge)
+				needLarge = !dp.largeOK || dp.largeFailStreak > 0 || dp.lastLargePongAt.IsZero() ||
+					now.Sub(dp.lastLargePongAt) >= largeProbePeriodicInterval ||
+					(warmingUnproven && now.Sub(dp.lastLargePongAt) >= 4*time.Second)
+			}
 			var pingFrame []byte
 			if needLarge {
 				if dp.pendingLarge == nil {
@@ -5095,7 +5176,8 @@ func (e *Engine) probeAndEvaluateLinks() {
 				tlsChanAlive = m.HasActiveChannel(ps.directSession.tlsChannelID)
 			}
 		}
-		directCtrlHealthy := ps.directSession != nil && tlsChanAlive && now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4 && !directLargeDegraded
+		pongTimeout := e.peerDirectPongTimeoutLocked(ps)
+		directCtrlHealthy := ps.directSession != nil && tlsChanAlive && now.Sub(ps.lastDirectPong) < pongTimeout && ps.directFailStreak < 4 && !directLargeDegraded
 		relayedCtrlHealthy := e.isRelayedSessionHealthyLocked(ps, now)
 
 		// 2. If peer has NO healthy direct or relayed control session, establish a fresh relayed PQ-1RTT
@@ -5109,7 +5191,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 			targetPK := pk
 			relayPK := bestRelay
 			if ps.linkMode == "relay" && !ps.activeRelay.IsZero() {
-				if rps, okR := e.peers[ps.activeRelay]; okR && rps.directSession != nil && now.Sub(rps.lastDirectPong) < 20*time.Second {
+				if rps, okR := e.peers[ps.activeRelay]; okR && rps.directSession != nil && now.Sub(rps.lastDirectPong) < e.peerDirectPongTimeoutLocked(rps) {
 					relayPK = ps.activeRelay
 				}
 			}
@@ -5143,7 +5225,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 					e.mu.Unlock()
 					continue
 				}
-				directCtrlHealthy = ps.directSession != nil && now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4
+				directCtrlHealthy = ps.directSession != nil && now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak < 4
 				relayedCtrlHealthy = e.isRelayedSessionHealthyLocked(ps, now)
 			}
 		}
@@ -5153,22 +5235,38 @@ func (e *Engine) probeAndEvaluateLinks() {
 		// handshook for >3m30s (e.g. recovering from any asymmetric PSK mismatch).
 		// Also rekey healthy standby directPaths in-place BEFORE their 15m DefaultSessionMaxLifetime so
 		// standby UDP/TLS paths never expire and trigger needless channel churn!
+		// CRITICAL: Only measure session age against the CURRENTLY ACTIVE healthy control session
+		// (ps.directSession when directCtrlHealthy, else ps.relayedSession when relayedCtrlHealthy).
+		// Checking an old/dead ps.directSession while running in relay mode caused a 16-second infinite
+		// relayed Classic McEliece PQ-1RTT handshake storm across all relayed peers!
 		rekeyIntv := e.cfg.PQRekeyIntv
 		if rekeyIntv >= 30*time.Second {
 			rekeyIntv += time.Duration(pk[0]%60) * time.Second
 		}
-		primarySessAged := ps.directSession != nil && ps.directSession.sess != nil &&
-			!ps.directSession.sess.CreatedAt.IsZero() && now.Sub(ps.directSession.sess.CreatedAt) >= rekeyIntv
-		primaryNearHardExpiry := ps.directSession != nil && ps.directSession.sess != nil &&
-			!ps.directSession.sess.CreatedAt.IsZero() && now.Sub(ps.directSession.sess.CreatedAt) >= crypto.DefaultSessionMaxLifetime-3*time.Minute
-		periodicRekeyDue := rekeyIntv > 0 && ((!ps.lastPQRekey.IsZero() && now.Sub(ps.lastPQRekey) >= rekeyIntv) || primarySessAged)
+		var activeCtrlSess *activeSession
+		if directCtrlHealthy && ps.directSession != nil {
+			activeCtrlSess = ps.directSession
+		} else if relayedCtrlHealthy && ps.relayedSession != nil {
+			activeCtrlSess = ps.relayedSession
+		}
+		primarySessAged := activeCtrlSess != nil && activeCtrlSess.sess != nil &&
+			!activeCtrlSess.sess.CreatedAt.IsZero() && now.Sub(activeCtrlSess.sess.CreatedAt) >= rekeyIntv
+		primaryNearHardExpiry := activeCtrlSess != nil && activeCtrlSess.sess != nil &&
+			!activeCtrlSess.sess.CreatedAt.IsZero() && now.Sub(activeCtrlSess.sess.CreatedAt) >= crypto.DefaultSessionMaxLifetime-3*time.Minute
+		periodicRekeyDue := rekeyIntv > 0 && (directCtrlHealthy || relayedCtrlHealthy) &&
+			((!ps.lastPQRekey.IsZero() && now.Sub(ps.lastPQRekey) >= rekeyIntv) || primarySessAged)
 		wsPre, hasWGStatsPre := wgStats[pk.Base64()]
 		if hasWGStatsPre && !wsPre.LatestHandshake.IsZero() && now.Sub(wsPre.LatestHandshake) <= 3*time.Minute+30*time.Second {
 			ps.staleWGResyncStreak = 0
 		}
 		// Give kernel WireGuard at least 60s after a fresh PQ handshake/PSK install before diagnosing a stale
 		// handshake (and avoid colliding with the 60s native-WG -> direct-nat fallback window).
-		wgHandshakeStale := !e.cfg.DryRunWG && ps.ip != "" && hasWGStatsPre && (directCtrlHealthy || relayedCtrlHealthy) &&
+		// In PowerSave mode, idle tunnels intentionally disable PersistentKeepalive (so latest WG handshake
+		// naturally ages past 3m30s when no traffic flows); only diagnose stale WG handshakes if active WG
+		// traffic occurred recently (within powerSaveWGActiveWindow).
+		wgIdlePowerSave := (e.cfg.PowerSave || ps.peerPowerSave) &&
+			(ps.lastWGDataAt.IsZero() || now.Sub(ps.lastWGDataAt) > powerSaveWGActiveWindow)
+		wgHandshakeStale := !e.cfg.DryRunWG && !wgIdlePowerSave && ps.ip != "" && hasWGStatsPre && (directCtrlHealthy || relayedCtrlHealthy) &&
 			!ps.lastPQRekey.IsZero() && now.Sub(ps.lastPQRekey) >= 60*time.Second &&
 			(wsPre.LatestHandshake.IsZero() || now.Sub(wsPre.LatestHandshake) > 3*time.Minute+30*time.Second)
 		rekeyCooldown := 15 * time.Second
@@ -5232,7 +5330,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 							e.mu.Unlock()
 							continue
 						}
-						directCtrlHealthy = ps.directSession != nil && now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4
+						directCtrlHealthy = ps.directSession != nil && now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak < 4
 					}
 				}
 			}
@@ -5241,7 +5339,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 		// 2c. In-place PQ rekey for healthy standby directPaths so they refresh before DefaultSessionMaxLifetime
 		// without tearing down live TLS/UDP standby paths. Strictly serialize per peer (>=30s spacing from any
 		// primary/standby rekey and at most one standby rekey at a time) so WGPairPSK updates never race.
-		if rekeyIntv > 0 && len(ps.directPaths) > 1 &&
+		if !e.cfg.PowerSave && !ps.peerPowerSave && rekeyIntv > 0 && len(ps.directPaths) > 1 &&
 			(ps.lastPQRekeyAttempt.IsZero() || now.Sub(ps.lastPQRekeyAttempt) >= 30*time.Second) &&
 			(ps.lastPQRekey.IsZero() || now.Sub(ps.lastPQRekey) >= 30*time.Second) &&
 			!e.hasPendingPQForPeerLocked(pk, now) {
@@ -5289,7 +5387,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 						e.mu.Unlock()
 						continue
 					}
-					directCtrlHealthy = ps.directSession != nil && now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4
+					directCtrlHealthy = ps.directSession != nil && now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak < 4
 				}
 			}
 		}
@@ -5310,11 +5408,13 @@ func (e *Engine) probeAndEvaluateLinks() {
 		tlsCooldownReady := !now.Before(ps.directTLSFailedUntil)
 		peerRecentlyActive := e.isPeerRecentlyActiveLocked(ps, directCtrlHealthy, now)
 		peerLongOffline := !peerRecentlyActive && ((ps.lastSeen.IsZero() && now.Sub(e.startedAt) > 30*time.Minute) || (!ps.lastSeen.IsZero() && now.Sub(ps.lastSeen) > 30*time.Minute))
+		powerSaveIdleRelayed := (e.cfg.PowerSave || ps.peerPowerSave) && relayedCtrlHealthy &&
+			(ps.lastWGDataAt.IsZero() || now.Sub(ps.lastWGDataAt) > powerSaveWGActiveWindow)
 		recoveryIntv := flatDirectRecoveryInterval
 		if peerLongOffline {
 			recoveryIntv = 10 * time.Minute
-		} else if !peerRecentlyActive {
-			recoveryIntv = 5 * time.Minute
+		} else if !peerRecentlyActive || powerSaveIdleRelayed {
+			recoveryIntv = powerSaveIdleDirectRecoveryIntv
 		}
 		if !e.cfg.DisableDirect && (ps.linkMode == "relay" || !directCtrlHealthy) && udpCooldownReady &&
 			(ps.controlEndpoint != "" || ps.wanEndpoint != "") &&
@@ -5327,7 +5427,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 			wanEP := ps.wanEndpoint
 			obsEP := e.observedEndpoint
 			relayToUse := bestRelay
-			allowHolePunch := peerRecentlyActive || relayedCtrlHealthy
+			allowHolePunch := !powerSaveIdleRelayed && (peerRecentlyActive || relayedCtrlHealthy)
 			targetPKStr := pk.Base64()
 			e.mu.Unlock()
 			// Ask relay to coordinate 1-hop NAT hole punch (only for active peers; HolePunchRelayReq=true prevents loops!)
@@ -5358,7 +5458,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 				continue
 			}
 			directLargeDegraded = ps.directLargeFailStreak >= largeProbeFailThreshold
-			directCtrlHealthy = ps.directSession != nil && now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4 && !directLargeDegraded
+			directCtrlHealthy = ps.directSession != nil && now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak < 4 && !directLargeDegraded
 		}
 
 		// 3c. Equal-footing REALITY-PSK TLS attempt / failover:
@@ -5372,8 +5472,8 @@ func (e *Engine) probeAndEvaluateLinks() {
 		tlsFallbackIntv := flatDirectRecoveryInterval
 		if peerLongOffline {
 			tlsFallbackIntv = 10 * time.Minute
-		} else if !peerRecentlyActive3c {
-			tlsFallbackIntv = 5 * time.Minute
+		} else if !peerRecentlyActive3c || powerSaveIdleRelayed {
+			tlsFallbackIntv = powerSaveIdleDirectRecoveryIntv
 		}
 		needTLSFallback := len(ps.tlsEndpoints) > 0 && !directIsLANNow && (
 			(!directCtrlHealthy && tlsCooldownReady && (ps.directFailStreak >= 3 || directLargeDegraded || ps.directSession == nil)) ||
@@ -5398,13 +5498,13 @@ func (e *Engine) probeAndEvaluateLinks() {
 				continue
 			}
 			directLargeDegraded = ps.directLargeFailStreak >= largeProbeFailThreshold
-			directCtrlHealthy = ps.directSession != nil && now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4 && !directLargeDegraded
+			directCtrlHealthy = ps.directSession != nil && now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak < 4 && !directLargeDegraded
 		}
 
 		// 3d. Proactive multi-path redundancy maintenance for active WAN peers:
 		// Maintain parallel UDP + TLS pairs (up to 2 UDP + 2 TLS per peer) whenever peer is recently active
 		// and supports TLS or the active primary path is unstable, so a fresh replacement path warms up
-		// BEFORE old unstable paths retire. Skip long-offline peers (>5m) and honor transport cooldowns.
+		// BEFORE old unstable paths retire. Skip long-offline peers (>5m), PowerSave peers, and honor transport cooldowns.
 		primaryKey3d := directPathKeyForSession(ps.directSession)
 		primaryDP3d := ps.directPaths[primaryKey3d]
 		primaryUnstable3d := primaryDP3d != nil && primaryDP3d.unstable
@@ -5412,7 +5512,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 		if directCtrlHealthy && !primaryUnstable3d {
 			redundantDialIntv = 60 * time.Second
 		}
-		if !e.cfg.DisableDirect && ps.ip != "" && !directIsLANNow && peerRecentlyActive3c &&
+		if !e.cfg.PowerSave && !ps.peerPowerSave && !e.cfg.DisableDirect && ps.ip != "" && !directIsLANNow && peerRecentlyActive3c &&
 			(ps.lastRedundantDial.IsZero() || now.Sub(ps.lastRedundantDial) >= redundantDialIntv) {
 			udpCnt, tlsCnt := e.countDirectPathsByTransportLocked(ps)
 			primaryTLSUnstable := primaryDP3d != nil && primaryDP3d.transport == "tls" && primaryDP3d.unstable
@@ -5453,7 +5553,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 					continue
 				}
 				directLargeDegraded = ps.directLargeFailStreak >= largeProbeFailThreshold
-				directCtrlHealthy = ps.directSession != nil && now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4 && !directLargeDegraded
+				directCtrlHealthy = ps.directSession != nil && now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak < 4 && !directLargeDegraded
 			}
 		}
 
@@ -5461,6 +5561,13 @@ func (e *Engine) probeAndEvaluateLinks() {
 		if ps.ip == "" {
 			e.mu.Unlock()
 			continue
+		}
+		if e.cfg.PowerSave || ps.peerPowerSave {
+			wantKA := !ps.lastWGDataAt.IsZero() && now.Sub(ps.lastWGDataAt) <= powerSaveWGActiveWindow
+			if wantKA != ps.wgKeepaliveActive {
+				ps.wgKeepaliveActive = wantKA
+				needSync = true
+			}
 		}
 
 		// 4. Evaluate Automatic Link Switching (1-layer kernel direct <-> 1-layer raw direct-nat <-> direct-tls <-> 1-layer raw relay)
@@ -6317,6 +6424,8 @@ func (e *Engine) probeAndEvaluateLinks() {
 	}
 
 	// Proactively open/refresh secret 32-bit relay circuits (1-hop & multi-hop) for all peers in relay mode.
+	// In PowerSave mode, only proactively refresh circuits for peers with recent WG traffic (idle relayed
+	// peers still open circuits immediately on demand when traffic arrives).
 	type circuitRefreshJob struct {
 		destPub crypto.Key
 		path    []crypto.Key
@@ -6326,6 +6435,9 @@ func (e *Engine) probeAndEvaluateLinks() {
 	e.mu.Lock()
 	for pk, ps := range e.peers {
 		if ps.linkMode == "relay" && !ps.activeRelay.IsZero() && ps.rawWGCap {
+			if e.cfg.PowerSave && (ps.lastWGDataAt.IsZero() || nowRefresh.Sub(ps.lastWGDataAt) > powerSaveWGActiveWindow) {
+				continue
+			}
 			path := cloneKeySlice(ps.activeRelayPath)
 			if len(path) == 0 {
 				path = []crypto.Key{ps.activeRelay}
@@ -6337,6 +6449,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 			}
 		}
 	}
+	skipNATCheck := e.cfg.PowerSave && e.healthyDirectPeerCountLocked(nowRefresh) >= 1
 	e.mu.Unlock()
 	for _, job := range circuitsToRefresh {
 		e.requestRelayCircuitPath(job.path, job.destPub)
@@ -6344,35 +6457,55 @@ func (e *Engine) probeAndEvaluateLinks() {
 
 	// Detect NAT [ASSURED] conntrack blackholes (e.g. egress IP drift keeping old 51821/51831 SNAT alive)
 	// and self-heal via simultaneous A/B ephemeral-port canary verification + atomic UDP socket rebind.
-	e.maybeTriggerNATBlackholeCheck()
+	if !skipNATCheck {
+		e.maybeTriggerNATBlackholeCheck()
+	}
 }
 
 func (e *Engine) gossipAndReconnect() {
+	e.mu.Lock()
+	now := time.Now()
+	healthyDirectCnt := e.healthyDirectPeerCountLocked(now)
+	e.mu.Unlock()
+
 	// 1. Re-dial bootstrap peers and known candidate endpoints if we have no active session
-	for _, bp := range e.cfg.BootstrapPeers {
-		if tlsAddr, tlsSNI, isTLS := tlstransport.ParseTLSBootstrap(bp); isTLS {
-			addrCopy, sniCopy := tlsAddr, tlsSNI
+	// In PowerSave mode, skip bootstrap re-dials whenever >=1 healthy direct anchor/relay is already up.
+	if !e.cfg.PowerSave || healthyDirectCnt == 0 {
+		for _, bp := range e.cfg.BootstrapPeers {
+			if tlsAddr, tlsSNI, isTLS := tlstransport.ParseTLSBootstrap(bp); isTLS {
+				addrCopy, sniCopy := tlsAddr, tlsSNI
+				e.submitHandshakeTask(func() {
+					e.dialTLSEndpoint(addrCopy, sniCopy, "bootstrap")
+				})
+				continue
+			}
+			ep := bp
 			e.submitHandshakeTask(func() {
-				e.dialTLSEndpoint(addrCopy, sniCopy, "bootstrap")
+				e.dialCandidateAddress(ep, "bootstrap")
 			})
-			continue
 		}
-		ep := bp
-		e.submitHandshakeTask(func() {
-			e.dialCandidateAddress(ep, "bootstrap")
-		})
 	}
 
 	e.mu.Lock()
-	now := time.Now()
+	now = time.Now()
 	pubs := make([]crypto.Key, 0, len(e.peers))
+	anchorPubs := make([]crypto.Key, 0, 2)
 	staleControlEPs := make([]string, 0)
 	for pk, ps := range e.peers {
 		pubs = append(pubs, pk)
-		directDead := ps.directSession == nil || now.Sub(ps.lastDirectPong) >= 20*time.Second || ps.directFailStreak >= 4
+		directDead := ps.directSession == nil || now.Sub(ps.lastDirectPong) >= e.peerDirectPongTimeoutLocked(ps) || ps.directFailStreak >= 4
+		if !directDead && len(anchorPubs) < 2 {
+			anchorPubs = append(anchorPubs, pk)
+		}
+		// Skip redialing long-offline peers (>10m unseen) from gossipAndReconnect;
+		// probeAndEvaluateLinks handles slow 10m probing for offline peers.
+		recentlySeen := !ps.lastSeen.IsZero() && now.Sub(ps.lastSeen) < offlinePeerKeepaliveGrace
+		if e.cfg.PowerSave {
+			recentlySeen = !ps.lastSeen.IsZero() && now.Sub(ps.lastSeen) < powerSaveWGActiveWindow
+		}
 		// Only redial from gossipAndReconnect when the peer has NEITHER direct NOR relayed control health;
-		// peers with healthy relayed sessions are already probed by probeAndEvaluateLinks with exponential backoff.
-		if directDead && !e.isRelayedSessionHealthyLocked(ps, now) && !e.cfg.DisableDirect {
+		// peers with healthy relayed sessions are already probed by probeAndEvaluateLinks.
+		if directDead && recentlySeen && !e.isRelayedSessionHealthyLocked(ps, now) && !e.cfg.DisableDirect {
 			if ps.controlEndpoint != "" {
 				staleControlEPs = append(staleControlEPs, ps.controlEndpoint)
 			}
@@ -6390,8 +6523,21 @@ func (e *Engine) gossipAndReconnect() {
 		})
 	}
 
-	// 2. Send MTU-safe batched PEER_EXCHANGE (Gossip) and ensure REGISTER is synced to every connected peer!
+	// 2. Send MTU-safe batched PEER_EXCHANGE (Gossip) and ensure REGISTER is synced to connected peers.
+	// In PowerSave leaf mode, only sync REGISTER + lightweight PeerExchange to up to 2 healthy direct anchors!
 	regMsg := e.buildRegisterMsg(nil)
+	if e.cfg.PowerSave {
+		targets := anchorPubs
+		if len(targets) == 0 {
+			targets = pubs
+		}
+		for _, pk := range targets {
+			if e.LocalIP().IsValid() {
+				e.sendControlToPeer(pk, regMsg)
+			}
+		}
+		return
+	}
 	pxBatches := e.buildPeerExchangeBatches(nil)
 	for _, pk := range pubs {
 		for _, pxMsg := range pxBatches {
@@ -6498,10 +6644,22 @@ func (e *Engine) cleanupExpired() {
 			delete(e.relayInvalidMisses, srcKey)
 		}
 	}
-	// Prune stale addrToPub and tlsChanToPub entries that no longer match any active peer's current directSession.
+	// Prune expired direct/relayed sessions and stale addrToPub/tlsChanToPub entries so dead sessions
+	// never linger or trigger spurious rekeys.
 	liveAddrs := make(map[string]crypto.Key, len(e.peers))
 	liveTLSChans := make(map[string]crypto.Key, len(e.peers))
 	for pk, ps := range e.peers {
+		if ps.directSession != nil && ps.directSession.sess != nil && ps.directSession.sess.IsExpired() {
+			ps.directSession = nil
+		}
+		if ps.relayedSession != nil && ps.relayedSession.sess != nil && ps.relayedSession.sess.IsExpired() {
+			ps.relayedSession = nil
+		}
+		for dpKey, dp := range ps.directPaths {
+			if dp == nil || dp.session == nil || dp.session.sess == nil || dp.session.sess.IsExpired() {
+				delete(ps.directPaths, dpKey)
+			}
+		}
 		if ps.directSession != nil && !ps.directSession.sess.IsExpired() {
 			if ps.directSession.tlsChannelID != "" {
 				liveTLSChans[ps.directSession.tlsChannelID] = pk
@@ -6844,6 +7002,47 @@ func (e *Engine) syncWireGuardNow() {
 				ep = directEP
 			}
 		}
+		kaSec := 25
+		disableKA := false
+		nowSync := time.Now()
+		if ps == nil {
+			// Registry-only peer never seen live -> disable kernel WG keepalive so it doesn't spam 5s handshakes.
+			if nowSync.Sub(e.startedAt) > 2*time.Minute {
+				disableKA = true
+				kaSec = 0
+			}
+		} else {
+			hasLiveSess := (ps.directSession != nil && ps.directSession.sess != nil && !ps.directSession.sess.IsExpired()) ||
+				(ps.relayedSession != nil && ps.relayedSession.sess != nil && !ps.relayedSession.sess.IsExpired())
+			longOffline := !hasLiveSess &&
+				((ps.lastSeen.IsZero() && nowSync.Sub(e.startedAt) > 2*time.Minute) ||
+					(!ps.lastSeen.IsZero() && nowSync.Sub(ps.lastSeen) > offlinePeerKeepaliveGrace))
+			if longOffline {
+				disableKA = true
+				kaSec = 0
+			} else if e.cfg.PowerSave || ps.peerPowerSave {
+				wgActive := !ps.lastWGDataAt.IsZero() && nowSync.Sub(ps.lastWGDataAt) <= powerSaveWGActiveWindow
+				if mode != "direct" {
+					// Relay / direct-nat / direct-tls ride on top of wg-mesh's already-kept-alive UDP/TLS control
+					// channel, so kernel WG needs ZERO idle keepalive when no user traffic is flowing!
+					if wgActive {
+						kaSec = powerSaveWGKeepaliveSec
+					} else {
+						disableKA = true
+						kaSec = 0
+					}
+				} else {
+					// Native direct kernel WG: keepalive only while actively transferring; idle tunnels re-handshake
+					// in 1 RTT on demand whenever the first IP packet arrives.
+					if wgActive {
+						kaSec = powerSaveWGKeepaliveSec
+					} else {
+						disableKA = true
+						kaSec = 0
+					}
+				}
+			}
+		}
 		e.mu.Unlock()
 
 		if needProxy {
@@ -6865,7 +7064,8 @@ func (e *Engine) syncWireGuardNow() {
 			DirectEndpoint:      directEP,
 			LinkMode:            mode,
 			Hostname:            b.Hostname,
-			PersistentKeepalive: 25,
+			PersistentKeepalive: kaSec,
+			DisableKeepalive:    disableKA,
 		})
 	}
 
@@ -6938,7 +7138,8 @@ func (e *Engine) Status() StatusSnapshot {
 			if d := e.computeDirectWGEndpointLocked(ps); d != "" {
 				st.DirectEndpoint = d
 			}
-			st.DirectReachable = ps.directSession != nil && time.Since(ps.lastDirectPong) < 25*time.Second
+			st.DirectReachable = ps.directSession != nil && time.Since(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps)+5*time.Second
+			st.PowerSave = ps.peerPowerSave
 			st.DirectRTTMs = ps.directRTTMs
 			directLoss, directFastLoss, directSlowLoss := e.peerDirectLossAllLocked(ps)
 			st.DirectLossPct = lossFloatToPct1(directLoss)
@@ -7102,6 +7303,7 @@ func (e *Engine) Status() StatusSnapshot {
 		UDPRebinds:         e.udpRebinds.Load(),
 		WGPortRotations:    e.wgPortRotations.Load(),
 		WSL2Mirrored:         e.wsl2Mirrored,
+		PowerSave:            e.cfg.PowerSave,
 		ProxyLoopbackIP:      e.relays.LoopbackIP(),
 		MetricsFastWindowSec: int(bwFastTauSec),
 		MetricsSlowWindowSec: int(bwSlowTauSec),

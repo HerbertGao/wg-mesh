@@ -65,6 +65,7 @@ type ControlMsg struct {
 	RawWGCap            bool     `json:"raw_wg_cap,omitempty"`            // supports authenticated 1-layer zero-double-crypto raw WG mux/relay (0x0A/0x0B/0x0C)
 	MultiHopCap         bool     `json:"multi_hop_cap,omitempty"`         // supports LSA gossip + FrameMultiHopCtrl + constant-+5B multi-hop circuit stitching
 	NativeWGUnavailable bool     `json:"native_wg_unavailable,omitempty"` // true when sender's kernel WG socket cannot receive external UDP (e.g. WSL2 mirrored)
+	PowerSave           bool     `json:"power_save,omitempty"`            // true when sender is in battery/low-power leaf mode (no relay, relaxed probes)
 	TLSEndpoints        []string `json:"tls_endpoints,omitempty"`         // public ip:port REALITY-PSK TLS endpoints advertised by this node
 	TLSSNI              string   `json:"tls_sni,omitempty"`               // REALITY target SNI advertised by this node
 

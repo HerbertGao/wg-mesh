@@ -172,6 +172,7 @@ func cmdRun(args []string) {
 	dryRunWG := fs.Bool("no-wg", false, "Write wireguard.conf without configuring kernel WireGuard interface")
 	disableDirect := fs.Bool("disable-direct", false, "Force relay mode (testing/NAT simulation)")
 	allowRelay := fs.Bool("allow-relay", true, "Allow acting as an encrypted relay for other authenticated peers")
+	powerSave := fs.Bool("power-save", false, "Low-power battery-saver leaf mode for mobile/tablet devices (no relay, minimal handshakes, relaxed probes, no DHT/tracker/multipath standby)")
 	probeIntv := fs.Duration("probe-interval", 4*time.Second, "Link health probe & auto-switch interval")
 	pqRekeyIntv := fs.Duration("pq-rekey-interval", 10*time.Minute, "Periodic 1-RTT post-quantum rekey interval")
 	peerPQKeys := fs.String("peer-pq-key", "", "Optional comma-separated 32-byte PQKeyID pins (<ip>=<base64_or_hex>)")
@@ -188,6 +189,11 @@ func cmdRun(args []string) {
 	preferTLSWAN := fs.Bool("prefer-tls-wan", false, "Prefer REALITY-PSK TLS over UDP on WAN edges (LAN edges remain 0-overhead native UDP)")
 	tlsDataLanes := fs.Int("tls-data-lanes", tlstransport.DefaultDataLanes, "Number of parallel data-plane TCP lanes per TLS peer (1..4)")
 	_ = fs.Parse(args)
+
+	explicitFlags := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		explicitFlags[f.Name] = true
+	})
 
 	if err := wg.ValidateInterfaceName(*iface); err != nil {
 		log.Fatalf("invalid --iface: %v", err)
@@ -219,6 +225,17 @@ func cmdRun(args []string) {
 		pinnedPQ[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
 	}
 
+	effProbeIntv := *probeIntv
+	effPQRekeyIntv := *pqRekeyIntv
+	if *powerSave {
+		if !explicitFlags["probe-interval"] {
+			effProbeIntv = 0 // let mesh.Config.applyDefaults pick power-save default (30s)
+		}
+		if !explicitFlags["pq-rekey-interval"] {
+			effPQRekeyIntv = 0 // let mesh.Config.applyDefaults pick power-save default (11m)
+		}
+	}
+
 	cfg := mesh.Config{
 		PSK:            psk,
 		Subnet:         *subnet,
@@ -239,8 +256,9 @@ func cmdRun(args []string) {
 		DryRunWG:       *dryRunWG,
 		DisableDirect:  *disableDirect,
 		AllowRelay:     *allowRelay,
-		LinkProbeIntv:      *probeIntv,
-		PQRekeyIntv:        *pqRekeyIntv,
+		PowerSave:      *powerSave,
+		LinkProbeIntv:      effProbeIntv,
+		PQRekeyIntv:        effPQRekeyIntv,
 		ExcludeLANSubnets:  splitCSV(*excludeLANSubnets),
 		ExtraLANIPs:        splitCSV(*extraLANIPs),
 		EnableLANDiscovery: *enableLANDisc,
@@ -328,6 +346,9 @@ func cmdStatus(args []string) {
 	}
 	if st.UDPRebinds > 0 || st.WGPortRotations > 0 {
 		fmt.Printf("NATHeal:    UDPRebinds=%d | WGPortRotations=%d\n", st.UDPRebinds, st.WGPortRotations)
+	}
+	if st.PowerSave {
+		fmt.Printf("PowerSave:  enabled (leaf mode: no relay, minimal handshakes & keepalives)\n")
 	}
 	fmt.Printf("Config:     %s\n", st.WireGuardConfPath)
 	fmt.Printf("Discovery:  DHT(nodes=%d announced=%d found=%d) | Trackers(%d/%d healthy)\n",

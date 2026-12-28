@@ -67,6 +67,7 @@ type ManagerConfig struct {
 	LaneGraduateAge   time.Duration // optional override (default 15s)
 	LaneGraduateBytes uint64        // optional override (default 16 KiB)
 	LaneDrainMaxWait  time.Duration // optional override (default 60s)
+	PowerSave         bool          // disable background hot-rotation & relax TCP keepalive
 
 	OnPacket PacketHandler
 }
@@ -802,6 +803,7 @@ func (m *Manager) dialLane(ctx context.Context, ch *peerChannel, role byte, lane
 		LaneRole:      role,
 		ClientHelloID: m.cfg.ClientHelloID,
 		DialTimeout:   10 * time.Second,
+		PowerSave:     m.cfg.PowerSave,
 	})
 	if err != nil {
 		return err
@@ -1077,9 +1079,10 @@ func (m *Manager) runMaintenance(now time.Time) {
 			ch.mu.Unlock()
 			continue
 		}
-		// Seamless hot-rotation of aged/high-volume outbound data lanes to evade long-flow throttling.
+		// Seamless hot-rotation of aged/high-volume outbound data lanes to evade long-flow throttling
+		// (disabled in PowerSave mode to avoid idle TCP/TLS handshakes and radio wakeups).
 		var rotateIdxs []int
-		if ch.outbound && !ch.closed && !idle {
+		if ch.outbound && !ch.closed && !idle && !m.cfg.PowerSave {
 			for i, d := range ch.data {
 				if d != nil && !d.closed.Load() && d.shouldRotate(now) && !ch.dialingData[i] {
 					ch.dialingData[i] = true

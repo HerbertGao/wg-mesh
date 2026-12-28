@@ -10,6 +10,10 @@ const (
 )
 
 func tuneTCPConn(conn net.Conn) {
+	tuneTCPConnMode(conn, false)
+}
+
+func tuneTCPConnMode(conn net.Conn, _ bool) {
 	tc, ok := conn.(*net.TCPConn)
 	if !ok {
 		return

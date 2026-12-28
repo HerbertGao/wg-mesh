@@ -118,6 +118,7 @@ type PeerSpec struct {
 	LinkMode            string // "direct", "direct-nat", or "relay:<peer>"
 	Hostname            string
 	PersistentKeepalive int
+	DisableKeepalive    bool // when true, keep PersistentKeepalive=0 (disable kernel WG keepalive for offline/idle peers)
 }
 
 // PeerRuntimeStats holds live WireGuard kernel metrics from `wg show <iface> dump`.
@@ -291,7 +292,9 @@ func (m *Manager) normalizePeerSpec(p PeerSpec) (PeerSpec, bool) {
 		cleanEP = ep
 	}
 	ka := p.PersistentKeepalive
-	if ka <= 0 {
+	if p.DisableKeepalive {
+		ka = 0
+	} else if ka <= 0 {
 		ka = 25
 	}
 	pskStr := ""
@@ -307,6 +310,7 @@ func (m *Manager) normalizePeerSpec(p PeerSpec) (PeerSpec, bool) {
 		LinkMode:            p.LinkMode,
 		Hostname:            p.Hostname,
 		PersistentKeepalive: ka,
+		DisableKeepalive:    p.DisableKeepalive,
 	}, true
 }
 
@@ -365,7 +369,9 @@ func (m *Manager) renderConfig(peers []PeerSpec, includeAddress bool, includeEph
 			sb.WriteString("Endpoint = " + cleanEP + "\n")
 		}
 		ka := p.PersistentKeepalive
-		if ka <= 0 {
+		if p.DisableKeepalive {
+			ka = 0
+		} else if ka <= 0 {
 			ka = 25
 		}
 		fmt.Fprintf(&sb, "PersistentKeepalive = %d\n", ka)
