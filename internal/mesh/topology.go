@@ -309,7 +309,7 @@ func (e *Engine) Topology() TopologySnapshot {
 			continue
 		}
 		age := now.Sub(ps.lastDirectPong)
-		if age >= 25*time.Second || ps.directFailStreak >= 4 || ps.directRTTMs <= 0 {
+		if age >= e.peerDirectPongTimeoutLocked(ps)+5*time.Second || ps.directFailStreak >= 4 || ps.directRTTMs <= 0 {
 			continue
 		}
 		peerB64 := pk.Base64()
@@ -474,7 +474,7 @@ func (e *Engine) Topology() TopologySnapshot {
 			continue
 		}
 		if ps.directSession != nil && ps.directSession.sess != nil && !ps.directSession.sess.IsExpired() &&
-			now.Sub(ps.lastDirectPong) < 25*time.Second && ps.directFailStreak < 4 && ps.directRTTMs > 0 {
+			now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps)+5*time.Second && ps.directFailStreak < 4 && ps.directRTTMs > 0 {
 			addPureEdge(selfPub, pk, ps.directRTTMs, e.peerDirectLossRateLocked(ps))
 		}
 		for rPub, rc := range ps.relayCandidates {

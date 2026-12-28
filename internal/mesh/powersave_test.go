@@ -254,4 +254,35 @@ func TestPowerSaveModeMinimalHandshakeNoRelayAndRemoteThrottle(t *testing.T) {
 	if len(relPath) != 0 || relOK {
 		t.Fatalf("must NEVER select peerPowerSave leaf as relay: path=%v ok=%v", relPath, relOK)
 	}
+
+	// 6. PowerSave never-seen peer after 50s must NOT be considered recently active (prevents 60s dead-peer tls-fallback spam).
+	deadPeer := &peerState{pubKey: makeTestKey(221), ip: "192.168.38.31"}
+	eng.mu.Lock()
+	eng.startedAt = now.Add(-50 * time.Second)
+	deadActive := eng.isPeerRecentlyActiveLocked(deadPeer, false, now)
+	eng.mu.Unlock()
+	if deadActive {
+		t.Fatalf("never-seen peer after 50s in PowerSave mode must NOT be recently active")
+	}
+
+	// 7. Single dropped ping on peerPowerSave peer (failStreak=1) must NOT advance relayBetterStreak on a 4s server.
+	srv.mu.Lock()
+	srv.peers[peerPub].directFailStreak = 1
+	srv.peers[peerPub].directRTTMs = 300
+	srv.peers[peerPub].directLoss.observe(true, 1.0, now)
+	srv.peers[peerPub].relayCandidates = map[crypto.Key]relayCandidate{
+		otherPub: {rttMs: 20, lastSeen: now},
+	}
+	srv.peers[otherPub].directSession = &activeSession{sess: &crypto.TransportSession{RemotePub: otherPub, CreatedAt: now}, remoteAddr: &net.UDPAddr{IP: net.ParseIP("198.51.100.24"), Port: 51831}, isDirect: true, lastUsed: now}
+	srv.peers[otherPub].lastDirectPong = now
+	srv.peers[otherPub].directRTTMs = 20
+	srv.mu.Unlock()
+	srv.probeAndEvaluateLinks()
+	srv.mu.Lock()
+	rbs := srv.peers[peerPub].relayBetterStreak
+	lm := srv.peers[peerPub].linkMode
+	srv.mu.Unlock()
+	if rbs != 0 || lm == "relay" {
+		t.Fatalf("single transient drop on peerPowerSave must not advance relayBetterStreak or switch to relay: streak=%d mode=%s", rbs, lm)
+	}
 }

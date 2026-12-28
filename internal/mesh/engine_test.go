@@ -2428,7 +2428,22 @@ func TestPQStormPreventionBackoffAndRelayStability(t *testing.T) {
 		lastUsed: now,
 	}
 	psB.lastRelayedAttempt = time.Time{}
-	pendingBefore := len(nodeA.pendingPQFull) + len(nodeA.pendingPQBoot)
+	psB.lastDirectAttempt = now
+	countRelayedPending := func() int {
+		n := 0
+		for _, pf := range nodeA.pendingPQFull {
+			if pf != nil && !pf.viaRelay.IsZero() {
+				n++
+			}
+		}
+		for _, pb := range nodeA.pendingPQBoot {
+			if pb != nil && !pb.viaRelay.IsZero() {
+				n++
+			}
+		}
+		return n
+	}
+	pendingBefore := countRelayedPending()
 	nodeA.mu.Unlock()
 
 	nodeA.probeAndEvaluateLinks()
@@ -2436,7 +2451,7 @@ func TestPQStormPreventionBackoffAndRelayStability(t *testing.T) {
 	nodeA.mu.Lock()
 	psB = nodeA.peers[nodeB.PublicKey()]
 	relayedAttempted := !psB.lastRelayedAttempt.IsZero()
-	pendingAfter := len(nodeA.pendingPQFull) + len(nodeA.pendingPQBoot)
+	pendingAfter := countRelayedPending()
 	nodeA.mu.Unlock()
 	if relayedAttempted || pendingAfter > pendingBefore {
 		t.Fatalf("healthy relayedSession via R1 with activeRelay==R2 triggered redundant relayed PQ handshake (attempted=%v pending %d->%d)",

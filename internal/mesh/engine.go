@@ -2541,7 +2541,7 @@ func (e *Engine) handleNoisePacketOrigin(src *net.UDPAddr, tlsChanID string, via
 				}
 				if as.isDirect && src != nil {
 					curHealthyLAN := ps.directSession != nil && e.isPrivateLANAddr(ps.directSession.remoteAddr) &&
-						time.Since(ps.lastDirectPong) < 18*time.Second && ps.directFailStreak == 0
+						time.Since(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak == 0
 					if e.isPrivateLANIP(src.IP) || !curHealthyLAN {
 						ps.controlEndpoint = src.String()
 					}
@@ -2703,7 +2703,7 @@ func (e *Engine) installSessionWithModeOn(sess *crypto.TransportSession, src *ne
 		newIsLAN := !newIsTLS && src != nil && e.isPrivateLANIP(src.IP)
 		curHealthyLAN := ps.directSession != nil && ps.directSession.tlsChannelID == "" &&
 			e.isPrivateLANAddr(ps.directSession.remoteAddr) &&
-			now.Sub(ps.lastDirectPong) < 18*time.Second && ps.directFailStreak == 0
+			now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak == 0
 		curIsTLS := ps.directSession != nil && ps.directSession.tlsChannelID != ""
 		curTLSAlive := true
 		if curIsTLS {
@@ -2713,7 +2713,7 @@ func (e *Engine) installSessionWithModeOn(sess *crypto.TransportSession, src *ne
 		}
 		curHealthyDirect := ps.directSession != nil &&
 			curTLSAlive &&
-			now.Sub(ps.lastDirectPong) < 20*time.Second &&
+			now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) &&
 			ps.directFailStreak < 2 &&
 			ps.directLargeFailStreak < largeProbeFailThreshold &&
 			e.isDirectWGDataPlaneHealthyLocked(sess.RemotePub, ps, now)
@@ -2777,7 +2777,7 @@ func (e *Engine) installSessionWithModeOn(sess *crypto.TransportSession, src *ne
 				}
 			}
 			applyPQPSK()
-			wasDirectStale := ps.directSession == nil || now.Sub(ps.lastDirectPong) > 25*time.Second || !sameTransportChan
+			wasDirectStale := ps.directSession == nil || now.Sub(ps.lastDirectPong) > e.peerDirectPongTimeoutLocked(ps)+5*time.Second || !sameTransportChan
 			newDP, evicted := e.upsertDirectPathLocked(ps, as, now)
 			closeTLSChans = append(closeTLSChans, evicted...)
 			ps.directSession = as
@@ -3172,7 +3172,7 @@ func (e *Engine) handleTransportFrameOn(fromPub crypto.Key, fromPQID crypto.Key,
 			return
 		}
 		curHealthyLAN := ps.directSession != nil && ps.directSession.tlsChannelID == "" && e.isPrivateLANAddr(ps.directSession.remoteAddr) &&
-			now.Sub(ps.lastDirectPong) < 18*time.Second && ps.directFailStreak == 0
+			now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak == 0
 		ws, hasWG := e.wgStatsCache[fromPub.Base64()]
 		nativeWGProven := hasWG && ws.Endpoint != "" && !isLoopbackEndpoint(ws.Endpoint) &&
 			!ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < 2*time.Minute
@@ -3384,14 +3384,14 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 		if len(msg.LANEndpoints) > 0 {
 			added := e.mergeLANEndpointsLocked(ps, msg.LANEndpoints)
 			curHealthyLAN := ps.directSession != nil && e.isPrivateLANAddr(ps.directSession.remoteAddr) &&
-				time.Since(ps.lastDirectPong) < 18*time.Second && ps.directFailStreak == 0
+				time.Since(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak == 0
 			if !curHealthyLAN && !e.cfg.DisableDirect && len(added) > 0 {
 				lanToDial = added
 			}
 		}
 		if ctrlEP != "" {
 			curHealthyLAN := ps.directSession != nil && e.isPrivateLANAddr(ps.directSession.remoteAddr) &&
-				time.Since(ps.lastDirectPong) < 18*time.Second && ps.directFailStreak == 0
+				time.Since(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak == 0
 			if src != nil && !e.isPrivateLANIP(src.IP) {
 				if ps.wanEndpoint != ctrlEP {
 					delete(e.candidateFails, ctrlEP)
@@ -3701,7 +3701,7 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 			if gp.WGPort > 0 && ps.wgPort == 0 {
 				ps.wgPort = gp.WGPort
 			}
-			directHealthy := ps.directSession != nil && time.Since(ps.lastDirectPong) < 18*time.Second && ps.directFailStreak < 3
+			directHealthy := ps.directSession != nil && time.Since(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak < 3
 			cleanCtrlIsLAN := false
 			if cleanCtrlEP != "" {
 				if ap, err := netip.ParseAddrPort(cleanCtrlEP); err == nil {
@@ -3742,7 +3742,7 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 			if len(gp.LANEndpoints) > 0 {
 				added := e.mergeLANEndpointsLocked(ps, gp.LANEndpoints)
 				curHealthyLAN := ps.directSession != nil && e.isPrivateLANAddr(ps.directSession.remoteAddr) &&
-					time.Since(ps.lastDirectPong) < 18*time.Second && ps.directFailStreak == 0
+					time.Since(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak == 0
 				if !curHealthyLAN && !e.cfg.DisableDirect && len(added) > 0 {
 					lanToDial = added
 				}
@@ -3822,12 +3822,12 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 			if ps, ok := e.peers[fromPub]; ok && ps.directSession != nil && ps.directSession.tlsChannelID == "" {
 				now := time.Now()
 				curHealthyLAN := e.isPrivateLANAddr(ps.directSession.remoteAddr) &&
-					now.Sub(ps.lastDirectPong) < 18*time.Second && ps.directFailStreak == 0
+					now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak == 0
 				ws, hasWG := e.wgStatsCache[fromPub.Base64()]
 				nativeWGProven := hasWG && ws.Endpoint != "" && !isLoopbackEndpoint(ws.Endpoint) &&
 					!ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < 2*time.Minute
 				blockLANDowngrade := curHealthyLAN && !e.localNativeWGBlocked && !ps.nativeWGUnavailable && nativeWGProven
-				directCtrlHealthy := now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4
+				directCtrlHealthy := now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak < 4
 				allowFromRelay := ps.linkMode != "relay" || ps.lastLinkSwitch.IsZero() || now.Sub(ps.lastLinkSwitch) >= 12*time.Second
 				if !blockLANDowngrade && directCtrlHealthy && allowFromRelay {
 					if ps.linkMode != "direct-nat" {
@@ -4224,7 +4224,7 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 					if rtt < 1 {
 						rtt = 1
 					}
-					if ps.directRTTMs == 0 || nowPong.Sub(ps.lastDirectPong) > 25*time.Second ||
+					if ps.directRTTMs == 0 || nowPong.Sub(ps.lastDirectPong) > e.peerDirectPongTimeoutLocked(ps)+5*time.Second ||
 						(ps.directRTTMs > 500 && rtt*3 < ps.directRTTMs) {
 						ps.directRTTMs = rtt
 					} else {
@@ -4249,7 +4249,7 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 					if rtt < 1 {
 						rtt = 1
 					}
-					if ps.directRTTMs == 0 || nowPong.Sub(ps.lastDirectPong) > 25*time.Second ||
+					if ps.directRTTMs == 0 || nowPong.Sub(ps.lastDirectPong) > e.peerDirectPongTimeoutLocked(ps)+5*time.Second ||
 						(ps.directRTTMs > 500 && rtt*3 < ps.directRTTMs) {
 						ps.directRTTMs = rtt
 					} else {
@@ -4682,7 +4682,7 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 			destDirectAddr = ps.directSession.remoteAddr
 			destTLSChan = ps.directSession.tlsChannelID
 			directCtrlHealthy = now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak < 4
-			curHealthyLAN = destTLSChan == "" && e.isPrivateLANAddr(ps.directSession.remoteAddr) && now.Sub(ps.lastDirectPong) < 18*time.Second && ps.directFailStreak == 0
+			curHealthyLAN = destTLSChan == "" && e.isPrivateLANAddr(ps.directSession.remoteAddr) && now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak == 0
 		}
 		if primaryDP, backupDP := e.selectOutboundDirectPathsLocked(ps, isWireGuardHandshakePayload(wgPacket), now); primaryDP != nil {
 			destDirectAddr = primaryDP.remoteAddr
@@ -4949,7 +4949,7 @@ func (e *Engine) samplePeerBandwidthLocked(ps *peerState, pk crypto.Key, wgStats
 
 			ps.wgRxBw.observeDelta(wgDeltaRx, dt, now)
 			ps.wgTxBw.observeDelta(wgDeltaTx, dt, now)
-			if wgDeltaRx+wgDeltaTx > 512 {
+			if wgDeltaRx >= 128 || wgDeltaTx >= 128 {
 				ps.lastWGDataAt = now
 			}
 
@@ -5278,7 +5278,8 @@ func (e *Engine) probeAndEvaluateLinks() {
 		// naturally ages past 3m30s when no traffic flows); only diagnose stale WG handshakes if active WG
 		// traffic occurred recently (within powerSaveWGActiveWindow).
 		wgIdlePowerSave := (e.cfg.PowerSave || ps.peerPowerSave) &&
-			(ps.lastWGDataAt.IsZero() || now.Sub(ps.lastWGDataAt) > powerSaveWGActiveWindow)
+			(ps.lastWGDataAt.IsZero() || now.Sub(ps.lastWGDataAt) > powerSaveWGActiveWindow) &&
+			(!hasWGStatsPre || wsPre.TxBytes <= ps.lastWGTxBytes)
 		wgHandshakeStale := !e.cfg.DryRunWG && !wgIdlePowerSave && ps.ip != "" && hasWGStatsPre && (directCtrlHealthy || relayedCtrlHealthy) &&
 			!ps.lastPQRekey.IsZero() && now.Sub(ps.lastPQRekey) >= 60*time.Second &&
 			(wsPre.LatestHandshake.IsZero() || now.Sub(wsPre.LatestHandshake) > 3*time.Minute+30*time.Second)
@@ -5420,7 +5421,11 @@ func (e *Engine) probeAndEvaluateLinks() {
 		udpCooldownReady := !now.Before(ps.directUDPFailedUntil)
 		tlsCooldownReady := !now.Before(ps.directTLSFailedUntil)
 		peerRecentlyActive := e.isPeerRecentlyActiveLocked(ps, directCtrlHealthy, now)
-		peerLongOffline := !peerRecentlyActive && ((ps.lastSeen.IsZero() && now.Sub(e.startedAt) > 30*time.Minute) || (!ps.lastSeen.IsZero() && now.Sub(ps.lastSeen) > 30*time.Minute))
+		neverSeenGrace := 30 * time.Minute
+		if e.cfg.PowerSave {
+			neverSeenGrace = 45 * time.Second
+		}
+		peerLongOffline := !peerRecentlyActive && ((ps.lastSeen.IsZero() && now.Sub(e.startedAt) > neverSeenGrace) || (!ps.lastSeen.IsZero() && now.Sub(ps.lastSeen) > 30*time.Minute))
 		powerSaveIdleRelayed := (e.cfg.PowerSave || ps.peerPowerSave) && relayedCtrlHealthy &&
 			(ps.lastWGDataAt.IsZero() || now.Sub(ps.lastWGDataAt) > powerSaveWGActiveWindow)
 		recoveryIntv := flatDirectRecoveryInterval
@@ -5488,7 +5493,8 @@ func (e *Engine) probeAndEvaluateLinks() {
 		} else if !peerRecentlyActive3c || powerSaveIdleRelayed {
 			tlsFallbackIntv = powerSaveIdleDirectRecoveryIntv
 		}
-		needTLSFallback := len(ps.tlsEndpoints) > 0 && !directIsLANNow && (
+		needTLSFallback := len(ps.tlsEndpoints) > 0 && !directIsLANNow &&
+			!(e.cfg.PowerSave && ps.lastSeen.IsZero() && now.Sub(e.startedAt) > 45*time.Second) && (
 			(!directCtrlHealthy && tlsCooldownReady && (ps.directFailStreak >= 3 || directLargeDegraded || ps.directSession == nil)) ||
 				(ps.linkMode == "relay" && tlsCooldownReady) ||
 				(e.cfg.PreferTLSWAN && !directIsTLSNow) ||
@@ -5664,6 +5670,12 @@ func (e *Engine) probeAndEvaluateLinks() {
 		relayAvailable := !bestRelay.IsZero()
 
 		directLoss := e.peerDirectLossRateLocked(ps)
+		if e.cfg.PowerSave || ps.peerPowerSave {
+			// At 30s PowerSave probe cadence, the 5s fast EWMA window spikes to ~99% on a single
+			// transient packet drop (e.g. peer restart); use slow-window loss for routing decisions.
+			_, _, slowLoss := e.peerDirectLossAllLocked(ps)
+			directLoss = slowLoss
+		}
 		directEffCost := int64(0)
 		if ps.directRTTMs > 0 {
 			directEffCost = effectiveEdgeCostMs(ps.directRTTMs, directLoss)
@@ -5671,11 +5683,13 @@ func (e *Engine) probeAndEvaluateLinks() {
 
 		// Check if a loss-aware relay path is dramatically better than direct WAN (NEVER kick a healthy
 		// low-loss same-LAN direct peer onto a public WAN relay due to Wi-Fi bulk-transfer bufferbloat!).
-		// Two hysteresis-protected paths:
-		//  1. Pure effective-cost advantage (>=80ms & >=50% better): 8 consecutive ticks (~32s).
-		//  2. Direct link suffering sustained >=8% loss while relay is >=5% cleaner & >=20% (and >=40ms)
-		//     cheaper in loss-penalized effective cost: increments streak by +2 (~16s fast failover).
-		if (!directIsLAN || directLoss >= lossLANOverrideThreshold) && directCtrlHealthy && relayAvailable && directEffCost > 0 {
+		// Also for PowerSave peers (30s probe cadence), NEVER let a normal 4s server advance relayBetterStreak
+		// 8 times in 16s on a single stale loss sample: require actual sustained multi-probe failure (failStreak>=2).
+		allowRelayBetter := (!directIsLAN || directLoss >= lossLANOverrideThreshold) && directCtrlHealthy && relayAvailable && directEffCost > 0
+		if (e.cfg.PowerSave || ps.peerPowerSave) && ps.directFailStreak < 2 {
+			allowRelayBetter = false
+		}
+		if allowRelayBetter {
 			if directLoss >= lossDegradedThreshold &&
 				bestRelayLoss+lossImprovementMinDelta < directLoss &&
 				bestRelayScore+40 < directEffCost &&
@@ -7647,6 +7661,9 @@ func (e *Engine) isPeerRecentlyActiveLocked(ps *peerState, directCtrlHealthy boo
 	}
 	if e.startedAt.IsZero() {
 		return true
+	}
+	if e.cfg.PowerSave {
+		return now.Sub(e.startedAt) <= 45*time.Second
 	}
 	return now.Sub(e.startedAt) <= 5*time.Minute
 }
