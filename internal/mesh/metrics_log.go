@@ -588,13 +588,16 @@ func listMetricsFiles(dir string) []metricsFileEntry {
 		if err != nil {
 			continue
 		}
-		info, err := ent.Info()
+		fullPath := filepath.Join(dir, ent.Name())
+		// Use os.Stat rather than ent.Info() because Windows FindFirstFile caches
+		// stale Size=0 on actively written NTFS files.
+		info, err := os.Stat(fullPath)
 		if err != nil {
 			continue
 		}
 		out = append(out, metricsFileEntry{
 			name:       ent.Name(),
-			path:       filepath.Join(dir, ent.Name()),
+			path:       fullPath,
 			hourStr:    hourStr,
 			hourTime:   ht.UTC(),
 			bytes:      info.Size(),
