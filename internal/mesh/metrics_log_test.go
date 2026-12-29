@@ -9,7 +9,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -298,7 +300,16 @@ func TestMetricsHistoryLocalAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sockPath := filepath.Join(dir, "wg-mesh.sock")
+	sockDir := dir
+	if runtime.GOOS == "darwin" {
+		shortDir, err := os.MkdirTemp("/tmp", "wgm-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+		sockDir = shortDir
+	}
+	sockPath := filepath.Join(sockDir, "m.sock")
 	e, err := NewEngine(Config{
 		PSK:          psk,
 		StateDir:     dir,
