@@ -5497,7 +5497,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 		udpCooldownReady := !now.Before(ps.directUDPFailedUntil)
 		tlsCooldownReady := !now.Before(ps.directTLSFailedUntil)
 		peerRecentlyActive := e.isPeerRecentlyActiveLocked(ps, directCtrlHealthy, now)
-		neverSeenGrace := 30 * time.Minute
+		neverSeenGrace := 2 * time.Minute
 		if e.cfg.PowerSave {
 			neverSeenGrace = 45 * time.Second
 		}
@@ -5572,7 +5572,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 		needTLSFallback := len(ps.tlsEndpoints) > 0 && !directIsLANNow &&
 			!(e.cfg.PowerSave && ps.lastSeen.IsZero() && now.Sub(e.startedAt) > 45*time.Second) && (
 			(!directCtrlHealthy && tlsCooldownReady && (ps.directFailStreak >= 3 || directLargeDegraded || ps.directSession == nil)) ||
-				(ps.linkMode == "relay" && tlsCooldownReady) ||
+				(ps.linkMode == "relay" && !(directIsTLSNow && directCtrlHealthy) && tlsCooldownReady) ||
 				(e.cfg.PreferTLSWAN && !directIsTLSNow) ||
 				(directIsTLSNow && !directCtrlHealthy && tlsCooldownReady))
 		if needTLSFallback && (ps.lastTLSAttempt.IsZero() || now.Sub(ps.lastTLSAttempt) >= tlsFallbackIntv) {

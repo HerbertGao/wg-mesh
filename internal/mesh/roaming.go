@@ -21,10 +21,32 @@ const (
 	tlsConnRefusedBackoff     = 5 * time.Minute
 )
 
+// isExcludedFingerprintAddr reports whether ip falls inside the mesh's own overlay subnet
+// or any user-configured --exclude-lan-subnet (e.g. sibling WireGuard plane mirrored into WSL2).
+func isExcludedFingerprintAddr(ip net.IP, excludePrefixes []netip.Prefix) bool {
+	if ip == nil || len(excludePrefixes) == 0 {
+		return false
+	}
+	v4 := ip.To4()
+	if v4 == nil {
+		return false
+	}
+	addr, ok := netip.AddrFromSlice(v4)
+	if !ok {
+		return false
+	}
+	for _, pfx := range excludePrefixes {
+		if pfx.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
 // collectLocalNetFingerprint builds a deterministic sorted fingerprint of all UP non-loopback
 // physical/uplink network interfaces and their non-link-local IP addresses, excluding the mesh's
-// own WireGuard interface and known virtual/ignored interfaces.
-func collectLocalNetFingerprint(excludeIface string) string {
+// own WireGuard interface, known virtual/ignored interfaces, and overlay/excluded CIDR subnets.
+func collectLocalNetFingerprint(excludeIface string, excludePrefixes []netip.Prefix) string {
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return ""
@@ -52,6 +74,9 @@ func collectLocalNetFingerprint(excludeIface string) string {
 			if ipNet.IP.IsLoopback() || ipNet.IP.IsLinkLocalUnicast() || ipNet.IP.IsLinkLocalMulticast() || ipNet.IP.IsUnspecified() {
 				continue
 			}
+			if isExcludedFingerprintAddr(ipNet.IP, excludePrefixes) {
+				continue
+			}
 			if v4 := ipNet.IP.To4(); v4 != nil {
 				ones, _ := ipNet.Mask.Size()
 				entries = append(entries, fmt.Sprintf("%s:%s/%d", ifi.Name, v4.String(), ones))
@@ -69,11 +94,16 @@ func (e *Engine) currentLocalNetFingerprint() string {
 	e.mu.Lock()
 	fn := e.localNetFingerprintFn
 	excludeIface := e.cfg.Interface
+	excludePrefixes := make([]netip.Prefix, 0, len(e.excludedLANPrefixes)+1)
+	if e.reg != nil && e.reg.Prefix().IsValid() {
+		excludePrefixes = append(excludePrefixes, e.reg.Prefix())
+	}
+	excludePrefixes = append(excludePrefixes, e.excludedLANPrefixes...)
 	e.mu.Unlock()
 	if fn != nil {
 		return fn()
 	}
-	return collectLocalNetFingerprint(excludeIface)
+	return collectLocalNetFingerprint(excludeIface, excludePrefixes)
 }
 
 // checkLocalNetworkChange polls the local interface/address fingerprint and triggers immediate
@@ -249,7 +279,14 @@ func (e *Engine) handleNetworkSwitch(reason string, egressChanged bool) {
 			}
 		}
 
-		// Queue immediate redials for public WAN UDP endpoints and non-backed-off TLS endpoints.
+		// Queue immediate redials for public WAN UDP endpoints and non-backed-off TLS endpoints,
+		// skipping long-offline / never-seen decommissioned peers so roaming recovery never burns
+		// handshake workers on dead servers (e.g. cancelled nodes still present in FCFS registry).
+		peerLongOffline := (ps.lastSeen.IsZero() && now.Sub(e.startedAt) > 2*time.Minute) ||
+			(!ps.lastSeen.IsZero() && now.Sub(ps.lastSeen) > 30*time.Minute)
+		if peerLongOffline {
+			continue
+		}
 		for _, ep := range []string{ps.wanEndpoint, ps.controlEndpoint} {
 			if ep == "" {
 				continue

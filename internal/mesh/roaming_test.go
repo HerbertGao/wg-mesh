@@ -3,6 +3,7 @@ package mesh
 import (
 	"context"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -281,5 +282,104 @@ func TestWrongPlaneTLSEndpointBackedOffAndPruned(t *testing.T) {
 	}
 	if remaining != 0 {
 		t.Fatalf("expected non-authoritative wrong-plane TLS endpoint pruned, remaining=%d", remaining)
+	}
+}
+
+func TestExcludedFingerprintAddrIgnoresMeshAndExcludedSubnets(t *testing.T) {
+	prefixes := []netip.Prefix{
+		netip.MustParsePrefix("192.168.37.0/24"),
+		netip.MustParsePrefix("192.168.38.0/24"),
+		netip.MustParsePrefix("172.28.0.0/20"),
+	}
+	cases := []struct {
+		ip   string
+		want bool
+	}{
+		{"192.168.37.14", true},
+		{"192.168.38.14", true},
+		{"172.28.1.5", true},
+		{"192.168.125.105", false},
+		{"10.37.14.165", false},
+		{"240e:404:1900:130c::1", false},
+	}
+	for _, tc := range cases {
+		got := isExcludedFingerprintAddr(net.ParseIP(tc.ip), prefixes)
+		if got != tc.want {
+			t.Fatalf("isExcludedFingerprintAddr(%s) = %v, want %v", tc.ip, got, tc.want)
+		}
+	}
+}
+
+func TestNetworkSwitchSkipsLongOfflinePeerRedials(t *testing.T) {
+	psk, _ := crypto.GeneratePSK()
+	e := newTestEngineForMultipath(t, psk, "192.168.37.23")
+
+	_, deadPub, _ := crypto.GenerateKeyPair()
+	_, activePub, _ := crypto.GenerateKeyPair()
+	now := time.Now()
+
+	e.mu.Lock()
+	e.startedAt = now.Add(-10 * time.Minute)
+	dead := e.getOrCreatePeerLocked(deadPub)
+	dead.ip = "192.168.37.31"
+	dead.wanEndpoint = "62.83.19.65:51831"
+	dead.tlsEndpoints = []string{"62.83.19.65:443"}
+	dead.lastSeen = time.Time{} // never seen since startup >2m ago
+
+	active := e.getOrCreatePeerLocked(activePub)
+	active.ip = "192.168.37.9"
+	active.wanEndpoint = "59.110.138.44:51831"
+	active.lastSeen = now.Add(-10 * time.Second)
+	active.directFailStreak = 4
+	e.mu.Unlock()
+
+	// Should complete cleanly without panicking and still clear active peer fail streak
+	e.handleNetworkSwitch("local-iface-changed", true)
+
+	e.mu.Lock()
+	if active.directFailStreak != 0 {
+		e.mu.Unlock()
+		t.Fatalf("expected active peer directFailStreak cleared, got %d", active.directFailStreak)
+	}
+	e.mu.Unlock()
+}
+
+// TestRelayBetterWithHealthyDirectTLSDoesNotSpamTLSFallback verifies that when a peer is
+// intentionally in relay mode (e.g. relay_better) while already holding a healthy direct-tls
+// control session, probeLinksAndSwitch does NOT trigger tls-fallback PQ-1RTT handshakes every 20s.
+func TestRelayBetterWithHealthyDirectTLSDoesNotSpamTLSFallback(t *testing.T) {
+	psk, _ := crypto.GeneratePSK()
+	e := newTestEngineForMultipath(t, psk, "192.168.37.14")
+
+	_, peerPub, _ := crypto.GenerateKeyPair()
+	_, relayPub, _ := crypto.GenerateKeyPair()
+	now := time.Now()
+
+	e.mu.Lock()
+	ps := e.getOrCreatePeerLocked(peerPub)
+	ps.ip = "192.168.37.28"
+	ps.linkMode = "relay"
+	ps.activeRelay = relayPub
+	ps.activeRelayPath = []crypto.Key{relayPub}
+	ps.tlsEndpoints = []string{"101.32.101.46:443"}
+	ps.tlsSNI = "aws.amazon.com"
+	ps.lastSeen = now
+	ps.lastDirectPong = now
+	ps.directFailStreak = 0
+	ps.directLargeFailStreak = 0
+	ps.directRTTMs = 180
+	ps.directSession = &activeSession{
+		tlsChannelID: "out:101.32.101.46:443",
+		lastUsed:     now,
+	}
+	e.mu.Unlock()
+
+	e.probeAndEvaluateLinks()
+
+	e.mu.Lock()
+	attempted := !ps.lastTLSAttempt.IsZero()
+	e.mu.Unlock()
+	if attempted {
+		t.Fatalf("must NOT trigger tls-fallback redial/PQ-1RTT when relay peer already has a healthy direct-tls session")
 	}
 }

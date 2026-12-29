@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -218,6 +219,9 @@ func cmdRun(args []string) {
 		}
 		defer lf.Close()
 		log.SetOutput(lf)
+		if err := debug.SetCrashOutput(lf, debug.CrashOptions{}); err != nil {
+			log.Printf("[wg-mesh] warn: SetCrashOutput(%s): %v", *logFile, err)
+		}
 	}
 
 	psk, err := loadPSK(*pskStr, *pskFile)
