@@ -3175,10 +3175,13 @@ func (e *Engine) handleTransportFrameOn(fromPub crypto.Key, fromPQID crypto.Key,
 		curHealthyLAN := ps.directSession != nil && ps.directSession.tlsChannelID == "" && e.isPrivateLANAddr(ps.directSession.remoteAddr) &&
 			now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak == 0
 		ws, hasWG := e.wgStatsCache[fromPub.Base64()]
+		// WireGuard rekeys every 120s on next keepalive (25s), so healthy idle LAN tunnels
+		// routinely reach 120-150s between handshakes; use 3m (matching lanPassiveRoaming).
 		nativeWGProven := hasWG && ws.Endpoint != "" && !isLoopbackEndpoint(ws.Endpoint) &&
-			!ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < 2*time.Minute
+			!ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < 3*time.Minute
 		blockLANDowngrade := curHealthyLAN && !e.localNativeWGBlocked && !ps.nativeWGUnavailable && nativeWGProven
-		if !blockLANDowngrade {
+		allowFromRelay := e.allowDirectNATFromRelayLocked(ps, now)
+		if !blockLANDowngrade && allowFromRelay {
 			if ps.linkMode != "direct-nat" {
 				ps.linkMode = "direct-nat"
 				ps.activeRelay = crypto.Key{}
@@ -3826,10 +3829,10 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 					now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak == 0
 				ws, hasWG := e.wgStatsCache[fromPub.Base64()]
 				nativeWGProven := hasWG && ws.Endpoint != "" && !isLoopbackEndpoint(ws.Endpoint) &&
-					!ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < 2*time.Minute
+					!ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < 3*time.Minute
 				blockLANDowngrade := curHealthyLAN && !e.localNativeWGBlocked && !ps.nativeWGUnavailable && nativeWGProven
 				directCtrlHealthy := now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak < 4
-				allowFromRelay := ps.linkMode != "relay" || ps.lastLinkSwitch.IsZero() || now.Sub(ps.lastLinkSwitch) >= 12*time.Second
+				allowFromRelay := e.allowDirectNATFromRelayLocked(ps, now)
 				if !blockLANDowngrade && directCtrlHealthy && allowFromRelay {
 					if ps.linkMode != "direct-nat" {
 						prevMode := ps.linkMode
@@ -4154,7 +4157,7 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 					staleRTT := matchedDP.lastPongAt.IsZero() || nowPong.Sub(matchedDP.lastPongAt) > e.peerDirectPongTimeoutLocked(ps)+5*time.Second
 					newRTT, needConfirm := updateEWMAWithSpikeDamping(matchedDP.rttMs, rtt, staleRTT, &matchedDP.rttSpikeStreak)
 					matchedDP.rttMs = newRTT
-					if needConfirm && (e.cfg.PowerSave || ps.peerPowerSave) &&
+					if needConfirm && (e.cfg.PowerSave || ps.peerPowerSave || rtt > 2500) &&
 						(matchedDP.lastSpikeConfirmAt.IsZero() || nowPong.Sub(matchedDP.lastSpikeConfirmAt) >= 20*time.Second) {
 						matchedDP.lastSpikeConfirmAt = nowPong
 						go e.scheduleSpikeConfirmPing(fromPub, matchedDP.key, 1500*time.Millisecond)
@@ -4189,7 +4192,7 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 					staleRTT := matchedDP.lastPongAt.IsZero() || nowPong.Sub(matchedDP.lastPongAt) > e.peerDirectPongTimeoutLocked(ps)+5*time.Second
 					newRTT, needConfirm := updateEWMAWithSpikeDamping(matchedDP.rttMs, rtt, staleRTT, &matchedDP.rttSpikeStreak)
 					matchedDP.rttMs = newRTT
-					if needConfirm && (e.cfg.PowerSave || ps.peerPowerSave) &&
+					if needConfirm && (e.cfg.PowerSave || ps.peerPowerSave || rtt > 2500) &&
 						(matchedDP.lastSpikeConfirmAt.IsZero() || nowPong.Sub(matchedDP.lastSpikeConfirmAt) >= 20*time.Second) {
 						matchedDP.lastSpikeConfirmAt = nowPong
 						go e.scheduleSpikeConfirmPing(fromPub, matchedDP.key, 1500*time.Millisecond)
@@ -4458,12 +4461,20 @@ func (e *Engine) buildPeerExchangeMsg(src *net.UDPAddr) *ControlMsg {
 		if !e.selfWGSymmetricNAT {
 			selfWGEP = e.selfObservedWGEP
 		}
+		selfCtrlEP := e.observedEndpoint
+		if e.cfg.StaticPort && selfCtrlEP != "" {
+			if host, _, err := net.SplitHostPort(selfCtrlEP); err == nil {
+				if lp := int(e.ctrlPort.Load()); lp > 0 {
+					selfCtrlEP = net.JoinHostPort(host, fmt.Sprintf("%d", lp))
+				}
+			}
+		}
 		list = append(list, GossipPeer{
 			PublicKey:          e.wgMgr.PublicKey().Base64(),
 			PQKeyID:            e.pqID.PQKeyID.Base64(),
 			IP:                 e.localIP.String(),
 			Hostname:           e.cfg.Hostname,
-			ControlEndpoint:    e.observedEndpoint,
+			ControlEndpoint:    selfCtrlEP,
 			ObservedWGEndpoint: selfWGEP,
 			WGSymmetricNAT:     e.selfWGSymmetricNAT,
 			RawWGCap:           true,
@@ -6296,9 +6307,11 @@ func (e *Engine) probeAndEvaluateLinks() {
 				canReclaimHealthyRelay = canReclaimHealthyRelay && relaySwitchCooldown && ps.directBetterStreak >= directBetterStreakRequired
 			}
 			// If the current relay died/degraded, fail over to direct immediately UNLESS direct is
-			// currently in stall backoff AND an alternate healthy relay path is available.
+			// currently in stall backoff (or reporting an extreme post-stall >2.5s RTT outlier) AND
+			// an alternate healthy relay path is available.
 			hasAlternateRelay := relayAvailable && !relayPathEqual(bestRelayPath, curPath)
-			canEmergencyFailoverToDirect := !curRelayHealthy && (!directBlockedByBackoff || !hasAlternateRelay)
+			directExtremeRTT := ps.directRTTMs > 2500
+			canEmergencyFailoverToDirect := !curRelayHealthy && ((!directBlockedByBackoff && !directExtremeRTT) || !hasAlternateRelay)
 
 			if directCtrlHealthy && (canEmergencyFailoverToDirect || canReclaimHealthyRelay) {
 				if directIsTLS {
@@ -6974,16 +6987,37 @@ func (e *Engine) recomputePeerObservedWGEPLocked(ps *peerState, now time.Time) {
 }
 
 // updateEWMAWithSpikeDamping updates an EWMA RTT estimate while protecting low-frequency
-// probes (e.g. 30s PowerSave) from single-sample wireless DATA_STALL outliers.
+// probes (e.g. 30s PowerSave) and post-stall reconnects from single-sample wireless outliers.
 func updateEWMAWithSpikeDamping(oldRTT, sampleRTT int64, isStale bool, spikeStreak *int) (int64, bool) {
 	if sampleRTT < 1 {
 		sampleRTT = 1
 	}
-	if oldRTT <= 0 || isStale {
+	if oldRTT <= 0 {
 		if spikeStreak != nil {
 			*spikeStreak = 0
 		}
-		return sampleRTT, false
+		return sampleRTT, sampleRTT > 2500
+	}
+	if isStale {
+		// Even after a probe gap (e.g. 10s Wi-Fi stall), don't let a single 9-12s delayed pong
+		// pollute a previously healthy RTT estimate; damp it and request a fast 1.5s confirmation ping.
+		if oldRTT < 1500 && sampleRTT > 2500 {
+			if spikeStreak != nil {
+				*spikeStreak = 1
+			}
+			capRTT := oldRTT * 2
+			if oldRTT+500 > capRTT {
+				capRTT = oldRTT + 500
+			}
+			if sampleRTT < capRTT {
+				capRTT = sampleRTT
+			}
+			return (oldRTT*6 + capRTT*4) / 10, true
+		}
+		if spikeStreak != nil {
+			*spikeStreak = 0
+		}
+		return sampleRTT, sampleRTT > 2500
 	}
 	if oldRTT > 400 && sampleRTT*3 < oldRTT {
 		if spikeStreak != nil {
@@ -7803,7 +7837,41 @@ func (e *Engine) hasPendingPQForPeerLocked(pk crypto.Key, now time.Time) bool {
 	return false
 }
 
+// allowDirectNATFromRelayLocked returns true if an inbound direct-nat signal (MsgLinkHint
+// or FrameDirectWG) is permitted to transition peer ps out of its current linkMode.
+// When already in "relay", refuse to override an intentional relay_better choice or pull
+// traffic back onto a degraded/lossy/high-RTT direct link (let probeLoop hysteresis reclaim).
+func (e *Engine) allowDirectNATFromRelayLocked(ps *peerState, now time.Time) bool {
+	if ps == nil || ps.linkMode != "relay" {
+		return true
+	}
+	if ps.relayReasonBetter {
+		return false
+	}
+	if !ps.lastLinkSwitch.IsZero() && now.Sub(ps.lastLinkSwitch) < 30*time.Second {
+		return false
+	}
+	if ps.directFailStreak > 0 || ps.directLargeFailStreak >= largeProbeFailThreshold {
+		return false
+	}
+	if ps.directRTTMs > 2500 {
+		return false
+	}
+	directLoss := e.peerDirectLossRateLocked(ps)
+	if e.cfg.PowerSave || ps.peerPowerSave {
+		_, _, slowLoss := e.peerDirectLossAllLocked(ps)
+		directLoss = slowLoss
+	}
+	return directLoss < lossDegradedThreshold
+}
+
 func (e *Engine) isLocalBehindNATLocked() bool {
+	// Nodes configured with --static-port (fixed public IP or 1:1 cloud EIP like Aliyun ECS)
+	// accept inbound UDP on their static WG/control ports even if outbound NAT translates
+	// ephemeral egress ports (e.g. :51831 -> :31241); never treat them as behind NAT!
+	if e.cfg.StaticPort {
+		return false
+	}
 	localPort := int(e.ctrlPort.Load())
 	if e.observedEndpoint == "" || localPort == 0 {
 		return false

@@ -2,6 +2,7 @@ package mesh
 
 import (
 	"net"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -354,5 +355,85 @@ func TestPowerSaveSpikeDampingAndStaleObservedWGEPGuard(t *testing.T) {
 	srv.mu.Unlock()
 	if gotGood != "219.142.146.144:30302" {
 		t.Fatalf("expected matching observedWGEP accepted, got %q", gotGood)
+	}
+}
+
+func TestStaticPortAndLinkHintRelayGuards(t *testing.T) {
+	now := time.Now()
+
+	// 1. StaticPort (1:1 cloud EIP with SNAT outbound port translation like 59.110.138.44:31241)
+	// must NOT flip isLocalBehindNATLocked() to true and must advertise its static control port in gossip.
+	srv, err := NewEngine(Config{
+		PSK:        makeTestKey(235),
+		Subnet:     "192.168.37.0/24",
+		WGPort:     51830,
+		StaticPort: true,
+		DryRunWG:   true,
+		StateDir:   t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	srv.mu.Lock()
+	srv.localIP, _ = netip.ParseAddr("192.168.37.9")
+	srv.ctrlPort.Store(51831)
+	srv.observedEndpoint = "59.110.138.44:31241"
+	behindNAT := srv.isLocalBehindNATLocked()
+	srv.mu.Unlock()
+	if behindNAT {
+		t.Fatalf("StaticPort node with SNAT egress port must NOT be treated as behind NAT")
+	}
+	pex := srv.buildPeerExchangeMsg(nil)
+	if pex == nil || len(pex.Peers) == 0 || pex.Peers[0].ControlEndpoint != "59.110.138.44:51831" {
+		t.Fatalf("StaticPort node must advertise static control port 59.110.138.44:51831, got %+v", pex)
+	}
+
+	// 2. allowDirectNATFromRelayLocked must refuse to pull a peer out of relay when relayReasonBetter,
+	// degraded direct loss, <30s cooldown, or extreme >2.5s RTT outlier is active.
+	peerPub := makeTestKey(236)
+	ps := &peerState{
+		pubKey:            peerPub,
+		ip:                "192.168.37.14",
+		linkMode:          "relay",
+		relayReasonBetter: true,
+		lastLinkSwitch:    now.Add(-2 * time.Minute),
+		directRTTMs:       45,
+	}
+	srv.mu.Lock()
+	if srv.allowDirectNATFromRelayLocked(ps, now) {
+		srv.mu.Unlock()
+		t.Fatalf("must NOT accept MsgLinkHint/FrameDirectWG from relay when relayReasonBetter=true")
+	}
+	ps.relayReasonBetter = false
+	ps.directLoss.observe(true, 1.0, now)
+	ps.directLoss.observe(true, 1.0, now)
+	if srv.allowDirectNATFromRelayLocked(ps, now) {
+		srv.mu.Unlock()
+		t.Fatalf("must NOT accept MsgLinkHint/FrameDirectWG from relay when direct loss is degraded")
+	}
+	ps.directLoss = lossTracker{}
+	ps.directRTTMs = 11294
+	if srv.allowDirectNATFromRelayLocked(ps, now) {
+		srv.mu.Unlock()
+		t.Fatalf("must NOT accept MsgLinkHint/FrameDirectWG from relay when direct RTT is extreme (11294ms)")
+	}
+	ps.directRTTMs = 45
+	ps.lastLinkSwitch = now.Add(-15 * time.Second)
+	if srv.allowDirectNATFromRelayLocked(ps, now) {
+		srv.mu.Unlock()
+		t.Fatalf("must NOT accept MsgLinkHint/FrameDirectWG from relay within 30s cooldown")
+	}
+	ps.lastLinkSwitch = now.Add(-45 * time.Second)
+	if !srv.allowDirectNATFromRelayLocked(ps, now) {
+		srv.mu.Unlock()
+		t.Fatalf("expected clean direct peer after 45s non-relay_better to allow direct-nat recovery")
+	}
+	srv.mu.Unlock()
+
+	// 3. Stale post-stall 11294ms outlier must be damped and request a fast confirm ping.
+	streak := 0
+	rtt, confirm := updateEWMAWithSpikeDamping(45, 11294, true, &streak)
+	if !confirm || streak != 1 || rtt > 500 {
+		t.Fatalf("expected stale post-stall 11294ms pong damped with confirm ping: rtt=%d confirm=%v streak=%d", rtt, confirm, streak)
 	}
 }
