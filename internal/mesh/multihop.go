@@ -106,7 +106,13 @@ func formatRelayPathShort(path []crypto.Key) string {
 func (e *Engine) refreshLocalLSALocked(now time.Time, bumpSeq bool) *storedLSA {
 	selfPub := e.wgMgr.PublicKey()
 	if bumpSeq || e.lsaSeq == 0 {
-		e.lsaSeq++
+		// Seed from Unix seconds (strictly monotonic) so a restarted node's fresh LSA immediately
+		// outranks any pre-restart LSA still circulating in the mesh.
+		if ts := uint64(now.Unix()); ts > e.lsaSeq {
+			e.lsaSeq = ts
+		} else {
+			e.lsaSeq++
+		}
 	}
 	edges := make([]storedLSAEdge, 0, len(e.peers))
 	if e.cfg.AllowRelay && !e.cfg.PowerSave {
@@ -169,8 +175,19 @@ func (e *Engine) refreshLocalLSALocked(now time.Time, bumpSeq bool) *storedLSA {
 	return lsa
 }
 
-// ingestLSAsLocked merges received LSAs from an authenticated peer into e.lsas.
+// ingestLSAsLocked merges received LSAs from an authenticated peer into e.lsas (legacy wrapper without sender pubkey).
 func (e *Engine) ingestLSAsLocked(incoming []NodeLSA, now time.Time) {
+	e.ingestLSAsFromLocked(crypto.Key{}, incoming, now)
+}
+
+// ingestLSAsFromLocked merges received LSAs from authenticated sender `fromPub` into e.lsas.
+// Anti-zombie-LSA rules:
+//  1. Unchanged raw.Seq == existing.seq ONLY refreshes receivedAt when confirmed directly by the LSA's
+//     actual author (fromPub == origin), preventing third-party gossip echo chambers from keeping dead/offline
+//     nodes' LSAs alive forever.
+//  2. Lower raw.Seq < existing.seq is accepted immediately (after 5s) when sent directly by the authenticated
+//     origin (e.g. legacy peer that restarted with seq=1), and otherwise rejected until the existing LSA expires.
+func (e *Engine) ingestLSAsFromLocked(fromPub crypto.Key, incoming []NodeLSA, now time.Time) {
 	if len(incoming) == 0 {
 		return
 	}
@@ -188,13 +205,18 @@ func (e *Engine) ingestLSAsLocked(incoming []NodeLSA, now time.Time) {
 		if err != nil || origin.IsZero() || origin == selfPub {
 			continue
 		}
+		isOrigin := !fromPub.IsZero() && fromPub == origin
 		if existing, ok := e.lsas[origin]; ok {
-			// Accept strictly newer sequence numbers, or refresh after 30s (handles restarted peer whose seq reset to 1).
-			if raw.Seq < existing.seq && now.Sub(existing.receivedAt) < 30*time.Second {
-				continue
-			}
-			if raw.Seq == existing.seq && now.Sub(existing.receivedAt) < 8*time.Second {
-				continue
+			if raw.Seq < existing.seq {
+				if isOrigin && now.Sub(existing.receivedAt) >= 5*time.Second {
+					// Direct authoritative LSA from a restarted origin whose seq reset.
+				} else if now.Sub(existing.receivedAt) < lsaTTL {
+					continue
+				}
+			} else if raw.Seq == existing.seq {
+				if !isOrigin || now.Sub(existing.receivedAt) < 8*time.Second {
+					continue
+				}
 			}
 		} else if len(e.lsas) >= maxLSANodes {
 			// Evict oldest LSA to stay strictly bounded

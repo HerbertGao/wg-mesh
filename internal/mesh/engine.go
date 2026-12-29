@@ -3651,7 +3651,7 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 		}
 		e.mu.Lock()
 		if len(msg.LSAs) > 0 {
-			e.ingestLSAsLocked(msg.LSAs, time.Now())
+			e.ingestLSAsFromLocked(fromPub, msg.LSAs, time.Now())
 		}
 		gossipIPs := make([]string, 0, len(peersSlice))
 		for _, gp := range peersSlice {
@@ -3783,7 +3783,12 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 			}
 			needDirect := !directHealthy && cleanCtrlEP != "" && !e.cfg.DisableDirect && !gossipIPBlocked &&
 				(ps.lastDirectAttempt.IsZero() || !e.isRelayedSessionHealthyLocked(ps, time.Now()))
-			needRelayed := !directHealthy && ps.relayedSession == nil && gp.DirectReachable && viaRelay.IsZero() && time.Since(ps.lastRelayedAttempt) > 4*time.Second
+			// CRITICAL: Only stamp ps.lastRelayedAttempt when gossip will ACTUALLY invoke initiateRelayedHandshake!
+			// Previously, stamping lastRelayedAttempt unconditionally every 4-10s when cleanCtrlEP != "" (Symmetric NAT)
+			// permanently starved probeAndEvaluateLinks()'s 15s flatRelayedRetryInterval, locking peers in pq=pending forever!
+			needRelayed := !directHealthy && ps.relayedSession == nil && gp.DirectReachable && viaRelay.IsZero() &&
+				(e.cfg.DisableDirect || cleanCtrlEP == "" || gossipIPBlocked) &&
+				time.Since(ps.lastRelayedAttempt) > 4*time.Second
 			if needRelayed {
 				ps.lastRelayedAttempt = time.Now()
 			}
@@ -3803,8 +3808,8 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 					e.dialCandidateAddress(ep, "gossip")
 				})
 			}
-			// 2. If direct is disabled or not yet established, ALSO initiate end-to-end PQ handshake via Relay!
-			if needRelayed && (e.cfg.DisableDirect || cleanCtrlEP == "") {
+			// 2. If direct is disabled, unknown, or IP-blocked (Symmetric NAT), immediately initiate PQ handshake via Relay!
+			if needRelayed {
 				targetPK := pk
 				relayPK := fromPub
 				e.submitHandshakeTask(func() {
@@ -4418,7 +4423,7 @@ func (e *Engine) buildRegisterMsg(src *net.UDPAddr) *ControlMsg {
 // ~900-1050 B encrypted) plus compact LSA batches for multi-hop Dijkstra relay routing!
 func (e *Engine) buildPeerExchangeBatches(src *net.UDPAddr) []*ControlMsg {
 	full := e.buildPeerExchangeMsg(src)
-	const maxPeersPerPacket = 3
+	const maxPeersPerPacket = 2
 	var out []*ControlMsg
 	if len(full.Peers) <= maxPeersPerPacket {
 		out = append(out, full)
@@ -6432,14 +6437,13 @@ func (e *Engine) probeAndEvaluateLinks() {
 					ps.betterRelayPathStreak = 0
 				}
 				if ps.betterRelayPathStreak >= relayOptimizeStreakRequired && relaySwitchCooldown {
-					oldRelay := ps.activeRelay
+					// Keep existing healthy ps.relayedSession alive when optimizing data-plane relay path!
+					// Data-plane WG uses independent 0x0B/0x0C circuits over ps.activeRelayPath; wiping
+					// a healthy relayedSession on OPTIMIZE caused needless pq=pending churn and PQ re-handshakes.
 					ps.activeRelay = bestRelay
 					ps.activeRelayPath = cloneKeySlice(bestRelayPath)
 					e.resetRelayProgressLocked(ps, ws, hasWGStats, now)
 					ps.betterRelayPathStreak = 0
-					if ps.relayedSession != nil && ps.relayedSession.viaRelay == oldRelay && oldRelay != bestRelay {
-						ps.relayedSession = nil
-					}
 					ps.lastLinkSwitch = now
 					ps.linkSwitchCount++
 					log.Printf("[link] peer=%s (%s) OPTIMIZE relay:%s (eff=%dms/loss=%.1f%%) -> relay:%s (eff=%dms/loss=%.1f%%)",
@@ -6681,6 +6685,16 @@ func (e *Engine) cleanupExpired() {
 	for pk, ps := range e.peers {
 		if e.isEvictableUnregisteredPeerLocked(ps) && now.Sub(peerActivityTimeLocked(ps)) > unregisteredPeerTTL {
 			delete(e.peers, pk)
+		}
+	}
+	// Evict expired remote LSAs so offline/decommissioned nodes vanish cleanly after lsaTTL.
+	selfPubCleanup := e.wgMgr.PublicKey()
+	for origin, lsa := range e.lsas {
+		if origin == selfPubCleanup {
+			continue
+		}
+		if lsa == nil || now.Sub(lsa.receivedAt) > lsaTTL {
+			delete(e.lsas, origin)
 		}
 	}
 	// Evict expired relay circuits & grace IDs
