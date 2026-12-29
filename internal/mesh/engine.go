@@ -304,6 +304,7 @@ type peerState struct {
 
 	// Direct health & RTT tracking
 	directRTTMs           int64
+	directRTTSpikeStreak  int
 	directLoss            lossTracker
 	wgRxBw                bwTracker
 	wgTxBw                bwTracker
@@ -3831,6 +3832,7 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 				allowFromRelay := ps.linkMode != "relay" || ps.lastLinkSwitch.IsZero() || now.Sub(ps.lastLinkSwitch) >= 12*time.Second
 				if !blockLANDowngrade && directCtrlHealthy && allowFromRelay {
 					if ps.linkMode != "direct-nat" {
+						prevMode := ps.linkMode
 						ps.linkMode = "direct-nat"
 						ps.activeRelay = crypto.Key{}
 						ps.lastLinkSwitch = now
@@ -3841,6 +3843,10 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 							ps.directWGFailedUntil = now.Add(directWGBackoffDuration)
 						}
 						switched = true
+						if err == nil && localProxyEP != "" {
+							log.Printf("[link] peer=%s (%s) SWITCH %s -> direct-nat (endpoint=%s, reason=peer_link_hint)",
+								fromPub.Short(), ps.ip, prevMode, localProxyEP)
+						}
 					}
 					if err == nil && localProxyEP != "" {
 						ps.activeEndpoint = localProxyEP
@@ -4145,11 +4151,13 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 					if rtt < 1 {
 						rtt = 1
 					}
-					if matchedDP.rttMs == 0 || nowPong.Sub(matchedDP.lastPongAt) > 25*time.Second ||
-						(matchedDP.rttMs > 500 && rtt*3 < matchedDP.rttMs) {
-						matchedDP.rttMs = rtt
-					} else {
-						matchedDP.rttMs = (matchedDP.rttMs*7 + rtt*3) / 10
+					staleRTT := matchedDP.lastPongAt.IsZero() || nowPong.Sub(matchedDP.lastPongAt) > e.peerDirectPongTimeoutLocked(ps)+5*time.Second
+					newRTT, needConfirm := updateEWMAWithSpikeDamping(matchedDP.rttMs, rtt, staleRTT, &matchedDP.rttSpikeStreak)
+					matchedDP.rttMs = newRTT
+					if needConfirm && (e.cfg.PowerSave || ps.peerPowerSave) &&
+						(matchedDP.lastSpikeConfirmAt.IsZero() || nowPong.Sub(matchedDP.lastSpikeConfirmAt) >= 20*time.Second) {
+						matchedDP.lastSpikeConfirmAt = nowPong
+						go e.scheduleSpikeConfirmPing(fromPub, matchedDP.key, 1500*time.Millisecond)
 					}
 					if !wasLossCounted {
 						matchedDP.loss.observe(false, largeProbeLossWeight, nowPong)
@@ -4178,11 +4186,13 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 					if rtt < 1 {
 						rtt = 1
 					}
-					if matchedDP.rttMs == 0 || nowPong.Sub(matchedDP.lastPongAt) > 25*time.Second ||
-						(matchedDP.rttMs > 500 && rtt*3 < matchedDP.rttMs) {
-						matchedDP.rttMs = rtt
-					} else {
-						matchedDP.rttMs = (matchedDP.rttMs*7 + rtt*3) / 10
+					staleRTT := matchedDP.lastPongAt.IsZero() || nowPong.Sub(matchedDP.lastPongAt) > e.peerDirectPongTimeoutLocked(ps)+5*time.Second
+					newRTT, needConfirm := updateEWMAWithSpikeDamping(matchedDP.rttMs, rtt, staleRTT, &matchedDP.rttSpikeStreak)
+					matchedDP.rttMs = newRTT
+					if needConfirm && (e.cfg.PowerSave || ps.peerPowerSave) &&
+						(matchedDP.lastSpikeConfirmAt.IsZero() || nowPong.Sub(matchedDP.lastSpikeConfirmAt) >= 20*time.Second) {
+						matchedDP.lastSpikeConfirmAt = nowPong
+						go e.scheduleSpikeConfirmPing(fromPub, matchedDP.key, 1500*time.Millisecond)
 					}
 					if !wasLossCounted {
 						matchedDP.loss.observe(false, smallProbeLossWeight, nowPong)
@@ -4224,12 +4234,8 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 					if rtt < 1 {
 						rtt = 1
 					}
-					if ps.directRTTMs == 0 || nowPong.Sub(ps.lastDirectPong) > e.peerDirectPongTimeoutLocked(ps)+5*time.Second ||
-						(ps.directRTTMs > 500 && rtt*3 < ps.directRTTMs) {
-						ps.directRTTMs = rtt
-					} else {
-						ps.directRTTMs = (ps.directRTTMs*7 + rtt*3) / 10
-					}
+					staleRTT := ps.lastDirectPong.IsZero() || nowPong.Sub(ps.lastDirectPong) > e.peerDirectPongTimeoutLocked(ps)+5*time.Second
+					ps.directRTTMs, _ = updateEWMAWithSpikeDamping(ps.directRTTMs, rtt, staleRTT, &ps.directRTTSpikeStreak)
 					if !wasLossCounted {
 						ps.directLoss.observe(false, largeProbeLossWeight, nowPong)
 					}
@@ -4249,13 +4255,8 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 					if rtt < 1 {
 						rtt = 1
 					}
-					if ps.directRTTMs == 0 || nowPong.Sub(ps.lastDirectPong) > e.peerDirectPongTimeoutLocked(ps)+5*time.Second ||
-						(ps.directRTTMs > 500 && rtt*3 < ps.directRTTMs) {
-						ps.directRTTMs = rtt
-					} else {
-						// Smooth EWMA (70% old, 30% new)
-						ps.directRTTMs = (ps.directRTTMs*7 + rtt*3) / 10
-					}
+					staleRTT := ps.lastDirectPong.IsZero() || nowPong.Sub(ps.lastDirectPong) > e.peerDirectPongTimeoutLocked(ps)+5*time.Second
+					ps.directRTTMs, _ = updateEWMAWithSpikeDamping(ps.directRTTMs, rtt, staleRTT, &ps.directRTTSpikeStreak)
 					if !wasLossCounted {
 						ps.directLoss.observe(false, smallProbeLossWeight, nowPong)
 					}
@@ -6133,7 +6134,14 @@ func (e *Engine) probeAndEvaluateLinks() {
 				}
 			}
 			// 3. If in direct-nat but WG handshake is stale (e.g. peer restarted in direct mode), re-send encrypted MsgLinkHint.
-			if directCtrlHealthy && !e.cfg.DryRunWG && hasWGStats &&
+			// On PowerSave links, idle tunnels intentionally set PersistentKeepalive=0 so LatestHandshake ages naturally;
+			// only re-hint when actively sending WG data or during the initial 30s settle window after switching to direct-nat,
+			// avoiding 15s control wakeups and 2.5m direct-nat<->direct flapping.
+			isPowerSaveLink := e.cfg.PowerSave || ps.peerPowerSave
+			powerSaveNeedsLinkHint := !isPowerSaveLink ||
+				(!ps.lastLinkSwitch.IsZero() && now.Sub(ps.lastLinkSwitch) < 30*time.Second) ||
+				(hasWGStats && ws.TxBytes > ps.directInitTx && !ps.lastWGDataAt.IsZero() && now.Sub(ps.lastWGDataAt) <= 90*time.Second)
+			if directCtrlHealthy && !e.cfg.DryRunWG && hasWGStats && powerSaveNeedsLinkHint &&
 				(ws.LatestHandshake.IsZero() || now.Sub(ws.LatestHandshake) > 2*time.Minute+15*time.Second) &&
 				now.Sub(ps.lastLinkHintSent) >= 15*time.Second {
 				ps.lastLinkHintSent = now
@@ -6801,7 +6809,16 @@ func (e *Engine) computeDirectWGEndpointLocked(ps *peerState) string {
 			return ""
 		}
 		// If BOTH sides are Cone NAT and we have a verified external :51820 mapping for this peer, use it!
+		// Never return a stale observedWGEP whose public IP disagrees with the live authenticated directSession IP
+		// (e.g. after mobile AP switch or multi-IP CGNAT rotation).
 		if !e.selfWGSymmetricNAT && !ps.wgSymmetricNAT && ps.observedWGEP != "" {
+			if ps.directSession != nil && ps.directSession.remoteAddr != nil && ps.directSession.remoteAddr.IP != nil {
+				if liveIP, ok := netip.AddrFromSlice(ps.directSession.remoteAddr.IP.To4()); ok && isPublicGlobalIPv4(liveIP) {
+					if obsAP, err := netip.ParseAddrPort(ps.observedWGEP); err != nil || obsAP.Addr() != liveIP {
+						return ""
+					}
+				}
+			}
 			return ps.observedWGEP
 		}
 		return ""
@@ -6914,6 +6931,12 @@ func (e *Engine) recomputePeerObservedWGEPLocked(ps *peerState, now time.Time) {
 	var latestEP string
 	var latestTS time.Time
 	symmetric := false
+	var livePublicIP netip.Addr
+	if ps.directSession != nil && ps.directSession.remoteAddr != nil && ps.directSession.remoteAddr.IP != nil {
+		if ip4, ok := netip.AddrFromSlice(ps.directSession.remoteAddr.IP.To4()); ok && isPublicGlobalIPv4(ip4) {
+			livePublicIP = ip4
+		}
+	}
 	for obs, ent := range ps.observedWGEPBy {
 		if now.Sub(ent.seenAt) > observedWGEPTTL {
 			delete(ps.observedWGEPBy, obs)
@@ -6921,6 +6944,11 @@ func (e *Engine) recomputePeerObservedWGEPLocked(ps *peerState, now time.Time) {
 		}
 		ap, err := netip.ParseAddrPort(ent.ep)
 		if err != nil || ap.Port() == 0 {
+			delete(ps.observedWGEPBy, obs)
+			continue
+		}
+		if livePublicIP.IsValid() && ap.Addr() != livePublicIP {
+			// Discard stale observed WG endpoints from a previous public egress IP.
 			delete(ps.observedWGEPBy, obs)
 			continue
 		}
@@ -6942,6 +6970,96 @@ func (e *Engine) recomputePeerObservedWGEPLocked(ps *peerState, now time.Time) {
 		ps.observedWGEP = latestEP
 	} else {
 		ps.observedWGEP = ""
+	}
+}
+
+// updateEWMAWithSpikeDamping updates an EWMA RTT estimate while protecting low-frequency
+// probes (e.g. 30s PowerSave) from single-sample wireless DATA_STALL outliers.
+func updateEWMAWithSpikeDamping(oldRTT, sampleRTT int64, isStale bool, spikeStreak *int) (int64, bool) {
+	if sampleRTT < 1 {
+		sampleRTT = 1
+	}
+	if oldRTT <= 0 || isStale {
+		if spikeStreak != nil {
+			*spikeStreak = 0
+		}
+		return sampleRTT, false
+	}
+	if oldRTT > 400 && sampleRTT*3 < oldRTT {
+		if spikeStreak != nil {
+			*spikeStreak = 0
+		}
+		return sampleRTT, false
+	}
+	if oldRTT > 150 && sampleRTT*2 < oldRTT {
+		if spikeStreak != nil {
+			*spikeStreak = 0
+		}
+		return (oldRTT + sampleRTT*2) / 3, false
+	}
+	if sampleRTT > oldRTT*3 && sampleRTT > oldRTT+250 {
+		if spikeStreak != nil && *spikeStreak == 0 {
+			*spikeStreak = 1
+			capRTT := oldRTT * 2
+			if oldRTT+150 > capRTT {
+				capRTT = oldRTT + 150
+			}
+			if sampleRTT < capRTT {
+				capRTT = sampleRTT
+			}
+			return (oldRTT*8 + capRTT*2) / 10, true
+		}
+		if spikeStreak != nil {
+			*spikeStreak++
+		}
+		return (oldRTT*7 + sampleRTT*3) / 10, false
+	}
+	if spikeStreak != nil {
+		*spikeStreak = 0
+	}
+	return (oldRTT*7 + sampleRTT*3) / 10, false
+}
+
+// scheduleSpikeConfirmPing sends one lightweight confirmation MsgPing shortly after an
+// outlier RTT spike on a PowerSave link so transient wireless stalls heal in ~1.5s
+// instead of lingering for 30-90s.
+func (e *Engine) scheduleSpikeConfirmPing(pk crypto.Key, pathKey string, delay time.Duration) {
+	ctx := e.runCtx
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	if ctx != nil {
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return
+		}
+	} else {
+		<-timer.C
+	}
+	e.mu.Lock()
+	ps := e.peers[pk]
+	if ps == nil {
+		e.mu.Unlock()
+		return
+	}
+	dp := ps.directPaths[pathKey]
+	if dp == nil || dp.session == nil || dp.session.sess == nil {
+		e.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	pid := e.pingSeq.Add(1)
+	if dp.pendingPings == nil {
+		dp.pendingPings = make(map[uint64]time.Time)
+	}
+	dp.pendingPings[pid] = now
+	pingFrame, _ := encodeControlFrame(&ControlMsg{Type: MsgPing, PingID: pid, SentUnix: now.UnixNano()})
+	pkt := dp.session.sess.Encrypt(pingFrame)
+	addr := dp.remoteAddr
+	tlsChan := dp.tlsChannelID
+	e.mu.Unlock()
+	if len(pkt) > 0 {
+		e.sendDirectCtrl(addr, tlsChan, pkt)
 	}
 }
 

@@ -286,3 +286,73 @@ func TestPowerSaveModeMinimalHandshakeNoRelayAndRemoteThrottle(t *testing.T) {
 		t.Fatalf("single transient drop on peerPowerSave must not advance relayBetterStreak or switch to relay: streak=%d mode=%s", rbs, lm)
 	}
 }
+
+func TestPowerSaveSpikeDampingAndStaleObservedWGEPGuard(t *testing.T) {
+	// 1. Single wireless DATA_STALL outlier (e.g. 35ms -> 8017ms) must be damped on first occurrence
+	// and request a fast confirmation probe, then recover cleanly when the confirm pong is normal.
+	streak := 0
+	rtt, confirm := updateEWMAWithSpikeDamping(35, 8017, false, &streak)
+	if !confirm || streak != 1 || rtt > 80 {
+		t.Fatalf("expected first outlier damped with confirm probe: rtt=%d confirm=%v streak=%d", rtt, confirm, streak)
+	}
+	rtt2, confirm2 := updateEWMAWithSpikeDamping(rtt, 38, false, &streak)
+	if confirm2 || streak != 0 || rtt2 > 60 {
+		t.Fatalf("expected fast recovery after normal confirm pong: rtt=%d confirm=%v streak=%d", rtt2, confirm2, streak)
+	}
+
+	// If a second consecutive sample confirms real sustained congestion, absorb without confirm spam.
+	rttA, _ := updateEWMAWithSpikeDamping(35, 2000, false, &streak)
+	rttB, confirmB := updateEWMAWithSpikeDamping(rttA, 2000, false, &streak)
+	if confirmB || streak != 2 || rttB <= rttA+200 {
+		t.Fatalf("expected sustained high RTT absorbed on 2nd consecutive spike: rttA=%d rttB=%d confirm=%v streak=%d", rttA, rttB, confirmB, streak)
+	}
+
+	// 2. computeDirectWGEndpointLocked & recomputePeerObservedWGEPLocked must discard stale observedWGEP
+	// whose public IP disagrees with the live directSession IP (multi-IP CGNAT / AP switch).
+	srv, err := NewEngine(Config{
+		PSK:      makeTestKey(229),
+		Subnet:   "192.168.38.0/24",
+		WGPort:   51830,
+		DryRunWG: true,
+		StateDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	now := time.Now()
+	srv.observedEndpoint = "59.110.138.44:41234" // behind 1:1 NAT
+	srv.ctrlPort.Store(51831)
+	peerPub := makeTestKey(230)
+	obsPub := makeTestKey(231)
+	ps := &peerState{
+		pubKey:          peerPub,
+		ip:              "192.168.38.30",
+		peerBehindNAT:   true,
+		controlEndpoint: "219.142.146.144:31315",
+		directSession: &activeSession{
+			remoteAddr: &net.UDPAddr{IP: net.ParseIP("219.142.146.144"), Port: 31315},
+			isDirect:   true,
+		},
+		observedWGEP: "219.142.145.92:8478", // stale old IP!
+		observedWGEPBy: map[crypto.Key]observedWGEPEntry{
+			obsPub: {ep: "219.142.145.92:8478", seenAt: now},
+		},
+	}
+	srv.mu.Lock()
+	if got := srv.computeDirectWGEndpointLocked(ps); got != "" {
+		srv.mu.Unlock()
+		t.Fatalf("expected stale observedWGEP with mismatched IP rejected, got %q", got)
+	}
+	srv.recomputePeerObservedWGEPLocked(ps, now)
+	if ps.observedWGEP != "" || len(ps.observedWGEPBy) != 0 {
+		srv.mu.Unlock()
+		t.Fatalf("expected mismatched observedWGEP purged, got ep=%q len=%d", ps.observedWGEP, len(ps.observedWGEPBy))
+	}
+	// Matching live IP should be accepted normally.
+	srv.recordPeerObservedWGEPLocked(ps, obsPub, "219.142.146.144:30302")
+	gotGood := srv.computeDirectWGEndpointLocked(ps)
+	srv.mu.Unlock()
+	if gotGood != "219.142.146.144:30302" {
+		t.Fatalf("expected matching observedWGEP accepted, got %q", gotGood)
+	}
+}

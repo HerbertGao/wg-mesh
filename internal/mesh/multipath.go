@@ -38,10 +38,12 @@ type directPath struct {
 	createdAt       time.Time
 	lastTxAt        time.Time
 	lastRxAt        time.Time
-	lastPongAt      time.Time
-	lastLargePongAt time.Time
-	rttMs           int64
-	txBytes         uint64
+	lastPongAt         time.Time
+	lastLargePongAt    time.Time
+	rttMs              int64
+	rttSpikeStreak     int
+	lastSpikeConfirmAt time.Time
+	txBytes            uint64
 	rxBytes         uint64
 	txPkts          uint64
 	rxPkts          uint64
