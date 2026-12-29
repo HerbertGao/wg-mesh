@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -14,6 +16,8 @@ type StatusSnapshot struct {
 	Interface          string       `json:"interface"`
 	Subnet             string       `json:"subnet"`
 	LocalIP            string       `json:"local_ip"`
+	Version            string       `json:"version,omitempty"`
+	Commit             string       `json:"commit,omitempty"`
 	PublicKey          string       `json:"public_key"`
 	PQKeyID            string       `json:"pq_key_id"`
 	PQSuite            string       `json:"pq_suite"`
@@ -38,6 +42,7 @@ type StatusSnapshot struct {
 	RelayForwardedPkts uint64       `json:"relay_forwarded_packets"`
 	UDPRebinds         uint64       `json:"udp_rebinds,omitempty"`
 	WGPortRotations    uint64       `json:"wg_port_rotations,omitempty"`
+	NetworkSwitches    uint64       `json:"network_switches,omitempty"`
 	WSL2Mirrored         bool         `json:"wsl2_mirrored,omitempty"`
 	PowerSave            bool         `json:"power_save,omitempty"`
 	ProxyLoopbackIP      string       `json:"proxy_loopback_ip,omitempty"`
@@ -107,6 +112,7 @@ type PeerStatus struct {
 	RelayLossSlowPct  float64  `json:"relay_loss_slow_pct,omitempty"`
 	RelayEffRTTMs     int64    `json:"relay_eff_rtt_ms,omitempty"`
 	WGHandshakeAgo    string   `json:"wg_handshake_ago,omitempty"`
+	WGHandshakeAgeSec int64    `json:"wg_handshake_age_sec"`
 	WGRxBytes         uint64   `json:"wg_rx_bytes"`
 	WGTxBytes         uint64   `json:"wg_tx_bytes"`
 	WGRxBwFastBps     uint64   `json:"wg_rx_bw_fast_bps,omitempty"`
@@ -118,6 +124,7 @@ type PeerStatus struct {
 	LinkSwitchCount   int      `json:"link_switch_count"`
 	PowerSave         bool     `json:"power_save,omitempty"`
 	LastSeenAgo       string   `json:"last_seen_ago"`
+	LastSeenAgeSec    int64    `json:"last_seen_age_sec"`
 }
 
 func (e *Engine) startLocalAPI(ctx context.Context) error {
@@ -145,6 +152,45 @@ func (e *Engine) startLocalAPI(ctx context.Context) error {
 			"bindings":  e.reg.ListBindings(),
 			"conflicts": e.reg.Conflicts(),
 		})
+	})
+	mux.HandleFunc("/metrics/files", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if e.metricsLog == nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"enabled": false})
+			return
+		}
+		st := InspectMetricsDir(e.cfg.MetricsLogDir, e.cfg.MetricsLogInterval, e.cfg.MetricsLogRetention, e.cfg.MetricsLogMaxBytes)
+		_ = json.NewEncoder(w).Encode(st)
+	})
+	mux.HandleFunc("/metrics/history", func(w http.ResponseWriter, r *http.Request) {
+		if e.metricsLog == nil {
+			http.Error(w, "metrics log disabled", http.StatusNotFound)
+			return
+		}
+		q := r.URL.Query()
+		var sinceUnix int64
+		if s := strings.TrimSpace(q.Get("since")); s != "" {
+			if v, err := strconv.ParseInt(s, 10, 64); err == nil && v > 0 {
+				sinceUnix = v
+			}
+		} else {
+			hours := 24.0
+			if h := strings.TrimSpace(q.Get("hours")); h != "" {
+				if v, err := strconv.ParseFloat(h, 64); err == nil && v >= 0 {
+					hours = v
+				}
+			}
+			if hours > 0 {
+				sinceUnix = time.Now().Add(-time.Duration(hours * float64(time.Hour))).Unix()
+			}
+		}
+		wantGzip := q.Get("gzip") == "1" || strings.EqualFold(q.Get("gzip"), "true")
+		if wantGzip {
+			w.Header().Set("Content-Type", "application/gzip")
+		} else {
+			w.Header().Set("Content-Type", "application/x-ndjson")
+		}
+		_, _ = ReadMetricsHistory(e.cfg.MetricsLogDir, sinceUnix, wantGzip, w)
 	})
 
 	srv := &http.Server{Handler: mux}

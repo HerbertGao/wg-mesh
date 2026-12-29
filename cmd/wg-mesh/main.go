@@ -45,6 +45,8 @@ func main() {
 		cmdStatus(os.Args[2:])
 	case "registry":
 		cmdRegistry(os.Args[2:])
+	case "metrics-log":
+		cmdMetricsLog(os.Args[2:])
 	case "tls-probe":
 		cmdTLSProbe(os.Args[2:])
 	case "version", "-v", "--version":
@@ -75,6 +77,9 @@ Usage:
 
   wg-mesh registry [--socket /etc/wg-mesh/wg-mesh.sock]
       Show immutable FCFS IP->PublicKey registry and conflict log.
+
+  wg-mesh metrics-log [--state-dir /etc/wg-mesh] [--dir <path>] [--socket <path>] [--hours 24] [--since <unix_s>] [--gzip] [--out <file>] [--stats]
+      Stream the node's 24-hour rolling RTT/loss/link telemetry JSONL log (or print file stats).
 
   wg-mesh info-hash --psk <PSK> | --psk-file <path> [--subnet 192.168.38.0/24] [--static]
       Display the derived 20-byte BitTorrent info_hash (without revealing the PSK).
@@ -188,6 +193,10 @@ func cmdRun(args []string) {
 	tlsAdvertise := fs.String("tls-advertise", "", "Optional comma-separated public ip:port TLS endpoints to advertise via Gossip (default: auto-detected public IP + --tls-listen port)")
 	preferTLSWAN := fs.Bool("prefer-tls-wan", false, "Prefer REALITY-PSK TLS over UDP on WAN edges (LAN edges remain 0-overhead native UDP)")
 	tlsDataLanes := fs.Int("tls-data-lanes", tlstransport.DefaultDataLanes, "Number of parallel data-plane TCP lanes per TLS peer (1..4)")
+	metricsLogDir := fs.String("metrics-log-dir", "", "Directory for 24h rolling RTT/loss/link JSONL telemetry (default: <state-dir>/metrics-history; set 'off' to disable)")
+	metricsInterval := fs.Duration("metrics-interval", 0, "Telemetry sampling interval (default: 30s, or 60s in --power-save)")
+	metricsRetention := fs.Duration("metrics-retention", 24*time.Hour, "Rolling telemetry log retention duration (default: 24h; set 0s to disable)")
+	metricsMaxBytes := fs.Int64("metrics-max-bytes", 16*1024*1024, "Maximum disk budget in bytes for rolling telemetry logs (default: 16 MiB)")
 	_ = fs.Parse(args)
 
 	explicitFlags := make(map[string]bool)
@@ -268,9 +277,16 @@ func cmdRun(args []string) {
 		TLSListenAddr:      *tlsListen,
 		TLSDestAddr:        *tlsDest,
 		TLSSNI:             *tlsSNI,
-		TLSAdvertiseAddrs:  splitCSV(*tlsAdvertise),
-		PreferTLSWAN:       *preferTLSWAN,
-		TLSDataLanes:       *tlsDataLanes,
+		TLSAdvertiseAddrs:   splitCSV(*tlsAdvertise),
+		PreferTLSWAN:        *preferTLSWAN,
+		TLSDataLanes:        *tlsDataLanes,
+		BuildVersion:        version,
+		BuildCommit:         commit,
+		MetricsLogDir:       *metricsLogDir,
+		MetricsLogInterval:  *metricsInterval,
+		MetricsLogRetention: *metricsRetention,
+		MetricsLogMaxBytes:  *metricsMaxBytes,
+		DisableMetricsLog:   (explicitFlags["metrics-retention"] && *metricsRetention <= 0) || (explicitFlags["metrics-interval"] && *metricsInterval <= 0) || strings.EqualFold(strings.TrimSpace(*metricsLogDir), "off"),
 	}
 
 	eng, err := mesh.NewEngine(cfg)
@@ -422,6 +438,76 @@ func cmdRegistry(args []string) {
 		log.Fatalf("query registry (%s): %v", *sock, err)
 	}
 	fmt.Println(string(body))
+}
+
+func cmdMetricsLog(args []string) {
+	fs := flag.NewFlagSet("metrics-log", flag.ExitOnError)
+	stateDir := fs.String("state-dir", defaultCLIStateDir(), "State directory containing metrics-history/")
+	dir := fs.String("dir", "", "Explicit metrics-history directory (overrides --state-dir)")
+	sock := fs.String("socket", "", "Optional Unix socket path (if set, queries live daemon /metrics/history instead of reading disk)")
+	hours := fs.Float64("hours", 24, "Rolling window in hours to output (0 = all retained files)")
+	since := fs.Int64("since", 0, "Optional Unix timestamp (seconds); overrides --hours")
+	asGzip := fs.Bool("gzip", false, "Emit gzip-compressed NDJSON stream")
+	outPath := fs.String("out", "", "Optional output file path (default: stdout; binary-safe on Windows)")
+	statsOnly := fs.Bool("stats", false, "Output JSON file/size summary instead of log records")
+	_ = fs.Parse(args)
+
+	var out io.Writer = os.Stdout
+	if strings.TrimSpace(*outPath) != "" {
+		if err := os.MkdirAll(filepath.Dir(*outPath), 0o755); err != nil {
+			log.Fatalf("mkdir output dir: %v", err)
+		}
+		f, err := os.OpenFile(*outPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+		if err != nil {
+			log.Fatalf("open output %s: %v", *outPath, err)
+		}
+		defer f.Close()
+		out = f
+	}
+
+	if strings.TrimSpace(*sock) != "" {
+		endpoint := "/metrics/files"
+		if !*statsOnly {
+			if *since > 0 {
+				endpoint = fmt.Sprintf("/metrics/history?since=%d", *since)
+			} else {
+				endpoint = fmt.Sprintf("/metrics/history?hours=%g", *hours)
+			}
+			if *asGzip {
+				endpoint += "&gzip=1"
+			}
+		}
+		body, err := unixHTTPGet(*sock, endpoint)
+		if err != nil {
+			log.Fatalf("query metrics-log (%s%s): %v", *sock, endpoint, err)
+		}
+		if _, err := out.Write(body); err != nil {
+			log.Fatalf("write output: %v", err)
+		}
+		return
+	}
+
+	targetDir := strings.TrimSpace(*dir)
+	if targetDir == "" {
+		targetDir = filepath.Join(*stateDir, "metrics-history")
+	}
+	if *statsOnly {
+		st := mesh.InspectMetricsDir(targetDir, 0, 0, 0)
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(st)
+		return
+	}
+
+	var sinceUnix int64
+	if *since > 0 {
+		sinceUnix = *since
+	} else if *hours > 0 {
+		sinceUnix = time.Now().Add(-time.Duration(*hours * float64(time.Hour))).Unix()
+	}
+	if _, err := mesh.ReadMetricsHistory(targetDir, sinceUnix, *asGzip, out); err != nil {
+		log.Fatalf("read metrics-log (%s): %v", targetDir, err)
+	}
 }
 
 func cmdTLSProbe(args []string) {

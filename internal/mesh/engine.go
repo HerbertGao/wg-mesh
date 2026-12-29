@@ -79,6 +79,15 @@ type Config struct {
 	TLSAdvertiseAddrs []string // optional explicit public ip:port TLS endpoints advertised via Gossip
 	PreferTLSWAN      bool     // optional: prefer direct-tls/relay-tls on WAN edges while keeping LAN native UDP
 	TLSDataLanes      int      // optional: parallel data-plane TLS TCP lanes per peer (default 2, max 4)
+
+	// Build metadata & 24h rolling node telemetry log
+	BuildVersion        string        // optional version string stamped into /status and telemetry logs
+	BuildCommit         string        // optional git commit hash stamped into /status and telemetry logs
+	MetricsLogDir       string        // default "<StateDir>/metrics-history"; set "off" or DisableMetricsLog=true to disable
+	MetricsLogInterval  time.Duration // default 30s (60s in PowerSave)
+	MetricsLogRetention time.Duration // default 24h rolling window
+	MetricsLogMaxBytes  int64         // default 16 MiB hard disk cap
+	DisableMetricsLog   bool          // disable built-in rolling telemetry logger
 }
 
 const (
@@ -179,6 +188,27 @@ func (c *Config) applyDefaults() {
 	}
 	if c.LANDiscoveryPort == 0 {
 		c.LANDiscoveryPort = discovery.DefaultLANDiscoveryPort
+	}
+	if strings.EqualFold(strings.TrimSpace(c.MetricsLogDir), "off") {
+		c.DisableMetricsLog = true
+	}
+	if !c.DisableMetricsLog {
+		if strings.TrimSpace(c.MetricsLogDir) == "" {
+			c.MetricsLogDir = filepath.Join(c.StateDir, "metrics-history")
+		}
+		if c.MetricsLogInterval <= 0 {
+			if c.PowerSave {
+				c.MetricsLogInterval = defaultMetricsLogPowerSaveInterval
+			} else {
+				c.MetricsLogInterval = defaultMetricsLogInterval
+			}
+		}
+		if c.MetricsLogRetention <= 0 {
+			c.MetricsLogRetention = defaultMetricsLogRetention
+		}
+		if c.MetricsLogMaxBytes <= 0 {
+			c.MetricsLogMaxBytes = defaultMetricsLogMaxBytes
+		}
 	}
 }
 
@@ -497,6 +527,8 @@ type Engine struct {
 	tlsEndpointBackoff      map[string]time.Time
 	networkSwitches         atomic.Uint64
 
+	metricsLog *MetricsLogger
+
 	syncCh chan struct{}
 }
 
@@ -602,6 +634,15 @@ func NewEngine(cfg Config) (*Engine, error) {
 		unstablePathMaxRetain: defaultUnstablePathMaxRetain,
 		tlsEndpointBackoff:    make(map[string]time.Time),
 		syncCh:                make(chan struct{}, 1),
+	}
+
+	if !cfg.DisableMetricsLog {
+		ml, err := newMetricsLogger(cfg.MetricsLogDir, cfg.MetricsLogInterval, cfg.MetricsLogRetention, cfg.MetricsLogMaxBytes)
+		if err != nil {
+			log.Printf("[wg-mesh] warn: init metrics logger failed (%v); continuing without rolling metrics log", err)
+		} else {
+			e.metricsLog = ml
+		}
 	}
 
 	// Determine if we already have a persisted or pinned local IP
@@ -973,12 +1014,21 @@ func (e *Engine) Run(ctx context.Context) error {
 	// Immediately register our (pubkey, ip) to any peers discovered during startup!
 	e.broadcastRegisterToAllPeers()
 
-	// Start background loops: syncer, gossip, link monitor & candidate redialer
+	// Start background loops: syncer, gossip, link monitor, candidate redialer & rolling metrics logger
 	go e.wgSyncLoop(ctx)
 	go e.maintenanceLoop(ctx)
+	if e.metricsLog != nil {
+		go e.metricsLog.Run(ctx, e.Status)
+	}
 
 	<-ctx.Done()
 	return nil
+}
+
+func (e *Engine) emitMetricEvent(ev MetricsEvent) {
+	if e != nil && e.metricsLog != nil {
+		e.metricsLog.EmitEvent(ev)
+	}
 }
 
 func (e *Engine) collectOccupiedIPsLocked(minReporters int) []string {
@@ -3428,17 +3478,26 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 		needDirectTLS := false
 		if !viaRelay.IsZero() && (ps.directSession == nil || e.cfg.DisableDirect) {
 			nowReg := time.Now()
-			ps.linkMode = "relay"
-			ps.activeRelay = viaRelay
-			wsReg, okWS := e.wgStatsCache[fromPub.Base64()]
-			e.resetRelayProgressLocked(ps, wsReg, okWS, nowReg)
-			if ent, okIn := e.inboundMultiHopPaths[fromPub]; okIn && nowReg.Sub(ent.lastSeen) <= inboundMultiHopTTL && len(ent.relays) >= 1 && ent.relays[0] == viaRelay {
-				ps.activeRelayPath = cloneKeySlice(ent.relays)
-			} else {
-				ps.activeRelayPath = []crypto.Key{viaRelay}
+			// Never let a periodic MsgRegister arriving on an older relayed control session hijack an
+			// already-active healthy relay path (e.g. after OPTIMIZE relay migrated data plane to a faster relay).
+			curRelayPath := ps.activeRelayPath
+			if len(curRelayPath) == 0 && !ps.activeRelay.IsZero() {
+				curRelayPath = []crypto.Key{ps.activeRelay}
 			}
-			enteredRelayPath = cloneKeySlice(ps.activeRelayPath)
-			enteredRelay = true
+			curRelayHealthy := ps.linkMode == "relay" && len(curRelayPath) > 0 && e.isRelayPathHealthyLocked(fromPub, curRelayPath, nowReg)
+			if !curRelayHealthy {
+				ps.linkMode = "relay"
+				ps.activeRelay = viaRelay
+				wsReg, okWS := e.wgStatsCache[fromPub.Base64()]
+				e.resetRelayProgressLocked(ps, wsReg, okWS, nowReg)
+				if ent, okIn := e.inboundMultiHopPaths[fromPub]; okIn && nowReg.Sub(ent.lastSeen) <= inboundMultiHopTTL && len(ent.relays) >= 1 && ent.relays[0] == viaRelay {
+					ps.activeRelayPath = cloneKeySlice(ent.relays)
+				} else {
+					ps.activeRelayPath = []crypto.Key{viaRelay}
+				}
+				enteredRelayPath = cloneKeySlice(ps.activeRelayPath)
+				enteredRelay = true
+			}
 		} else if viaRelay.IsZero() && tlsChanID != "" && ps.directSession != nil && ps.directSession.tlsChannelID == tlsChanID &&
 			ps.linkMode != "direct-tls" {
 			// Never let a periodic MsgRegister override an active healthy relay, a freshly entered
@@ -6279,6 +6338,16 @@ func (e *Engine) probeAndEvaluateLinks() {
 								log.Printf("[link] peer=%s (%s) CIRCUIT-BREAKER penalizing dead relay:%s (reason=%s, wg_hs=%v, rx=%d, tx_delta=%d); failing over to relay:%s",
 									pk.Short(), ps.ip, formatRelayPathShort(curPath), reasonCB,
 									ws.LatestHandshake.Format(time.RFC3339), ws.RxBytes, ws.TxBytes-ps.relayInitTx, formatRelayPathShort(altPath))
+								e.emitMetricEvent(MetricsEvent{
+									Kind:     "circuit_breaker",
+									PeerIP:   ps.ip,
+									PeerHost: ps.hostname,
+									PeerPub:  pk.Short(),
+									From:     "relay:" + formatRelayPathShort(curPath),
+									To:       "relay:" + formatRelayPathShort(altPath),
+									Reason:   reasonCB,
+									Detail:   fmt.Sprintf("rx=%d tx_delta=%d", ws.RxBytes, ws.TxBytes-ps.relayInitTx),
+								})
 							} else {
 								// Reset baseline so we don't re-penalize every tick when no alternate exists yet
 								e.resetRelayProgressLocked(ps, ws, true, now)
@@ -6417,6 +6486,15 @@ func (e *Engine) probeAndEvaluateLinks() {
 				if !circuitBreakerTriggered {
 					log.Printf("[link] peer=%s (%s) FAILOVER relay:%s -> relay:%s",
 						pk.Short(), ps.ip, formatRelayPathShort(curPath), formatRelayPathShort(bestRelayPath))
+					e.emitMetricEvent(MetricsEvent{
+						Kind:     "relay_failover",
+						PeerIP:   ps.ip,
+						PeerHost: ps.hostname,
+						PeerPub:  pk.Short(),
+						From:     "relay:" + formatRelayPathShort(curPath),
+						To:       "relay:" + formatRelayPathShort(bestRelayPath),
+						Reason:   "relay_unhealthy",
+					})
 				}
 				pathToBuild := cloneKeySlice(bestRelayPath)
 				e.mu.Unlock()
@@ -6450,6 +6528,16 @@ func (e *Engine) probeAndEvaluateLinks() {
 						pk.Short(), ps.ip,
 						formatRelayPathShort(curPath), curRelayScore, lossFloatToPct1(curRelayLoss),
 						formatRelayPathShort(bestRelayPath), bestRelayScore, lossFloatToPct1(bestRelayLoss))
+					e.emitMetricEvent(MetricsEvent{
+						Kind:     "optimize_relay",
+						PeerIP:   ps.ip,
+						PeerHost: ps.hostname,
+						PeerPub:  pk.Short(),
+						From:     "relay:" + formatRelayPathShort(curPath),
+						To:       "relay:" + formatRelayPathShort(bestRelayPath),
+						Reason:   "better_relay_path",
+						Detail:   fmt.Sprintf("eff=%d->%dms loss=%.1f->%.1f%%", curRelayScore, bestRelayScore, lossFloatToPct1(curRelayLoss), lossFloatToPct1(bestRelayLoss)),
+					})
 					pathToBuild := cloneKeySlice(bestRelayPath)
 					e.mu.Unlock()
 					e.requestRelayCircuitPath(pathToBuild, pk)
@@ -6475,6 +6563,15 @@ func (e *Engine) probeAndEvaluateLinks() {
 				ps.lastLinkSwitch = now
 				ps.linkSwitchCount++
 				log.Printf("[link] peer=%s (%s) EXIT dead relay:%s (no healthy direct or relay path)", pk.Short(), ps.ip, oldPathStr)
+				e.emitMetricEvent(MetricsEvent{
+					Kind:     "exit_relay",
+					PeerIP:   ps.ip,
+					PeerHost: ps.hostname,
+					PeerPub:  pk.Short(),
+					From:     "relay:" + oldPathStr,
+					To:       "direct",
+					Reason:   "no_healthy_path",
+				})
 				e.mu.Unlock()
 				continue
 			}
@@ -7332,16 +7429,18 @@ func (e *Engine) Status() StatusSnapshot {
 		pk, _ := crypto.ParseKey(b.PublicKey)
 		ps := e.peers[pk]
 		st := PeerStatus{
-			PublicKey:       b.PublicKey,
-			PQKeyID:         b.PQKeyID,
-			PQState:         "pending",
-			IP:              b.IP,
-			Hostname:        b.Hostname,
-			DirectEndpoint:  b.Endpoint,
-			ControlEndpoint: b.ControlEndpoint,
-			LinkMode:        "direct",
-			ActiveEndpoint:  b.Endpoint,
-			LastSeenAgo:     time.Since(b.LastSeen).Round(time.Second).String(),
+			PublicKey:         b.PublicKey,
+			PQKeyID:           b.PQKeyID,
+			PQState:           "pending",
+			IP:                b.IP,
+			Hostname:          b.Hostname,
+			DirectEndpoint:    b.Endpoint,
+			ControlEndpoint:   b.ControlEndpoint,
+			LinkMode:          "direct",
+			ActiveEndpoint:    b.Endpoint,
+			WGHandshakeAgeSec: -1,
+			LastSeenAgo:       time.Since(b.LastSeen).Round(time.Second).String(),
+			LastSeenAgeSec:    int64(time.Since(b.LastSeen).Seconds()),
 		}
 		if ps != nil {
 			if !ps.pqKeyID.IsZero() {
@@ -7380,7 +7479,12 @@ func (e *Engine) Status() StatusSnapshot {
 			st.LinkBwSlowBps = ps.linkBw.slowRateAt(nowStPeer)
 			st.LinkSwitchCount = ps.linkSwitchCount
 			if !ps.lastSeen.IsZero() {
-				st.LastSeenAgo = time.Since(ps.lastSeen).Round(time.Second).String()
+				seenDur := time.Since(ps.lastSeen)
+				if seenDur < 0 {
+					seenDur = 0
+				}
+				st.LastSeenAgo = seenDur.Round(time.Second).String()
+				st.LastSeenAgeSec = int64(seenDur.Seconds())
 			}
 			if ps.linkMode == "relay" && !ps.activeRelay.IsZero() {
 				path := ps.activeRelayPath
@@ -7480,7 +7584,12 @@ func (e *Engine) Status() StatusSnapshot {
 		}
 		if ws, ok := wgStats[b.PublicKey]; ok {
 			if !ws.LatestHandshake.IsZero() {
-				st.WGHandshakeAgo = time.Since(ws.LatestHandshake).Round(time.Second).String()
+				hsDur := time.Since(ws.LatestHandshake)
+				if hsDur < 0 {
+					hsDur = 0
+				}
+				st.WGHandshakeAgo = hsDur.Round(time.Second).String()
+				st.WGHandshakeAgeSec = int64(hsDur.Seconds())
 			}
 			if st.LinkMode == "direct" && ws.Endpoint != "" {
 				st.ActiveEndpoint = ws.Endpoint
@@ -7501,6 +7610,8 @@ func (e *Engine) Status() StatusSnapshot {
 		Interface:          e.wgMgr.InterfaceName(),
 		Subnet:             e.cfg.Subnet,
 		LocalIP:            localIPStr,
+		Version:            e.cfg.BuildVersion,
+		Commit:             e.cfg.BuildCommit,
 		PublicKey:          localPubB64,
 		PQKeyID:            e.pqID.PQKeyID.Base64(),
 		PQSuite:            crypto.PQSuiteName,
@@ -7525,6 +7636,7 @@ func (e *Engine) Status() StatusSnapshot {
 		RelayForwardedPkts: e.relayForwarded.Load(),
 		UDPRebinds:         e.udpRebinds.Load(),
 		WGPortRotations:    e.wgPortRotations.Load(),
+		NetworkSwitches:    e.networkSwitches.Load(),
 		WSL2Mirrored:         e.wsl2Mirrored,
 		PowerSave:            e.cfg.PowerSave,
 		ProxyLoopbackIP:      e.relays.LoopbackIP(),

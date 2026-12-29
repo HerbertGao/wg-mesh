@@ -287,6 +287,11 @@ func (e *Engine) handleNetworkSwitch(reason string, egressChanged bool) {
 	e.networkSwitches.Add(1)
 	log.Printf("[roam] network recovery triggered (reason=%s, egress_changed=%v, closed_outbound_tls=%d, redial_udp=%d, redial_tls=%d)",
 		reason, egressChanged, closedTLS, len(udpTargets), len(tlsTargets))
+	e.emitMetricEvent(MetricsEvent{
+		Kind:   "net_switch",
+		Reason: reason,
+		Detail: fmt.Sprintf("egress_changed=%v closed_tls=%d redial_udp=%d redial_tls=%d", egressChanged, closedTLS, len(udpTargets), len(tlsTargets)),
+	})
 
 	if egressChanged {
 		go e.maybeRotateWGListenPort("network-switch:" + reason)

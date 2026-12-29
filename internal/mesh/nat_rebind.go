@@ -675,6 +675,11 @@ func (e *Engine) promoteCanaryUDPConn(
 	e.ctrlPort.Store(uint32(newPort))
 	e.udpRebinds.Add(1)
 	e.markDirectCtrlRx()
+	e.emitMetricEvent(MetricsEvent{
+		Kind:   "nat_rebind",
+		To:     fmt.Sprintf(":%d", newPort),
+		Reason: "nat_blackhole_canary",
+	})
 
 	// Closing oldConn immediately wakes udpReadLoop so it switches to reading from newConn.
 	if oldConn != nil && oldConn != newConn {
@@ -849,6 +854,12 @@ func (e *Engine) maybeRotateWGListenPort(reason string) {
 	}
 	e.wgPortRotations.Add(1)
 	log.Printf("[nat] rotated WireGuard ListenPort :%d -> :%d (reason=%s) to bypass stale NAT conntrack", oldPort, newPort, reason)
+	e.emitMetricEvent(MetricsEvent{
+		Kind:   "wg_port_rotate",
+		From:   fmt.Sprintf(":%d", oldPort),
+		To:     fmt.Sprintf(":%d", newPort),
+		Reason: reason,
+	})
 
 	e.triggerWGSync()
 	e.broadcastRegisterToAllPeers()
