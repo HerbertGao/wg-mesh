@@ -1,6 +1,6 @@
 module github.com/vincent-163/wg-mesh
 
-go 1.26.0
+go 1.26.12
 
 require (
 	github.com/katzenpost/circl v1.3.8-0.20260413165442-e2d217fd59f5

@@ -10,8 +10,21 @@ import (
 	"path/filepath"
 	"time"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 )
+
+// redirectStderrToLogFile points Windows STD_ERROR_HANDLE at lf so Go runtime.winthrow
+// (which writes to fd 2 via GetStdHandle and bypasses debug.SetCrashOutput when m.dying==0)
+// still captures full exception details and stack traces in Windows Service logs.
+func redirectStderrToLogFile(lf *os.File) {
+	if lf == nil {
+		return
+	}
+	if err := windows.SetStdHandle(windows.STD_ERROR_HANDLE, windows.Handle(lf.Fd())); err != nil {
+		log.Printf("[wg-mesh] warn: SetStdHandle(STD_ERROR_HANDLE): %v", err)
+	}
+}
 
 func defaultCLIStateDir() string {
 	if pd := os.Getenv("ProgramData"); pd != "" {

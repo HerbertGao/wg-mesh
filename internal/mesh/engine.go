@@ -5569,10 +5569,11 @@ func (e *Engine) probeAndEvaluateLinks() {
 		} else if !peerRecentlyActive3c || powerSaveIdleRelayed {
 			tlsFallbackIntv = powerSaveIdleDirectRecoveryIntv
 		}
-		needTLSFallback := len(ps.tlsEndpoints) > 0 && !directIsLANNow &&
+		hasHealthyTLS := e.hasHealthyTLSPathLocked(ps, now)
+		needTLSFallback := len(ps.tlsEndpoints) > 0 && !directIsLANNow && !hasHealthyTLS &&
 			!(e.cfg.PowerSave && ps.lastSeen.IsZero() && now.Sub(e.startedAt) > 45*time.Second) && (
 			(!directCtrlHealthy && tlsCooldownReady && (ps.directFailStreak >= 3 || directLargeDegraded || ps.directSession == nil)) ||
-				(ps.linkMode == "relay" && !(directIsTLSNow && directCtrlHealthy) && tlsCooldownReady) ||
+				(ps.linkMode == "relay" && tlsCooldownReady) ||
 				(e.cfg.PreferTLSWAN && !directIsTLSNow) ||
 				(directIsTLSNow && !directCtrlHealthy && tlsCooldownReady))
 		if needTLSFallback && (ps.lastTLSAttempt.IsZero() || now.Sub(ps.lastTLSAttempt) >= tlsFallbackIntv) {

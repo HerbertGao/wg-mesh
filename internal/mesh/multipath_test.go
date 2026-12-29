@@ -1523,3 +1523,79 @@ func TestLSASkipsStalledDirectAndJitterPreservesTLS(t *testing.T) {
 		t.Fatalf("expected incoming UDP path to be added as redundant standby in directPaths")
 	}
 }
+
+func TestHasHealthyTLSPathLocked_StandbyPreventsRedundantFallback(t *testing.T) {
+	psk, err := crypto.GeneratePSK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := NewEngine(Config{
+		PSK:                   psk,
+		Hostname:              "standby-tls-guard",
+		Subnet:                "192.168.37.0/24",
+		StateDir:              t.TempDir(),
+		DryRunWG:              true,
+		AllowRelay:            true,
+		AllowPrivateDiscovery: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.relays.Close()
+
+	now := time.Now()
+	peerPK := makeTestKey(211)
+
+	eng.mu.Lock()
+	defer eng.mu.Unlock()
+
+	ps := eng.getOrCreatePeerLocked(peerPK)
+	ps.ip = "192.168.37.28"
+	ps.linkMode = "relay"
+	ps.tlsEndpoints = []string{"101.32.101.46:443"}
+
+	// Primary directSession is UDP while a healthy standby TLS path exists in ps.directPaths.
+	udpSess := &activeSession{
+		sess:       &crypto.TransportSession{RemotePub: peerPK, LocalIndex: 9301, IsPQFull: true, CreatedAt: now},
+		remoteAddr: &net.UDPAddr{IP: net.IPv4(101, 32, 101, 46), Port: 51831},
+		isDirect:   true,
+		lastUsed:   now,
+	}
+	tlsSess := &activeSession{
+		sess:         &crypto.TransportSession{RemotePub: peerPK, LocalIndex: 9302, IsPQFull: true, CreatedAt: now},
+		tlsChannelID: "out:101.32.101.46:443",
+		isDirect:     true,
+		lastUsed:     now,
+	}
+	ps.directSession = udpSess
+	ps.lastDirectPong = now
+	eng.upsertDirectPathLocked(ps, udpSess, now)
+	tlsDP, _ := eng.upsertDirectPathLocked(ps, tlsSess, now)
+	tlsDP.lastPongAt = now
+	tlsDP.largeOK = true
+
+	if !eng.hasHealthyTLSPathLocked(ps, now) {
+		t.Fatalf("expected hasHealthyTLSPathLocked=true when healthy TLS standby exists alongside UDP primary")
+	}
+
+	// Mark standby TLS path unstable -> must report false so tls-fallback can dial a fresh path.
+	tlsDP.unstable = true
+	if eng.hasHealthyTLSPathLocked(ps, now) {
+		t.Fatalf("expected hasHealthyTLSPathLocked=false once standby TLS path is marked unstable")
+	}
+
+	// Primary TLS path degraded via ps.directFailStreak>=4 -> must report false even if its mirrored dp has failStreak=0.
+	tlsDP.unstable = false
+	ps.directSession = tlsSess
+	ps.directFailStreak = 4
+	if eng.hasHealthyTLSPathLocked(ps, now) {
+		t.Fatalf("expected hasHealthyTLSPathLocked=false when primary TLS directFailStreak=4 and no other healthy standby exists")
+	}
+
+	// Restore primary TLS health -> true.
+	ps.directFailStreak = 0
+	ps.directLargeFailStreak = 0
+	if !eng.hasHealthyTLSPathLocked(ps, now) {
+		t.Fatalf("expected hasHealthyTLSPathLocked=true for healthy primary TLS session")
+	}
+}

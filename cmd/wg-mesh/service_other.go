@@ -4,10 +4,13 @@ package main
 
 import (
 	"context"
+	"os"
 	"os/signal"
 	"path/filepath"
 	"syscall"
 )
+
+func redirectStderrToLogFile(_ *os.File) {}
 
 func defaultCLIStateDir() string {
 	return "/etc/wg-mesh"

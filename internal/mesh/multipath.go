@@ -170,6 +170,32 @@ func (e *Engine) isDirectPathHealthyLocked(dp *directPath, now time.Time) bool {
 	return true
 }
 
+// hasHealthyTLSPathLocked returns true if the peer already has a healthy REALITY-PSK TLS path,
+// either as the active primary directSession or as an active healthy standby in ps.directPaths.
+func (e *Engine) hasHealthyTLSPathLocked(ps *peerState, now time.Time) bool {
+	if ps == nil {
+		return false
+	}
+	primaryKey := directPathKeyForSession(ps.directSession)
+	if ps.directSession != nil && ps.directSession.tlsChannelID != "" &&
+		ps.directSession.sess != nil && !ps.directSession.sess.IsExpired() &&
+		!ps.lastDirectPong.IsZero() && now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) &&
+		ps.directFailStreak < 4 && ps.directLargeFailStreak < largeProbeFailThreshold {
+		if m := e.tlsMgr.Load(); m == nil || m.HasActiveChannel(ps.directSession.tlsChannelID) {
+			return true
+		}
+	}
+	for k, dp := range ps.directPaths {
+		if k == primaryKey {
+			continue
+		}
+		if dp != nil && dp.transport == "tls" && e.isDirectPathHealthyLocked(dp, now) {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *Engine) ensureDirectPathsMapLocked(ps *peerState, now time.Time) {
 	if ps == nil {
 		return

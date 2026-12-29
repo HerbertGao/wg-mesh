@@ -219,6 +219,7 @@ func cmdRun(args []string) {
 		}
 		defer lf.Close()
 		log.SetOutput(lf)
+		redirectStderrToLogFile(lf)
 		if err := debug.SetCrashOutput(lf, debug.CrashOptions{}); err != nil {
 			log.Printf("[wg-mesh] warn: SetCrashOutput(%s): %v", *logFile, err)
 		}
