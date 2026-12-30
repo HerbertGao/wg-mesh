@@ -314,7 +314,7 @@ func (e *Engine) Topology() TopologySnapshot {
 		}
 		peerB64 := pk.Base64()
 		pIP, pHost := labelOf(peerB64)
-		nat := ps.peerBehindNAT || e.isPrivateLANAddr(ps.directSession.remoteAddr)
+		nat := e.isPeerBehindNATForRoutingLocked(pk, ps, now)
 		loss, lossFast, lossSlow := e.peerDirectLossAllLocked(ps)
 		bwFast := ps.linkBw.fastRateAt(now)
 		bwSlow := ps.linkBw.slowRateAt(now)
@@ -628,7 +628,7 @@ func (e *Engine) Topology() TopologySnapshot {
 			ri.AllowRelay = lsa.allowRelay
 			ri.MultiHopCap = lsa.multiHopCap
 		} else if ps != nil {
-			ri.BehindNAT = ps.peerBehindNAT
+			ri.BehindNAT = e.isPeerBehindNATForRoutingLocked(pk, ps, now)
 			ri.MultiHopCap = ps.multiHopCap
 		}
 

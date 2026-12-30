@@ -468,3 +468,193 @@ func TestMultiHopLegacyDestinationDowngrade(t *testing.T) {
 		return aHasB && bHasA
 	})
 }
+
+// TestOutboundPublicTLSClearsStalePeerBehindNATRoutingPenalty reproduces the production s500->tokyo->ali
+// domestic detour where a transient SNATted UDP packet poisoned ps.peerBehindNAT=true for a public VPS
+// (ali), and after promoting outbound TLS (out:59.110.138.44:443) and evicting UDP, the stale flag
+// permanently slapped +250ms relayNATPenaltyMs onto 1-hop ali (36+250+35=321ms > tokyo->ali 258ms).
+func TestOutboundPublicTLSClearsStalePeerBehindNATRoutingPenalty(t *testing.T) {
+	psk, err := crypto.GeneratePSK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := NewEngine(Config{
+		PSK:        psk,
+		Hostname:   "s500-test",
+		StateDir:   t.TempDir(),
+		DryRunWG:   true,
+		AllowRelay: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	ali := makeTestKey(31)
+	tokyo := makeTestKey(32)
+	target := makeTestKey(33)
+	inPubVPS := makeTestKey(34)
+	inNATClient := makeTestKey(35)
+	dummySess := &crypto.TransportSession{}
+
+	eng.mu.Lock()
+	psAli := eng.getOrCreatePeerLocked(ali)
+	psAli.directSession = &activeSession{
+		sess:      dummySess,
+		tlsChannelID: "out:59.110.138.44:443#a0a6dcf2",
+		isDirect:  true,
+		lastUsed:  now,
+	}
+	psAli.lastDirectPong = now
+	psAli.directRTTMs = 36
+	psAli.peerBehindNAT = true // Stale flag left over from an evicted SNATted UDP packet!
+	psAli.multiHopCap = true
+
+	psTokyo := eng.getOrCreatePeerLocked(tokyo)
+	psTokyo.directSession = &activeSession{
+		sess:      dummySess,
+		tlsChannelID: "out:101.32.101.46:443",
+		isDirect:  true,
+		lastUsed:  now,
+	}
+	psTokyo.lastDirectPong = now
+	psTokyo.directRTTMs = 143
+	psTokyo.multiHopCap = true
+
+	eng.lsas[ali] = &storedLSA{
+		originPub: ali, seq: 1, allowRelay: true, multiHopCap: true, behindNAT: false, receivedAt: now,
+		edges: []storedLSAEdge{{peerPub: target, rttMs: 35}},
+	}
+	eng.lsas[tokyo] = &storedLSA{
+		originPub: tokyo, seq: 1, allowRelay: true, multiHopCap: true, behindNAT: false, receivedAt: now,
+		edges: []storedLSAEdge{{peerPub: ali, rttMs: 65}},
+	}
+
+	// 1. Outbound public TLS must NEVER incur +250ms NAT penalty -> 1-hop [ali] (71ms) beats [tokyo, ali] (258ms)!
+	if eng.isPeerBehindNATForRoutingLocked(ali, psAli, now) {
+		t.Fatalf("expected outbound public TLS peer to NOT be treated as behind NAT")
+	}
+	path, score, raw := eng.selectBestRelayPathLocked(target, now)
+	if !relayPathEqual(path, []crypto.Key{ali}) {
+		t.Fatalf("expected direct 1-hop [ali], got %s (score=%d raw=%d)", formatRelayPathShort(path), score, raw)
+	}
+	if score != 71 || raw != 71 {
+		t.Fatalf("expected score=71 raw=71 (no +250ms NAT penalty), got score=%d raw=%d", score, raw)
+	}
+	evalRTT, evalScore, _ := eng.estimateRelayPathMetricsLocked(target, []crypto.Key{ali}, now)
+	if evalRTT != 71 || evalScore != 71 {
+		t.Fatalf("estimateRelayPathMetricsLocked([ali]) = rtt:%d score:%d, want 71/71", evalRTT, evalScore)
+	}
+
+	// 2. syncPrimaryMirrorLocked on outbound public TLS clears stale ps.peerBehindNAT.
+	eng.syncPrimaryMirrorLocked(psAli, &directPath{
+		key:          "tls:out:59.110.138.44:443",
+		transport:    "tls",
+		tlsChannelID: "out:59.110.138.44:443",
+		session:      psAli.directSession,
+		lastPongAt:   now,
+		rttMs:        36,
+	})
+	if psAli.peerBehindNAT {
+		t.Fatalf("expected syncPrimaryMirrorLocked on outbound public TLS to clear stale peerBehindNAT")
+	}
+
+	// 3. Inbound TLS trusts peer's fresh authoritative LSA behindNAT flag.
+	psInPub := eng.getOrCreatePeerLocked(inPubVPS)
+	psInPub.directSession = &activeSession{sess: dummySess, tlsChannelID: "in:abcdef1234", isDirect: true, lastUsed: now}
+	psInPub.peerBehindNAT = true
+	eng.lsas[inPubVPS] = &storedLSA{originPub: inPubVPS, seq: 1, allowRelay: true, behindNAT: false, receivedAt: now}
+	if eng.isPeerBehindNATForRoutingLocked(inPubVPS, psInPub, now) {
+		t.Fatalf("expected inbound TLS peer with fresh LSA behindNAT=false to not be penalized")
+	}
+
+	psInNAT := eng.getOrCreatePeerLocked(inNATClient)
+	psInNAT.directSession = &activeSession{sess: dummySess, tlsChannelID: "in:99887766", isDirect: true, lastUsed: now}
+	psInNAT.peerBehindNAT = false
+	eng.lsas[inNATClient] = &storedLSA{originPub: inNATClient, seq: 1, allowRelay: true, behindNAT: true, receivedAt: now}
+	if !eng.isPeerBehindNATForRoutingLocked(inNATClient, psInNAT, now) {
+		t.Fatalf("expected inbound TLS peer with fresh LSA behindNAT=true to stay penalized")
+	}
+
+	// 4. Outbound TLS to a private LAN IP must NOT be classified as outbound public TLS.
+	if eng.isOutboundPublicTLSChan("out:192.168.1.5:443") || eng.isOutboundPublicTLSChan("out:127.0.0.1:443") {
+		t.Fatalf("private/loopback TLS targets must not be classified as outbound public TLS")
+	}
+	eng.mu.Unlock()
+}
+
+// TestStrayNonPrimaryUDPDoesNotTriggerPublicIPChangeOnActiveTLS verifies that a stray/SNATted
+// UDP packet from an ephemeral port (e.g. 190.104.116.137:25665) arriving while the peer already
+// has a healthy outbound direct-tls session does NOT poison observedEndpoint or trigger a false
+// public-ip-changed roaming teardown.
+func TestStrayNonPrimaryUDPDoesNotTriggerPublicIPChangeOnActiveTLS(t *testing.T) {
+	psk, err := crypto.GeneratePSK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := startNATTestEngine(t, Config{
+		PSK:                  psk,
+		Subnet:               "192.168.96.0/24",
+		Interface:            "wg-strayudp",
+		StateDir:             t.TempDir(),
+		Hostname:             "s500-stray-test",
+		ControlPort:          0,
+		WGPort:               58970,
+		PinnedIP:             "192.168.96.2",
+		DryRunWG:             true,
+		EnableDHT:            false,
+		EnableTracker:        false,
+		EnableLANDiscovery:   false,
+		WGPortRotateCooldown: 50 * time.Millisecond,
+	}, false)
+
+	_, tokyoPub, _ := crypto.GenerateKeyPair()
+	_, tokyoPQID, _ := crypto.GenerateKeyPair()
+	now := time.Now()
+	tlsChan := "out:101.32.101.46:443"
+
+	node.mu.Lock()
+	psTokyo := node.getOrCreatePeerLocked(tokyoPub)
+	psTokyo.remoteCtrlPort = 51831
+	psTokyo.directSession = &activeSession{
+		sess:      &crypto.TransportSession{},
+		tlsChannelID: tlsChan,
+		isDirect:  true,
+		lastUsed:  now,
+	}
+	psTokyo.lastDirectPong = now
+	node.mu.Unlock()
+
+	// Baseline ObservedAddress arrives over the healthy active TLS channel.
+	node.handleControlMsgOn(tokyoPub, tokyoPQID, nil, tlsChan, crypto.Key{}, &ControlMsg{
+		Type:            MsgRegisterAck,
+		ObservedAddress: "180.173.121.243:51831",
+	})
+
+	// Stray SNATted UDP packet from a translated port reports a bogus proxy IP -> MUST be ignored!
+	straySrc := &net.UDPAddr{IP: net.ParseIP("190.104.116.137"), Port: 25665}
+	node.handleControlMsgOn(tokyoPub, tokyoPQID, straySrc, "", crypto.Key{}, &ControlMsg{
+		Type:            MsgRegisterAck,
+		ObservedAddress: "190.104.112.148:3319",
+	})
+	time.Sleep(100 * time.Millisecond)
+
+	if node.Status().WGPortRotations != 0 {
+		t.Fatalf("stray non-primary UDP packet falsely triggered WG rotation: %d", node.Status().WGPortRotations)
+	}
+	node.mu.Lock()
+	obsAfterStray := node.observedEndpoint
+	node.mu.Unlock()
+	if obsAfterStray != "180.173.121.243:51831" {
+		t.Fatalf("observedEndpoint poisoned by stray UDP packet: got %q, want 180.173.121.243:51831", obsAfterStray)
+	}
+
+	// Genuine ObservedAddress change over the active TLS channel MUST still trigger rotation!
+	node.handleControlMsgOn(tokyoPub, tokyoPQID, nil, tlsChan, crypto.Key{}, &ControlMsg{
+		Type:            MsgRegisterAck,
+		ObservedAddress: "203.0.113.99:51831",
+	})
+	waitUntil(t, 5*time.Second, "genuine TLS ObservedAddress change rotates WG ListenPort", func() bool {
+		return node.Status().WGPortRotations == 1
+	})
+}

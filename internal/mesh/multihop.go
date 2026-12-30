@@ -2,6 +2,7 @@ package mesh
 
 import (
 	"log"
+	"net"
 	"sort"
 	"strings"
 	"time"
@@ -144,7 +145,7 @@ func (e *Engine) refreshLocalLSALocked(now time.Time, bumpSeq bool) *storedLSA {
 				lossSlowBP: lossFloatToBP(slowLoss),
 				bwFastBps:  ps.linkBw.fastRateAt(now),
 				bwSlowBps:  ps.linkBw.slowRateAt(now),
-				nat:        ps.peerBehindNAT || e.isPrivateLANAddr(ps.directSession.remoteAddr),
+				nat:        e.isPeerBehindNATForRoutingLocked(pk, ps, now),
 			})
 		}
 	}
@@ -420,6 +421,53 @@ func (e *Engine) penalizeRelayPathLocked(ps *peerState, path []crypto.Key, now t
 	}
 }
 
+// isOutboundPublicTLSChan reports whether tlsChanID represents an outbound TLS-REALITY channel
+// dialed directly to a public (non-LAN, non-loopback) IP address (e.g. "out:59.110.138.44:443"
+// or "out:59.110.138.44:443#a0a6dcf2"). Such peers are publicly reachable servers, not behind NAT.
+func (e *Engine) isOutboundPublicTLSChan(tlsChanID string) bool {
+	if !strings.HasPrefix(tlsChanID, "out:") {
+		return false
+	}
+	ep := strings.TrimPrefix(tlsChanID, "out:")
+	if idx := strings.IndexByte(ep, '#'); idx >= 0 {
+		ep = ep[:idx]
+	}
+	host, _, err := net.SplitHostPort(ep)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || ip.IsLoopback() || e.isPrivateLANIP(ip) {
+		return false
+	}
+	return true
+}
+
+// isPeerBehindNATForRoutingLocked determines whether a directly connected neighbor should incur
+// the relay NAT penalty (+relayNATPenaltyMs) in LSA/Dijkstra routing.
+// Crucially, once a peer is reached over an outbound public TLS-REALITY channel (out:<publicIP>:443),
+// a stale/evicted SNATted UDP packet's peerBehindNAT=true must NEVER keep penalizing it with +250ms
+// and forcing domestic traffic to detour via a 2-hop overseas relay (e.g. s500->tokyo->ali).
+func (e *Engine) isPeerBehindNATForRoutingLocked(pk crypto.Key, ps *peerState, now time.Time) bool {
+	if ps == nil {
+		return false
+	}
+	if ps.directSession != nil {
+		if e.isPrivateLANAddr(ps.directSession.remoteAddr) {
+			return true
+		}
+		if e.isOutboundPublicTLSChan(ps.directSession.tlsChannelID) {
+			return false
+		}
+		if ps.directSession.tlsChannelID != "" {
+			if lsa, ok := e.lsas[pk]; ok && lsa != nil && now.Sub(lsa.receivedAt) <= lsaTTL {
+				return lsa.behindNAT
+			}
+		}
+	}
+	return ps.peerBehindNAT
+}
+
 // selectBestRelayPath computes the optimal 1..MaxMultiHopRelays relay path from self to targetPub
 // using Dijkstra over local direct neighbors + LSA graph + legacy 1-hop relayCandidates.
 // Returns (relayPath, compositeScoreMs, rawRTTMs). relayPath excludes self and targetPub.
@@ -506,7 +554,7 @@ func (e *Engine) selectBestRelayPathWithLossLocked(targetPub crypto.Key, now tim
 			hop1 = 10
 		}
 		hop1Loss := e.peerDirectLossRateLocked(rps)
-		behindNAT := rps.peerBehindNAT || e.isPrivateLANAddr(rps.directSession.remoteAddr)
+		behindNAT := e.isPeerBehindNATForRoutingLocked(rPub, rps, now)
 		if rps.peerPowerSave {
 			continue
 		}
@@ -873,11 +921,7 @@ func (e *Engine) estimateRelayPathMetricsLocked(targetPub crypto.Key, relayPath 
 			hop1RTT = rps.directRTTMs
 		}
 		hop1Loss = e.peerDirectLossRateLocked(rps)
-		if rps.directSession != nil {
-			hop1NAT = rps.peerBehindNAT || e.isPrivateLANAddr(rps.directSession.remoteAddr)
-		} else {
-			hop1NAT = rps.peerBehindNAT
-		}
+		hop1NAT = e.isPeerBehindNATForRoutingLocked(relayPath[0], rps, now)
 	}
 	totalRTT += hop1RTT
 	totalScore += effectiveEdgeCostMs(hop1RTT, hop1Loss)

@@ -471,6 +471,9 @@ func (e *Engine) syncPrimaryMirrorLocked(ps *peerState, primary *directPath) {
 		if !e.isPrivateLANIP(primary.remoteAddr.IP) {
 			ps.wanEndpoint = primary.remoteAddr.String()
 		}
+	} else if primary.transport == "tls" && e.isOutboundPublicTLSChan(primary.tlsChannelID) {
+		ps.peerBehindNAT = false
+		ps.lanBehindNAT = false
 	}
 }
 

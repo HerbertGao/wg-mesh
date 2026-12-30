@@ -2861,6 +2861,10 @@ func (e *Engine) installSessionWithModeOn(sess *crypto.TransportSession, src *ne
 			wsCur, hasWGCur := e.wgStatsCache[sess.RemotePub.Base64()]
 			if newIsTLS {
 				e.tlsChanToPub[tlsChanID] = sess.RemotePub
+				if e.isOutboundPublicTLSChan(tlsChanID) {
+					ps.peerBehindNAT = false
+					ps.lanBehindNAT = false
+				}
 				if ps.ip != "" {
 					// If we are intentionally on a relay (healthy relay_better, freshly entered relay warming up,
 					// or direct-tls is currently in stall backoff), do NOT let periodic TLS PQ-1RTT rekey/reconnect
@@ -3277,26 +3281,38 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 				newPubIP := ap.Addr().Unmap().String()
 				nowObs := time.Now()
 				e.mu.Lock()
-				e.observedEndpoint = cleanObs
-				e.observedEndpointAt = nowObs
-				if e.observedPublicIPByPeer == nil {
-					e.observedPublicIPByPeer = make(map[crypto.Key]observedWGEPEntry)
+				obsPS := e.peers[fromPub]
+				// Ignore ObservedAddress carried by a stray/SNATted non-primary UDP packet when
+				// we already have a healthy active direct-tls session to this peer (e.g. a transient
+				// proxy/CGNAT UDP reflection from an ephemeral port must not trigger a false
+				// public-ip-changed teardown of all healthy outbound TLS channels).
+				strayNonPrimaryUDP := tlsChanID == "" && src != nil && obsPS != nil &&
+					obsPS.directSession != nil && obsPS.directSession.tlsChannelID != "" &&
+					nowObs.Sub(obsPS.lastDirectPong) < e.peerDirectPongTimeoutLocked(obsPS) &&
+					(e.isOutboundPublicTLSChan(obsPS.directSession.tlsChannelID) ||
+						(obsPS.remoteCtrlPort > 0 && uint16(src.Port) != obsPS.remoteCtrlPort))
+				if !strayNonPrimaryUDP {
+					e.observedEndpoint = cleanObs
+					e.observedEndpointAt = nowObs
+					if e.observedPublicIPByPeer == nil {
+						e.observedPublicIPByPeer = make(map[crypto.Key]observedWGEPEntry)
+					}
+					if e.recentObservedPubIPs == nil {
+						e.recentObservedPubIPs = make(map[string]time.Time)
+					}
+					prevByPeer, hadPrev := e.observedPublicIPByPeer[fromPub]
+					seenAt, seenRecently := e.recentObservedPubIPs[newPubIP]
+					if seenRecently && nowObs.Sub(seenAt) > 10*time.Minute {
+						seenRecently = false
+					}
+					if hadPrev && prevByPeer.ep != "" && prevByPeer.ep != newPubIP && !seenRecently {
+						log.Printf("[nat] detected public egress IP change via peer=%s: %s -> %s (observed=%s)",
+							fromPub.Short(), prevByPeer.ep, newPubIP, cleanObs)
+						publicIPChanged = true
+					}
+					e.observedPublicIPByPeer[fromPub] = observedWGEPEntry{ep: newPubIP, seenAt: nowObs}
+					e.recentObservedPubIPs[newPubIP] = nowObs
 				}
-				if e.recentObservedPubIPs == nil {
-					e.recentObservedPubIPs = make(map[string]time.Time)
-				}
-				prevByPeer, hadPrev := e.observedPublicIPByPeer[fromPub]
-				seenAt, seenRecently := e.recentObservedPubIPs[newPubIP]
-				if seenRecently && nowObs.Sub(seenAt) > 10*time.Minute {
-					seenRecently = false
-				}
-				if hadPrev && prevByPeer.ep != "" && prevByPeer.ep != newPubIP && !seenRecently {
-					log.Printf("[nat] detected public egress IP change via peer=%s: %s -> %s (observed=%s)",
-						fromPub.Short(), prevByPeer.ep, newPubIP, cleanObs)
-					publicIPChanged = true
-				}
-				e.observedPublicIPByPeer[fromPub] = observedWGEPEntry{ep: newPubIP, seenAt: nowObs}
-				e.recentObservedPubIPs[newPubIP] = nowObs
 				e.mu.Unlock()
 			}
 		}
@@ -3460,7 +3476,10 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 				}
 				ps.controlEndpoint = ctrlEP
 			}
-			if src != nil && e.isPrivateLANIP(src.IP) {
+			if ps.directSession != nil && e.isOutboundPublicTLSChan(ps.directSession.tlsChannelID) {
+				ps.peerBehindNAT = false
+				ps.lanBehindNAT = false
+			} else if src != nil && e.isPrivateLANIP(src.IP) {
 				ps.peerBehindNAT = false
 				if ps.remoteCtrlPort > 0 {
 					ps.lanBehindNAT = uint16(src.Port) != ps.remoteCtrlPort
